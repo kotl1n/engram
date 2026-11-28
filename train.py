@@ -14,6 +14,7 @@
 import argparse, json, math, os, time
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from engram import EngramConfig, EngramLM
 from engram.data import recall_batch, TokenFile
@@ -40,6 +41,8 @@ def main():
     ap.add_argument("--train_top_k", type=int, default=None)
     ap.add_argument("--route_lag", type=int, default=1)
     ap.add_argument("--needles", type=int, default=8)
+    ap.add_argument("--curriculum", type=float, default=0.5,
+                    help="recall: доля шагов, за которую расстояние до иголок растёт от 0 до полного")
     ap.add_argument("--data"); ap.add_argument("--val")
     ap.add_argument("--vocab", type=int, default=None)
     ap.add_argument("--amp", action="store_true", help="bf16 autocast (GPU)")
@@ -71,16 +74,26 @@ def main():
     train_data = TokenFile(a.data) if a.task == "text" else None
     val_data = TokenFile(a.val) if a.task == "text" and a.val else None
 
-    def get_batch(g, train=True):
+    far_gap = 2 * cfg.chunk  # дальше любого локального окна
+
+    def get_batch(g, train=True, it=None):
         if a.task == "recall":
-            return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g)
+            if not train:  # оценка: только дальние иголки
+                return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=far_gap)
+            frac = 1.0 if a.curriculum <= 0 else min(1.0, it / (a.curriculum * a.steps))
+            span = int(3 * a.needles * 2 + frac * a.seq)
+            gap = int(g.integers(0, 2 * far_gap)) if frac >= 1 else 0
+            return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=gap, span=span)
         d = train_data if (train or val_data is None) else val_data
         return d.batch(a.bs, a.seq, dev, g)
 
     @torch.no_grad()
     def evaluate(n=8):
+        """val loss, точность на целевых токенах и loss по корзинам позиций (для текста)."""
         model.eval()
         losses, correct, total = [], 0, 0
+        edges = [0, 128, 512, 1024, 2048, 4096, 8192, 1 << 30]
+        bsum, bcnt = np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
         g = np.random.default_rng(999)
         for _ in range(n):
             x, y = get_batch(g, train=False)
@@ -90,8 +103,15 @@ def main():
             m = y != -100
             correct += (logits.argmax(-1)[m] == y[m]).sum().item()
             total += m.sum().item()
+            if a.task == "text":
+                tl = F.cross_entropy(logits.float().transpose(1, 2), y, reduction="none").mean(0).cpu().numpy()
+                for i in range(len(edges) - 1):
+                    seg = tl[edges[i]:edges[i + 1]]
+                    bsum[i] += seg.sum(); bcnt[i] += len(seg)
         model.train()
-        return float(np.mean(losses)), correct / max(total, 1)
+        buckets = {f"{edges[i]}-{min(edges[i+1], a.seq)}": round(float(bsum[i] / bcnt[i]), 4)
+                   for i in range(len(edges) - 1) if bcnt[i] > 0}
+        return float(np.mean(losses)), correct / max(total, 1), buckets
 
     log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
@@ -100,7 +120,7 @@ def main():
         for gp in opt.param_groups:
             gp["lr"] = lr
         for _ in range(a.accum):
-            x, y = get_batch(gen)
+            x, y = get_batch(gen, it=it)
             with torch.autocast(dev, dtype=torch.bfloat16, enabled=a.amp):
                 _, loss = fwd(x, y)
             (loss / a.accum).backward()
@@ -109,8 +129,10 @@ def main():
         if it % 50 == 0:
             print(f"it {it} loss {loss.item():.4f} lr {lr:.2e} {(time.time()-t0)/it:.3f}s/it", flush=True)
         if it % a.eval_every == 0 or it == a.steps:
-            vl, acc = evaluate()
+            vl, acc, buckets = evaluate()
             rec = dict(it=it, val_loss=vl, acc=acc, time=time.time() - t0)
+            if buckets:
+                rec["loss_by_pos"] = buckets
             print("EVAL", rec, flush=True)
             log.write(json.dumps(rec) + "\n"); log.flush()
             torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), os.path.join(a.out, "ckpt.pt"))

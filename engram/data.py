@@ -14,7 +14,9 @@ VMIN, VMAX = 10, 200      # значения и шум
 KMIN, KMAX = 200, 256     # ключи
 
 
-def recall_batch(B, T, n_needles=8, n_queries=None, device="cpu", gen=None, min_gap=128):
+def recall_batch(B, T, n_needles=8, n_queries=None, device="cpu", gen=None, min_gap=128, span=None):
+    """span: иголки кладутся только в последние span токенов перед min_gap (curriculum);
+    None — по всей длине. min_gap: минимальное расстояние от последней иголки до запросов."""
     g = gen or np.random.default_rng()
     n_queries = n_queries or n_needles
     x = g.integers(VMIN, VMAX, size=(B, T + 1))
@@ -24,7 +26,8 @@ def recall_batch(B, T, n_needles=8, n_queries=None, device="cpu", gen=None, min_
     for b in range(B):
         keys = g.choice(np.arange(KMIN, KMAX), n_needles, replace=False)
         vals = g.integers(VMIN, VMAX, size=n_needles)
-        pos = np.sort(g.choice(hay_end // 3, n_needles, replace=False)) * 3
+        lo = 0 if span is None else max(0, hay_end - span)
+        pos = lo + np.sort(g.choice((hay_end - lo) // 3, n_needles, replace=False)) * 3
         for k, v, p in zip(keys, vals, pos):
             x[b, p:p + 3] = [KEY, k, v]
         p = T + 1 - q_len
