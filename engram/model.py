@@ -172,11 +172,26 @@ class Attention(nn.Module):
         scale = 1.0 / math.sqrt(self.dh)
 
         if cfg.mode == "full":
-            cache["k"] = k_r if cache.get("k") is None else torch.cat([cache["k"], k_r], 2)
-            cache["v"] = v if cache.get("v") is None else torch.cat([cache["v"], v], 2)
-            Tk = cache["k"].shape[2]
-            mask = torch.ones(n, Tk, dtype=torch.bool, device=x.device).tril(Tk - n)
-            y = F.scaled_dot_product_attention(q_r, cache["k"], cache["v"], attn_mask=mask)
+            # Честный бейзлайн: предвыделенный KV-кэш (рост удвоением), запись на место,
+            # при генерации по одному токену — SDPA без маски.
+            T0 = cache.get("len", 0)
+            if cache.get("k") is None or T0 + n > cache["k"].shape[2]:
+                cap = max(1024, 2 * (T0 + n))
+                kb = k_r.new_empty(B, self.H, cap, self.dh)
+                vb = v.new_empty(B, self.H, cap, self.dh)
+                if T0:
+                    kb[:, :, :T0] = cache["k"][:, :, :T0]
+                    vb[:, :, :T0] = cache["v"][:, :, :T0]
+                cache["k"], cache["v"] = kb, vb
+            cache["k"][:, :, T0:T0 + n] = k_r
+            cache["v"][:, :, T0:T0 + n] = v
+            Tk = cache["len"] = T0 + n
+            K_, V_ = cache["k"][:, :, :Tk], cache["v"][:, :, :Tk]
+            if n == 1:
+                y = F.scaled_dot_product_attention(q_r, K_, V_)
+            else:
+                mask = torch.ones(n, Tk, dtype=torch.bool, device=x.device).tril(Tk - n)
+                y = F.scaled_dot_product_attention(q_r, K_, V_, attn_mask=mask)
             return self.out(y.transpose(1, 2).reshape(B, n, D))
 
         cache["k_cur"] = k_r if cache.get("k_cur") is None else torch.cat([cache["k_cur"], k_r], 2)
