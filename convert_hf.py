@@ -205,8 +205,11 @@ def grpo_sampler(m, G, temp, store):
         idx = torch.cat([gi, gi, si], 0)                                                   # [G+2,Gb,k]
         lp = torch.gather(la[None].expand(G + 2, -1, -1), -1, idx)
         lp[1] = NEG                                                                        # копия без памяти
-        order = lp.argsort(-1, descending=True)                                            # перечитываются top-R по log p
-        return torch.gather(idx, -1, order), torch.gather(lp, -1, order)
+        # greedy уже упорядочен по log p; семплы — в порядке семплирования: первые R перечитываются,
+        # иначе удачный, но маловероятный чанк уходил бы в конец и оставался только энграммой
+        pv = lq.detach().exp().masked_fill(~valid, 0)
+        store["ent"] = -(pv * lq.detach().masked_fill(~valid, 0)).sum(-1)[store["rows"]].mean().item()
+        return idx, lp
     return fn
 
 
@@ -282,7 +285,7 @@ def cmd_grpo(a):
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
         with torch.no_grad():
-            st = dict(gain_greedy=(r[0] - r[1])[rows].mean().item(), gain_sample=(rs.mean(0) - r[1])[rows].mean().item(),
+            st = dict(ent=store["ent"], gain_greedy=(r[0] - r[1])[rows].mean().item(), gain_sample=(rs.mean(0) - r[1])[rows].mean().item(),
                       gain_best=(rs.max(0).values - r[1])[rows].mean().item())
             if is_pk:
                 st |= dict(pk_ans_nll_greedy=nll[0, apos].mean().item(), pk_ans_nll_nomem=nll[1, apos].mean().item(),
