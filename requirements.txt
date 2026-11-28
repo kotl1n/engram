@@ -1,0 +1,5 @@
+torch>=2.3
+numpy
+# для текстовых данных:
+# datasets
+# tiktoken
