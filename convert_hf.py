@@ -25,14 +25,14 @@ from torch.utils.checkpoint import checkpoint
 
 from engram.qwen import QwenEngram, QwenEngramState, qwen_step, qwen_generate
 
-ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k")
+ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every")
 
 
 def load(a, train=False):
     kw = {k: getattr(a, k) for k in ENGRAM_KEYS if getattr(a, k, None) is not None}
     if getattr(a, "adapter", None):
         cfg = json.load(open(os.path.join(a.adapter, "engram_config.json")))
-        kw = {**{k: cfg[k] for k in ENGRAM_KEYS}, **kw}
+        kw = {**{k: cfg[k] for k in ENGRAM_KEYS if k in cfg}, **kw}
     m = QwenEngram.from_pretrained(a.model, dtype=torch.bfloat16, **kw).to(a.device)
     if getattr(a, "adapter", None):
         m.load_engram(a.adapter)
@@ -43,6 +43,7 @@ def add_engram_args(ap):
     ap.add_argument("--chunk", type=int); ap.add_argument("--sinks", type=int)
     ap.add_argument("--slots", type=int); ap.add_argument("--write_layer", type=int)
     ap.add_argument("--top_k", type=int); ap.add_argument("--reread_k", type=int)
+    ap.add_argument("--route_every", type=int, help="перевыбор памяти каждые N токенов (по умолчанию раз в чанк)")
 
 
 # --------------------------------------------------------------------------- prepare
