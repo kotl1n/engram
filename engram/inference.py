@@ -38,9 +38,12 @@ class EngramState:
     def vram_state_bytes(self):
         b = 0
         for c in self.caches:
-            for t in c.values():
+            for name, t in c.items():
                 if torch.is_tensor(t):
-                    b += t.numel() * t.element_size()
+                    if name in ("k", "v"):  # full: считаем занятую часть буфера
+                        b += t[:, :, : c["len"]].numel() * t.element_size()
+                    else:
+                        b += t.numel() * t.element_size()
         if self.cur_mem is not None:
             for m in self.cur_mem:
                 if m is not None:
