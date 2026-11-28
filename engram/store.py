@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 class EngramStore:
     def __init__(self, B, slots, d_latent, d_sig, device, backend="device",
-                 path=None, capacity_chunks=1 << 16, dtype=torch.float16):
+                 path=None, capacity_chunks=1 << 16, dtype=torch.float16, chunk=0):
         self.B, self.M, self.dl = B, slots, d_latent
         self.device, self.backend, self.dtype = device, backend, dtype
         self.n = 0
@@ -35,12 +35,20 @@ class EngramStore:
             self.path = path
         else:
             raise ValueError(backend)
+        # сырые id токенов чанков — для перечитывания (2 байта/токен)
+        self.C = chunk
+        if chunk:
+            ishape = (B, capacity_chunks, chunk)
+            if backend == "disk":
+                self.ids = np.lib.format.open_memmap(path + ".ids.npy", mode="w+", dtype=np.uint16, shape=ishape)
+            else:
+                self.ids = np.zeros(ishape, dtype=np.uint16)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.bytes_written = 0
         self.bytes_read = 0
 
-    def append(self, lat, sig):
-        """lat [B,M,dl], sig [B,ds]"""
+    def append(self, lat, sig, ids=None):
+        """lat [B,M,dl], sig [B,ds], ids [B,C] (если включено перечитывание)"""
         assert self.n < self.cap, "увеличьте capacity_chunks"
         i = self.n
         self.sig[:, i] = sig.float()
@@ -48,6 +56,9 @@ class EngramStore:
             self.lat[:, i] = lat.detach().to("cpu", torch.float16).numpy()
         else:
             self.lat[:, i] = lat.detach().to(self.lat.device, self.dtype)
+        if ids is not None:
+            self.ids[:, i] = ids.cpu().numpy().astype(np.uint16)
+            self.bytes_written += ids.numel() * 2
         self.n += 1
         self.bytes_written += lat.numel() * 2
 
@@ -70,16 +81,26 @@ class EngramStore:
         self.bytes_read += t.numel() * 2
         return t.to(self.device, non_blocking=True)
 
-    def fetch_async(self, idx):
-        """idx [B,k] -> Future[Tensor [B,k,M,dl]]"""
+    def _gather_ids(self, idx_cpu):
+        out = np.stack([self.ids[b, idx_cpu[b]] for b in range(self.B)]).astype(np.int64)
+        self.bytes_read += out.size * 2
+        return torch.from_numpy(out).to(self.device, non_blocking=True)
+
+    def _fetch(self, idx_cpu, r):
+        lat = self._gather(idx_cpu)
+        ids = self._gather_ids(idx_cpu[:, :r]) if r > 0 else None
+        return lat, ids
+
+    def fetch_async(self, idx, r=0):
+        """idx [B,k] -> Future[(латенты [B,k,M,dl], id токенов первых r чанков [B,r,C] или None)]"""
         idx_cpu = idx.clamp_min(0).cpu().numpy()
         if self.backend == "device":
             # синхронно: это просто gather в VRAM
             class _Done:
                 def __init__(s, v): s.v = v
                 def result(s): return s.v
-            return _Done(self._gather(idx_cpu))
-        return self.pool.submit(self._gather, idx_cpu)
+            return _Done(self._fetch(idx_cpu, r))
+        return self.pool.submit(self._fetch, idx_cpu, r)
 
     def resident_bytes(self):
         """Сколько памяти держится на устройстве (VRAM)."""
@@ -89,4 +110,4 @@ class EngramStore:
         return b
 
     def stored_bytes(self):
-        return self.B * self.n * self.M * self.dl * 2
+        return self.B * self.n * (self.M * self.dl + self.C) * 2

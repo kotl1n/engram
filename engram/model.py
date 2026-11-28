@@ -76,14 +76,17 @@ class Attention(nn.Module):
         if reads_memory:
             # энграмма общая для всех слоёв; каждый слой разворачивает её сам
             self.mem_kv = nn.Linear(cfg.d_latent, 2 * cfg.d_model, bias=False)
+            if cfg.reread_k > 0:
+                # отдельная проекция для токенных слотов перечитанных чанков
+                self.tok_kv = nn.Linear(cfg.d_latent, 2 * cfg.d_model, bias=False)
 
     def split(self, x):  # [B,T,D] -> [B,H,T,dh]
         B, T, _ = x.shape
         return x.view(B, T, self.H, self.dh).transpose(1, 2)
 
-    def mem_project(self, lat):
+    def mem_project(self, lat, tokens=False):
         """lat [..., S, d_latent] -> k,v [..., H, S, dh]"""
-        k, v = self.mem_kv(lat).chunk(2, dim=-1)
+        k, v = (self.tok_kv if tokens else self.mem_kv)(lat).chunk(2, dim=-1)
         sh = lat.shape[:-1] + (self.H, self.dh)
         k = k.view(sh).transpose(-2, -3)
         v = v.view(sh).transpose(-2, -3)
@@ -91,7 +94,9 @@ class Attention(nn.Module):
 
     # ------------------------------------------------------------------ train
     def forward_parallel(self, x, cos, sin, mem=None):
-        """x [B,T,D], T кратно C. mem = (latents_sel [B,nC,K,M,dl], bias [B,nC,K]) или None"""
+        """x [B,T,D], T кратно C.
+        mem = (latents_sel [B,nC,K,M,dl], bias [B,nC,K]
+               [, tok_sel [B,nC,R,C,dl], tok_bias [B,nC,R]]) или None"""
         cfg = self.cfg
         B, T, D = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
@@ -119,9 +124,16 @@ class Attention(nn.Module):
             return t.transpose(1, 2).reshape(B * nC, self.H, t.shape[3], t.shape[4])
 
         if self.reads_memory and mem is not None:
-            lat, bias = mem  # [B,nC,K,M,dl], [B,nC,K]
+            lat, bias = mem[0], mem[1]  # [B,nC,K,M,dl], [B,nC,K]
             K, M = lat.shape[2], lat.shape[3]
             km, vm = self.mem_project(lat.reshape(B, nC, K * M, -1))  # [B,nC,H,S,dh]
+            b = bias.repeat_interleave(M, dim=-1)
+            if len(mem) == 4:  # токенные слоты перечитанных чанков
+                tl, tb = mem[2], mem[3]  # [B,nC,R,C,dl], [B,nC,R]
+                R = tl.shape[2]
+                kt, vt = self.mem_project(tl.reshape(B, nC, R * C, -1), tokens=True)
+                km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
+                b = torch.cat([b, tb.repeat_interleave(C, dim=-1)], -1)
             km, vm = km.transpose(1, 2), vm.transpose(1, 2)           # [B,H,nC,S,dh]
             # Одно fused-ядро на локальные ключи (с RoPE) и слоты памяти (без RoPE):
             # q' = [q_rot, q], k_loc' = [k_rot, 0], k_mem' = [0, k_mem]
@@ -131,7 +143,7 @@ class Attention(nn.Module):
             Km = torch.cat([torch.zeros_like(km), km], -1)
             Kall = torch.cat([Kl, Km], 3)
             Vall = torch.cat([vl, vm], 3)
-            b = bias.repeat_interleave(M, dim=-1).to(q.dtype)  # [B,nC,S]
+            b = b.to(q.dtype)  # [B,nC,S]
             mask = torch.cat([lm[None].expand(B, -1, -1, -1),
                               b[:, :, None, :].expand(-1, -1, C, -1)], -1)  # [B,nC,C,2C+S]
             mask = mask.reshape(B * nC, 1, C, -1)
@@ -272,6 +284,50 @@ class EngramWriter(nn.Module):
         return lat, sig
 
 
+class ReaderBlock(nn.Module):
+    def __init__(self, d, n_head):
+        super().__init__()
+        self.H = n_head
+        self.ln1, self.ln2 = nn.RMSNorm(d), nn.RMSNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.o = nn.Linear(d, d, bias=False)
+        self.fc = nn.Linear(d, 4 * d, bias=False)
+        self.proj = nn.Linear(2 * d, d, bias=False)
+
+    def forward(self, x):  # [N,L,d], двунаправленное внимание
+        N, L, d = x.shape
+        q, k, v = self.qkv(self.ln1(x)).view(N, L, 3, self.H, d // self.H).permute(2, 0, 3, 1, 4)
+        x = x + self.o(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(N, L, d))
+        a, b = self.fc(self.ln2(x)).chunk(2, -1)
+        return x + self.proj(F.silu(a) * b)
+
+
+class Reader(nn.Module):
+    """
+    Перечитывание: по сырым id токенов чанка (их хранение — 2 байта/токен) и его энграмме
+    строит по латенту на каждый токен. Функция только от (токены чанка, энграмма чанка),
+    поэтому на обучении считается сразу для всех чанков, а на инференсе — только для
+    выбранных роутером, из id, подгруженных с диска.
+    """
+
+    def __init__(self, cfg: EngramConfig):
+        super().__init__()
+        d = cfg.d_latent
+        self.inp = nn.Linear(cfg.d_model, d, bias=False)
+        self.pos = nn.Parameter(torch.randn(cfg.chunk, d) * 0.02)
+        self.lat_in = nn.Linear(cfg.d_latent, d, bias=False)
+        self.blocks = nn.ModuleList([ReaderBlock(d, max(1, d // 64)) for _ in range(cfg.reader_layers)])
+        self.norm = nn.RMSNorm(d)
+
+    def forward(self, tok_emb, lat):
+        """tok_emb [N,C,D], lat [N,M,dl] -> [N,C,dl]"""
+        M = lat.shape[1]
+        x = torch.cat([self.lat_in(lat), self.inp(tok_emb) + self.pos[: tok_emb.shape[1]]], 1)
+        for b in self.blocks:
+            x = b(x)
+        return self.norm(x[:, M:])
+
+
 class Router(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -304,6 +360,8 @@ class EngramLM(nn.Module):
         if use_mem:
             self.writer = EngramWriter(cfg)
             self.router = Router(cfg)
+            if cfg.reread_k > 0:
+                self.reader = Reader(cfg)
         self.apply(self._init)
 
     @staticmethod
@@ -367,6 +425,17 @@ class EngramLM(nn.Module):
                     g[..., None, None].expand(B, nC, g.shape[-1], cfg.slots, cfg.d_latent),
                 )
                 mem = (lat_sel, bias)
+                R = min(cfg.reread_k, g.shape[-1])
+                if R > 0:
+                    # перечитываем лучшие R чанков (topk отсортирован по убыванию)
+                    te = self.emb(tokens).view(B * nC, C, -1)
+                    tl = self.reader(te, lat.reshape(B * nC, cfg.slots, -1)).view(B, nC, C, -1)
+                    gr = g[..., :R]
+                    tok_sel = torch.gather(
+                        tl[:, None].expand(B, nC, nC, C, tl.shape[-1]), 2,
+                        gr[..., None, None].expand(B, nC, R, C, tl.shape[-1]),
+                    )
+                    mem = (lat_sel, bias, tok_sel, bias[..., :R])
                 aux = dict(idx=idx, bias=bias)
             x = blk.forward_parallel(x, cos, sin, mem)
         logits = self.head(self.ln_f(x))[:, :T]
