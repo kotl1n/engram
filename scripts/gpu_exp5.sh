@@ -9,4 +9,9 @@ run() { $PY train.py --task recall --preset small --seq 2048 --bs 16 --steps ${S
 run --mode engram --reread_k 4 --out runs/recall3_reread > $O/recall3_reread.log 2>&1
 run --mode engram              --out runs/recall3_engram > $O/recall3_engram.log 2>&1
 run --mode local               --out runs/recall3_local  > $O/recall3_local.log 2>&1
-echo ALL_DONE > $O/exp5.log
+echo RECALL_DONE > $O/exp5.log
+# PG19 с перечитыванием (сравнивать с runs/pg19_{engram,local,full})
+$PY train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin --mode engram --reread_k 2 \
+   --preset small --seq 4096 --bs 4 --accum 2 --steps ${STEPS:-3000} --lr 6e-4 --warmup 200 --amp \
+   --eval_every 500 --out runs/pg19_reread > $O/pg19_reread.log 2>&1
+echo ALL_DONE2 >> $O/exp5.log
