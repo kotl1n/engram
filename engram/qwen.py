@@ -54,6 +54,7 @@ class QwenEngramConfig:
     d_sig: int = 64
     mem_offset: int = 0      # виртуальное расстояние слотов энграмм до начала окна (0 -> = chunk)
     route_every: int = 0     # перевыбор памяти каждые R токенов (0 -> = chunk, раз в чанк)
+    mem_bias: str = "logp"   # смещение внимания на память: logp | renorm (log p среди выбранных k) | zero
 
     @property
     def head_dim(self):
@@ -300,6 +301,17 @@ class QwenEngram(nn.Module):
         val, idx = logp.topk(min(self.c.top_k, I), -1)
         return idx, val
 
+    def mem_bias(self, logp):
+        """log p выбранных [.., k] -> смещение внимания на их слоты (невыбранные/невалидные: -inf)."""
+        mode = self.c.mem_bias
+        if mode == "logp":
+            return logp
+        fin = torch.isfinite(logp)
+        if mode == "zero":
+            return torch.where(fin, torch.zeros_like(logp), logp)
+        lse = torch.logsumexp(logp, -1, keepdim=True)
+        return torch.where(fin, logp - torch.where(torch.isfinite(lse), lse, torch.zeros_like(lse)), logp)
+
     # ------------------------------------------------------- engram-внимание
     def _attend(self, layer, q, parts, rep):
         """q [N,H,Lq,dh]; parts: список (K [N,KV,L,dh], V, bias [N,Lq|1,L] float). -> [N,H,Lq,dh]"""
@@ -379,6 +391,7 @@ class QwenEngram(nn.Module):
                     idx, logp = self.route(qr, sig, n_valid)      # [B,G,k]
                 else:
                     idx, logp = route_override(qr, sig, n_valid)
+                logp = self.mem_bias(logp)
                 k_ = idx.shape[-1]
                 R = min(c.reread_k, k_)
                 rr = self.reread_all(ids) if R > 0 else None
@@ -715,7 +728,7 @@ def _q_route(st: QwenEngramState, g):
         return
     q = m.router.query(st.last_hw)[:, None]
     idx, logp = m.route(q, st.store.sig[:, :n_cand], torch.tensor([n_cand], device=q.device))
-    st.pending = (g, idx[:, 0], logp[:, 0])
+    st.pending = (g, idx[:, 0], m.mem_bias(logp[:, 0]))
 
 
 @torch.no_grad()

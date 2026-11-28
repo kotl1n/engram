@@ -25,7 +25,7 @@ from torch.utils.checkpoint import checkpoint
 
 from engram.qwen import NEG, QwenEngram, QwenEngramState, qwen_step, qwen_generate
 
-ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every")
+ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every", "mem_bias")
 
 
 def load(a, train=False):
@@ -43,6 +43,7 @@ def add_engram_args(ap):
     ap.add_argument("--chunk", type=int); ap.add_argument("--sinks", type=int)
     ap.add_argument("--slots", type=int); ap.add_argument("--write_layer", type=int)
     ap.add_argument("--top_k", type=int); ap.add_argument("--reread_k", type=int)
+    ap.add_argument("--mem_bias", choices=["logp", "renorm", "zero"], help="смещение внимания на выбранную память")
     ap.add_argument("--route_every", type=int, help="перевыбор памяти каждые N токенов (по умолчанию раз в чанк)")
 
 
