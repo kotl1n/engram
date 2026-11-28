@@ -41,6 +41,8 @@ def main():
     ap.add_argument("--train_top_k", type=int, default=None)
     ap.add_argument("--route_lag", type=int, default=1)
     ap.add_argument("--needles", type=int, default=8)
+    ap.add_argument("--far_gap", type=int, default=0,
+                    help="recall: мин. расстояние до иголок на оценке (0 -> n_layer*2C, дальше эстафеты по слоям)")
     ap.add_argument("--curriculum", type=float, default=0.5,
                     help="recall: доля шагов, за которую расстояние до иголок растёт от 0 до полного")
     ap.add_argument("--data"); ap.add_argument("--val")
@@ -74,7 +76,8 @@ def main():
     train_data = TokenFile(a.data) if a.task == "text" else None
     val_data = TokenFile(a.val) if a.task == "text" and a.val else None
 
-    far_gap = 2 * cfg.chunk  # дальше любого локального окна
+    # Локальные окна складываются через слои: эффективная досягаемость local ~ n_layer * 2C.
+    far_gap = a.far_gap or cfg.n_layer * 2 * cfg.chunk
 
     def get_batch(g, train=True, it=None):
         if a.task == "recall":
@@ -82,7 +85,7 @@ def main():
                 return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=far_gap)
             frac = 1.0 if a.curriculum <= 0 else min(1.0, it / (a.curriculum * a.steps))
             span = int(3 * a.needles * 2 + frac * a.seq)
-            gap = int(g.integers(0, 2 * far_gap)) if frac >= 1 else 0
+            gap = int(g.integers(0, far_gap + 1)) if frac >= 1 else 0
             return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=gap, span=span)
         d = train_data if (train or val_data is None) else val_data
         return d.batch(a.bs, a.seq, dev, g)
