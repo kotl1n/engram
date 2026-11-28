@@ -1,0 +1,151 @@
+"""
+Инкрементальный инференс: префилл и генерация через один и тот же путь.
+
+Состояние модели на инференсе:
+  - KV-кэш только для 2C последних токенов в каждом слое (константа)
+  - буфер скрытых состояний текущего чанка на write_layer (C x D)
+  - EngramStore: сигнатуры (VRAM) + энграммы (VRAM/RAM/SSD)
+  - спроецированная память на текущий чанк: k*M слотов на каждый верхний слой
+
+Жизненный цикл чанка c:
+  конец чанка c  -> writer(h чанка c) -> store.append
+                 -> роутер выбирает top-k для чанка c+lag -> fetch_async
+  начало чанка j -> ждём future (обычно уже готов), проецируем латенты в K/V
+"""
+import torch
+from .model import EngramLM, rope_cos_sin
+
+
+class EngramState:
+    def __init__(self, model: EngramLM, B, device, backend="device", path=None, capacity_chunks=1 << 14):
+        cfg = model.cfg
+        self.model, self.cfg, self.B, self.device = model, cfg, B, device
+        self.pos = 0
+        self.caches = [dict() for _ in model.blocks]
+        self.wbuf = []
+        self.pending = {}   # chunk_id -> (future, bias)
+        self.cur_mem = None  # список (km, vm, bias) по слоям
+        self.store = None
+        if cfg.mode == "engram":
+            dt = next(model.parameters()).dtype
+            self.store = EngramStore(B, cfg.slots, cfg.d_latent, cfg.d_sig, device, backend, path,
+                                     capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32)
+        self.t_wait = 0.0
+
+    # ---------------------------------------------------------------- memory
+    def vram_state_bytes(self):
+        b = 0
+        for c in self.caches:
+            for t in c.values():
+                if torch.is_tensor(t):
+                    b += t.numel() * t.element_size()
+        if self.cur_mem is not None:
+            for km, vm, bias in self.cur_mem:
+                b += km.numel() * km.element_size() * 2
+        if self.store is not None:
+            b += self.store.resident_bytes()
+        b += sum(t.numel() * t.element_size() for t in self.wbuf)
+        return b
+
+
+from .store import EngramStore  # noqa: E402
+
+
+@torch.no_grad()
+def _begin_chunk(st: EngramState, j):
+    cfg, model = st.cfg, st.model
+    st.cur_mem = None
+    if cfg.mode != "engram" or j not in st.pending:
+        return
+    fut, bias = st.pending.pop(j)
+    import time
+    t0 = time.perf_counter()
+    lat = fut.result()  # [B,k,M,dl]
+    st.t_wait += time.perf_counter() - t0
+    dt = next(model.parameters()).dtype
+    lat = lat.to(dt)
+    B, k, M, dl = lat.shape
+    lat = lat.reshape(B, k * M, dl)
+    b = bias.repeat_interleave(M, dim=-1)
+    mem = []
+    for blk in model.blocks:
+        if blk.attn.reads_memory:
+            km, vm = blk.attn.mem_project(lat)  # [B,H,S,dh]
+            mem.append((km, vm, b))
+        else:
+            mem.append(None)
+    st.cur_mem = mem
+
+
+@torch.no_grad()
+def _end_chunk(st: EngramState, c):
+    cfg, model = st.cfg, st.model
+    for cache in st.caches:
+        if cfg.mode == "full":
+            continue
+        cache["k_prev"], cache["v_prev"] = cache.pop("k_cur"), cache.pop("v_cur")
+    if cfg.mode != "engram":
+        st.wbuf = []
+        return
+    h = torch.cat(st.wbuf, 1)  # [B,C,D]
+    st.wbuf = []
+    lat, sig = model.writer(h[:, None])
+    st.store.append(lat[:, 0], sig[:, 0])
+    # роутинг для чанка j = c + lag: кандидаты i <= j-2
+    j = c + cfg.route_lag
+    n_cand = j - 1  # чанки 0..j-2
+    if n_cand <= 0:
+        return
+    q = model.router.query(h[:, -1])[:, None]  # [B,1,ds]
+    sig_all = st.store.signatures()[:, :n_cand]
+    logit = model.router.logits(q, sig_all).float()[:, 0]  # [B,n_cand]
+    logp = torch.log_softmax(logit, -1)
+    k = min(cfg.top_k, n_cand)
+    val, idx = logp.topk(k, -1)
+    st.pending[j] = (st.store.fetch_async(idx), val)
+
+
+@torch.no_grad()
+def step(st: EngramState, tokens):
+    """tokens [B,n] -> logits [B,n,V]. Любая длина: префилл или по одному токену."""
+    cfg, model = st.cfg, st.model
+    C = cfg.chunk
+    outs = []
+    i = 0
+    n = tokens.shape[1]
+    while i < n:
+        icp = st.pos % C
+        if icp == 0 and cfg.mode != "full":
+            _begin_chunk(st, st.pos // C)
+        take = n - i if cfg.mode == "full" else min(n - i, C - icp)
+        seg = tokens[:, i:i + take]
+        pos = torch.arange(st.pos, st.pos + take, device=tokens.device)
+        cos, sin = rope_cos_sin(pos, cfg.head_dim)
+        x = model.emb(seg)
+        for li, blk in enumerate(model.blocks):
+            if cfg.mode != "full" and li == cfg.write_layer:
+                st.wbuf.append(x)
+            mem = st.cur_mem[li] if st.cur_mem is not None else None
+            x = blk.forward_step(x, cos, sin, st.caches[li], icp, mem)
+        outs.append(model.head(model.ln_f(x)))
+        st.pos += take
+        i += take
+        if cfg.mode != "full" and st.pos % C == 0:
+            _end_chunk(st, st.pos // C - 1)
+    return torch.cat(outs, 1)
+
+
+@torch.no_grad()
+def generate(model, prompt, max_new, backend="device", path=None, temperature=0.0, state=None):
+    dev = prompt.device
+    st = state or EngramState(model, prompt.shape[0], dev, backend, path)
+    logits = step(st, prompt)[:, -1]
+    out = []
+    for _ in range(max_new):
+        if temperature <= 0:
+            nxt = logits.argmax(-1, keepdim=True)
+        else:
+            nxt = torch.multinomial(torch.softmax(logits / temperature, -1), 1)
+        out.append(nxt)
+        logits = step(st, nxt)[:, -1]
+    return torch.cat(out, 1), st

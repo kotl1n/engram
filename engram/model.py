@@ -1,0 +1,371 @@
+"""
+Engram Transformer.
+
+Идея: вместо того чтобы хранить K/V каждого токена в каждом слое, модель
+хранит контекст в трёх уровнях:
+
+  1. Рабочая память (VRAM, O(1)): точные K/V только для последних 2C токенов
+     (предыдущий чанк + текущий).
+  2. Энграммы (RAM/SSD, O(N/C)): каждый завершённый чанк из C токенов
+     сжимается обученным "писателем" в M латентных векторов размера d_latent.
+     Одна энграмма общая для всех читающих слоёв — каждый слой разворачивает
+     её в свои K/V своей проекцией. Пишется один раз, append-only.
+  3. Индекс (VRAM, крошечный): одна сигнатура d_sig на чанк.
+
+Чтение из памяти происходит НЕ на каждый токен и НЕ в каждом слое, а один раз
+на чанк: роутер по запросу из конца предыдущего чанка выбирает top-k чанков,
+их энграммы подгружаются одним пакетом (k*M*d_latent*2 байт, ~десятки КБ),
+и весь следующий чанк (C токенов, все верхние слои) работает с ними.
+Поэтому SSD-латентность амортизируется в C раз и (при route_lag=2)
+полностью прячется за генерацией.
+
+Слои разделены по глубине: нижние блоки [0, write_layer) только локальные —
+их выход пишется в энграммы; верхние [write_layer, n_layer) читают память.
+Благодаря этому обучение полностью параллельно по последовательности.
+"""
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .config import EngramConfig
+
+NEG_INF = float("-inf")
+
+
+# ----------------------------------------------------------------------------
+# RoPE
+# ----------------------------------------------------------------------------
+def rope_cos_sin(pos: torch.Tensor, dim: int, base: float = 10000.0):
+    inv = 1.0 / (base ** (torch.arange(0, dim, 2, device=pos.device, dtype=torch.float32) / dim))
+    f = pos.float()[:, None] * inv[None, :]
+    return f.cos(), f.sin()
+
+
+def apply_rope(x, cos, sin):
+    # x [..., T, D], cos/sin [T, D/2]
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    c, s = cos.to(x.dtype), sin.to(x.dtype)
+    out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
+    return out.flatten(-2)
+
+
+# ----------------------------------------------------------------------------
+# Блоки
+# ----------------------------------------------------------------------------
+class MLP(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        h = cfg.d_model * cfg.mlp_mult
+        self.fc = nn.Linear(cfg.d_model, 2 * h, bias=False)
+        self.proj = nn.Linear(h, cfg.d_model, bias=False)
+
+    def forward(self, x):
+        a, b = self.fc(x).chunk(2, dim=-1)
+        return self.proj(F.silu(a) * b)
+
+
+class Attention(nn.Module):
+    def __init__(self, cfg: EngramConfig, reads_memory: bool):
+        super().__init__()
+        self.cfg = cfg
+        self.H, self.dh = cfg.n_head, cfg.head_dim
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
+        self.out = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.reads_memory = reads_memory
+        if reads_memory:
+            # энграмма общая для всех слоёв; каждый слой разворачивает её сам
+            self.mem_kv = nn.Linear(cfg.d_latent, 2 * cfg.d_model, bias=False)
+
+    def split(self, x):  # [B,T,D] -> [B,H,T,dh]
+        B, T, _ = x.shape
+        return x.view(B, T, self.H, self.dh).transpose(1, 2)
+
+    def mem_project(self, lat):
+        """lat [..., S, d_latent] -> k,v [..., H, S, dh]"""
+        k, v = self.mem_kv(lat).chunk(2, dim=-1)
+        sh = lat.shape[:-1] + (self.H, self.dh)
+        k = k.view(sh).transpose(-2, -3)
+        v = v.view(sh).transpose(-2, -3)
+        return k, v
+
+    # ------------------------------------------------------------------ train
+    def forward_parallel(self, x, cos, sin, mem=None):
+        """x [B,T,D], T кратно C. mem = (latents_sel [B,nC,K,M,dl], bias [B,nC,K]) или None"""
+        cfg = self.cfg
+        B, T, D = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q, k, v = self.split(q), self.split(k), self.split(v)
+        q_r, k_r = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+
+        if cfg.mode == "full":
+            y = F.scaled_dot_product_attention(q_r, k_r, v, is_causal=True)
+            return self.out(y.transpose(1, 2).reshape(B, T, D))
+
+        C = cfg.chunk
+        nC = T // C
+        qc = q_r.view(B, self.H, nC, C, self.dh)
+        kc = k_r.view(B, self.H, nC, C, self.dh)
+        vc = v.view(B, self.H, nC, C, self.dh)
+        kp = torch.cat([torch.zeros_like(kc[:, :, :1]), kc[:, :, :-1]], dim=2)
+        vp = torch.cat([torch.zeros_like(vc[:, :, :1]), vc[:, :, :-1]], dim=2)
+        kl = torch.cat([kp, kc], dim=3)  # [B,H,nC,2C,dh]
+        vl = torch.cat([vp, vc], dim=3)
+
+        scale = 1.0 / math.sqrt(self.dh)
+        s_loc = torch.einsum("bhncd,bhnsd->bhncs", qc, kl) * scale
+        s_loc = s_loc + local_mask(nC, C, x.device, s_loc.dtype)[None, None]
+
+        if self.reads_memory and mem is not None:
+            lat, bias = mem  # [B,nC,K,M,dl], [B,nC,K]
+            K, M = lat.shape[2], lat.shape[3]
+            km, vm = self.mem_project(lat.reshape(B, nC, K * M, -1))  # [B,nC,H,S,dh]
+            km, vm = km.transpose(1, 2), vm.transpose(1, 2)           # [B,H,nC,S,dh]
+            # память — контентная адресация, без RoPE: используем q без поворота
+            qn = q.view(B, self.H, nC, C, self.dh)
+            s_mem = torch.einsum("bhncd,bhnsd->bhncs", qn, km) * scale
+            b = bias.repeat_interleave(M, dim=-1)[:, None, :, None, :].to(s_mem.dtype)
+            s_mem = s_mem + b
+            s = torch.cat([s_loc, s_mem], dim=-1)
+            p = F.softmax(s.float(), dim=-1).to(q.dtype)
+            p_loc, p_mem = p[..., : 2 * C], p[..., 2 * C:]
+            y = torch.einsum("bhncs,bhnsd->bhncd", p_loc, vl) + torch.einsum("bhncs,bhnsd->bhncd", p_mem, vm)
+        else:
+            p = F.softmax(s_loc.float(), dim=-1).to(q.dtype)
+            y = torch.einsum("bhncs,bhnsd->bhncd", p, vl)
+
+        y = y.reshape(B, self.H, T, self.dh).transpose(1, 2).reshape(B, T, D)
+        return self.out(y)
+
+    # ------------------------------------------------------------- inference
+    def forward_step(self, x, cos, sin, cache, in_chunk_pos, mem=None):
+        """
+        Инкрементальный шаг: x [B,n,D] — n новых токенов внутри одного чанка.
+        cache: dict(k_prev, v_prev, k_cur, v_cur) для local, или (k, v) для full.
+        in_chunk_pos: позиция первого нового токена внутри чанка.
+        mem: (km, vm, bias) уже спроецированная память для текущего чанка или None.
+        """
+        cfg = self.cfg
+        B, n, D = x.shape
+        q, k, v = self.qkv(x).chunk(3, dim=-1)
+        q, k, v = self.split(q), self.split(k), self.split(v)
+        q_r, k_r = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        scale = 1.0 / math.sqrt(self.dh)
+
+        if cfg.mode == "full":
+            cache["k"] = k_r if cache.get("k") is None else torch.cat([cache["k"], k_r], 2)
+            cache["v"] = v if cache.get("v") is None else torch.cat([cache["v"], v], 2)
+            Tk = cache["k"].shape[2]
+            mask = torch.ones(n, Tk, dtype=torch.bool, device=x.device).tril(Tk - n)
+            y = F.scaled_dot_product_attention(q_r, cache["k"], cache["v"], attn_mask=mask)
+            return self.out(y.transpose(1, 2).reshape(B, n, D))
+
+        cache["k_cur"] = k_r if cache.get("k_cur") is None else torch.cat([cache["k_cur"], k_r], 2)
+        cache["v_cur"] = v if cache.get("v_cur") is None else torch.cat([cache["v_cur"], v], 2)
+        ks, vs = [cache["k_cur"]], [cache["v_cur"]]
+        n_prev = 0
+        if cache.get("k_prev") is not None:
+            ks.insert(0, cache["k_prev"]); vs.insert(0, cache["v_prev"])
+            n_prev = cache["k_prev"].shape[2]
+        kl, vl = torch.cat(ks, 2), torch.cat(vs, 2)
+        Tc = cache["k_cur"].shape[2]
+        # запрос i (абс. внутри чанка in_chunk_pos+i) видит весь prev и cur[:in_chunk_pos+i+1]
+        qi = torch.arange(n, device=x.device)[:, None] + in_chunk_pos
+        kj = torch.arange(Tc, device=x.device)[None, :]
+        m_cur = kj <= qi
+        m = torch.cat([torch.ones(n, n_prev, dtype=torch.bool, device=x.device), m_cur], 1)
+        s_loc = torch.einsum("bhcd,bhsd->bhcs", q_r, kl) * scale
+        s_loc = s_loc.masked_fill(~m, NEG_INF)
+
+        if self.reads_memory and mem is not None:
+            km, vm, bias = mem  # [B,H,S,dh], [B,H,S,dh], [B,S]
+            s_mem = torch.einsum("bhcd,bhsd->bhcs", q, km) * scale + bias[:, None, None, :].to(q.dtype)
+            s = torch.cat([s_loc, s_mem], -1)
+            p = F.softmax(s.float(), -1).to(q.dtype)
+            L = kl.shape[2]
+            y = p[..., :L] @ vl + p[..., L:] @ vm
+        else:
+            p = F.softmax(s_loc.float(), -1).to(q.dtype)
+            y = p @ vl
+        return self.out(y.transpose(1, 2).reshape(B, n, D))
+
+
+_mask_cache = {}
+
+
+def local_mask(nC, C, device, dtype):
+    key = (nC, C, str(device), dtype)
+    if key not in _mask_cache:
+        i = torch.arange(C, device=device)[:, None]
+        j = torch.arange(2 * C, device=device)[None, :]
+        allowed = (j < C) | ((j - C) <= i)  # prev chunk целиком + causal внутри текущего
+        m = torch.zeros(nC, C, 2 * C, device=device, dtype=dtype)
+        m.masked_fill_(~allowed[None], NEG_INF)
+        m[0, :, :C] = NEG_INF  # у первого чанка нет предыдущего
+        _mask_cache[key] = m
+    return _mask_cache[key]
+
+
+class Block(nn.Module):
+    def __init__(self, cfg, reads_memory):
+        super().__init__()
+        self.ln1 = nn.RMSNorm(cfg.d_model)
+        self.attn = Attention(cfg, reads_memory)
+        self.ln2 = nn.RMSNorm(cfg.d_model)
+        self.mlp = MLP(cfg)
+        self.drop = nn.Dropout(cfg.dropout)
+
+    def forward_parallel(self, x, cos, sin, mem=None):
+        x = x + self.drop(self.attn.forward_parallel(self.ln1(x), cos, sin, mem))
+        return x + self.drop(self.mlp(self.ln2(x)))
+
+    def forward_step(self, x, cos, sin, cache, icp, mem=None):
+        x = x + self.attn.forward_step(self.ln1(x), cos, sin, cache, icp, mem)
+        return x + self.mlp(self.ln2(x))
+
+
+# ----------------------------------------------------------------------------
+# Писатель энграмм и роутер
+# ----------------------------------------------------------------------------
+class EngramWriter(nn.Module):
+    """Сжимает C скрытых состояний чанка в M латентов (cross-attention с M обучаемыми запросами)."""
+
+    def __init__(self, cfg: EngramConfig):
+        super().__init__()
+        D = cfg.d_model
+        self.cfg = cfg
+        self.H = cfg.n_head
+        self.ln = nn.RMSNorm(D)
+        self.pos = nn.Parameter(torch.randn(cfg.chunk, D) * 0.02)
+        self.queries = nn.Parameter(torch.randn(cfg.slots, D) * 0.02)
+        self.kv = nn.Linear(D, 2 * D, bias=False)
+        self.o = nn.Linear(D, D, bias=False)
+        self.ln2 = nn.RMSNorm(D)
+        self.mlp = MLP(cfg)
+        self.to_lat = nn.Linear(D, cfg.d_latent, bias=False)
+        self.lat_norm = nn.RMSNorm(cfg.d_latent)
+        # сигнатура чанка для индекса
+        self.to_sig = nn.Linear(cfg.d_latent, cfg.d_sig, bias=False)
+
+    def forward(self, h):
+        """h [B,nC,C,D] -> latents [B,nC,M,dl], sig [B,nC,d_sig] (нормированная)"""
+        B, nC, C, D = h.shape
+        H, dh = self.H, D // self.H
+        x = self.ln(h) + self.pos[:C]
+        k, v = self.kv(x).chunk(2, -1)
+        k = k.view(B, nC, C, H, dh).transpose(2, 3)  # [B,nC,H,C,dh]
+        v = v.view(B, nC, C, H, dh).transpose(2, 3)
+        q = self.queries.view(1, 1, -1, H, dh).transpose(2, 3).expand(B, nC, H, -1, dh)
+        y = F.scaled_dot_product_attention(q, k, v)  # [B,nC,H,M,dh]
+        y = y.transpose(2, 3).reshape(B, nC, -1, D)
+        z = self.queries + self.o(y)
+        z = z + self.mlp(self.ln2(z))
+        lat = self.lat_norm(self.to_lat(z))
+        sig = F.normalize(self.to_sig(lat.mean(2)), dim=-1)
+        return lat, sig
+
+
+class Router(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.q = nn.Linear(cfg.d_model, cfg.d_sig, bias=False)
+        self.ln = nn.RMSNorm(cfg.d_model)
+        self.log_tau = nn.Parameter(torch.tensor(math.log(10.0)))
+
+    def query(self, h_last):  # [..., D] -> [..., d_sig]
+        return F.normalize(self.q(self.ln(h_last)), dim=-1)
+
+    def logits(self, q, sig):  # q [B,J,ds], sig [B,I,ds] -> [B,J,I]
+        return torch.einsum("bjd,bid->bji", q, sig) * self.log_tau.exp()
+
+
+# ----------------------------------------------------------------------------
+# Модель
+# ----------------------------------------------------------------------------
+class EngramLM(nn.Module):
+    def __init__(self, cfg: EngramConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.emb = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        use_mem = cfg.mode == "engram"
+        self.blocks = nn.ModuleList(
+            [Block(cfg, reads_memory=use_mem and i >= cfg.write_layer) for i in range(cfg.n_layer)]
+        )
+        self.ln_f = nn.RMSNorm(cfg.d_model)
+        self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.head.weight = self.emb.weight
+        if use_mem:
+            self.writer = EngramWriter(cfg)
+            self.router = Router(cfg)
+        self.apply(self._init)
+
+    @staticmethod
+    def _init(m):
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, std=0.02)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, std=0.02)
+
+    def num_params(self):
+        return sum(p.numel() for p in self.parameters())
+
+    # ---------------------------------------------------------------- routing
+    def route_parallel(self, h_w, lat, sig, k):
+        """
+        Для каждого чанка j выбрать top-k чанков из кандидатов i <= j-2,
+        запрос — из последнего токена чанка j-lag.
+        Возвращает idx [B,nC,k], bias [B,nC,k] (= log p роутера, -inf для пустых).
+        """
+        cfg = self.cfg
+        B, nC = sig.shape[:2]
+        C, lag = cfg.chunk, cfg.route_lag
+        last = h_w.view(B, nC, C, -1)[:, :, -1]  # [B,nC,D] — последний токен каждого чанка
+        q_src = torch.cat([last.new_zeros(B, lag, last.shape[-1]), last[:, :-lag]], 1) if nC > lag else last.new_zeros(B, nC, last.shape[-1])
+        q = self.router.query(q_src)
+        logit = self.router.logits(q, sig).float()  # [B,nC,nC]
+        j = torch.arange(nC, device=sig.device)[:, None]
+        i = torch.arange(nC, device=sig.device)[None, :]
+        valid = i <= j - 2
+        logit = logit.masked_fill(~valid, NEG_INF)
+        has = valid.any(-1)  # [nC]
+        logp = torch.log_softmax(torch.where(has[:, None], logit, torch.zeros_like(logit)), -1)
+        logp = logp.masked_fill(~valid, NEG_INF)
+        kk = min(k, nC)
+        val, idx = logp.topk(kk, dim=-1)
+        return idx, val
+
+    # ---------------------------------------------------------- parallel fwd
+    def forward(self, tokens, targets=None, return_aux=False):
+        cfg = self.cfg
+        B, T = tokens.shape
+        C = cfg.chunk
+        pad = (-T) % C if cfg.mode != "full" else 0
+        if pad:
+            tokens = F.pad(tokens, (0, pad))
+        Tp = tokens.shape[1]
+        pos = torch.arange(Tp, device=tokens.device)
+        cos, sin = rope_cos_sin(pos, cfg.head_dim)
+        x = self.emb(tokens)
+        mem = None
+        aux = {}
+        for li, blk in enumerate(self.blocks):
+            if cfg.mode == "engram" and li == cfg.write_layer:
+                nC = Tp // C
+                lat, sig = self.writer(x.view(B, nC, C, -1))
+                k = cfg.train_top_k if self.training else cfg.top_k
+                idx, bias = self.route_parallel(x, lat, sig, k)
+                g = idx.clamp_min(0)
+                lat_sel = torch.gather(
+                    lat[:, None].expand(B, nC, nC, cfg.slots, cfg.d_latent), 2,
+                    g[..., None, None].expand(B, nC, g.shape[-1], cfg.slots, cfg.d_latent),
+                )
+                mem = (lat_sel, bias)
+                aux = dict(idx=idx, bias=bias)
+            x = blk.forward_parallel(x, cos, sin, mem)
+        logits = self.head(self.ln_f(x))[:, :T]
+        loss = None
+        if targets is not None:
+            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1), ignore_index=-100)
+        if return_aux:
+            return logits, loss, aux
+        return logits, loss

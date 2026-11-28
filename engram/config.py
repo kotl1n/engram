@@ -1,0 +1,46 @@
+from dataclasses import dataclass, asdict
+
+
+@dataclass
+class EngramConfig:
+    # --- обычные параметры LM ---
+    vocab_size: int = 256
+    d_model: int = 512
+    n_layer: int = 8
+    n_head: int = 8
+    mlp_mult: int = 4
+    dropout: float = 0.0
+
+    # --- режим работы с контекстом ---
+    # 'engram' : локальное окно + извлекаемая память энграмм (наша архитектура)
+    # 'local'  : только локальное окно (абляция: "что будет без памяти")
+    # 'full'   : обычный трансформер с полным KV (бейзлайн)
+    mode: str = "engram"
+
+    # --- параметры памяти ---
+    chunk: int = 64          # C: размер чанка; локальное окно = предыдущий чанк + текущий
+    slots: int = 4           # M: сколько энграмм-векторов пишется на один чанк
+    d_latent: int = 256      # размер энграммы (общий для всех слоёв!)
+    d_sig: int = 64          # размер сигнатуры чанка (индекс, всегда в VRAM)
+    write_layer: int = 3     # энграммы пишутся из выхода блока write_layer-1;
+                             # блоки >= write_layer читают память
+    top_k: int = 8           # сколько чанков подгружать на инференсе
+    train_top_k: int = 0     # top-k на обучении (0 -> = top_k)
+    route_lag: int = 1       # 1: запрос к памяти считается в конце чанка j-1
+                             # 2: в конце j-2 -> загрузка с SSD полностью
+                             #    перекрывается генерацией целого чанка
+
+    def __post_init__(self):
+        assert self.d_model % self.n_head == 0
+        assert self.mode in ("engram", "local", "full")
+        assert 1 <= self.write_layer < self.n_layer
+        assert self.route_lag in (1, 2)
+        if self.train_top_k <= 0:
+            self.train_top_k = self.top_k
+
+    @property
+    def head_dim(self):
+        return self.d_model // self.n_head
+
+    def to_dict(self):
+        return asdict(self)
