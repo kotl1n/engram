@@ -8,12 +8,12 @@ llama.cpp (коммит в `BASE_COMMIT`), который можно собра�
 ```bash
 git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
 git checkout $(cat /path/to/engram/engine/llama.cpp/BASE_COMMIT)
-git apply /path/to/engram/engine/llama.cpp/0001-engram-window.patch
+git apply /path/to/engram/engine/llama.cpp/engram.patch
 cmake -B build -DCMAKE_BUILD_TYPE=Release        # для NVIDIA: -DGGML_CUDA=ON
-cmake --build build -j --target llama-cli llama-simple llama-bench llama-perplexity
+cmake --build build -j --target llama-engram llama-cli llama-bench
 ```
 
-## Этап 1: окно Engram и постоянный KV-кэш (готов, `0001-engram-window.patch`)
+## Этап 1: окно Engram и постоянный KV-кэш (готов)
 
 Новый тип окна `LLAMA_SWA_TYPE_ENGRAM`: токен видит предыдущий и текущий чанк плюс
 первые `LLAMA_ENGRAM_SINKS` токенов (sink-токены, на них опираются предобученные модели).
@@ -36,20 +36,38 @@ LLAMA_ENGRAM_CHUNK=128 LLAMA_ENGRAM_SINKS=4 ./build/bin/llama-cli -m Lin-1.1-Eps
 Ограничение этапа 1: память о том, что вышло из окна, ещё не подключена. Модель видит только
 sinks и окно. Это нижний слой Engram, на который садятся этапы 2 и 3.
 
-## Этап 2: слоты энграмм (план)
+## Этап 2: слоты энграмм (готов)
 
-1. **GGUF.** Ключи `qwen2.engram.{chunk,sinks,slots,write_layer,top_k,reread_k}` и тензоры
-   `engram.writer.*`, `engram.router.*`, `blk.N.engram_adapter.weight`. Конвертер берёт их из
-   `runs/<name>/engram_adapter.pt` (выход `convert_hf.py distill`). Переменные окружения уходят.
-2. **Скрытое состояние слоя W.** Граф отдаёт выход блока `write_layer` как именованный
-   выходной тензор; на границе чанка хост берёт последние C строк.
-3. **Writer и роутер** — маленький отдельный граф ggml на границе чанка: пулинг C состояний
-   в M латентов, сигнатура, скоринг против индекса сигнатур, top-k. Индекс сигнатур живёт в
-   памяти бэкенда; энграммы — в append-only файле (mmap), как `QwenEngramStore`.
-4. **Внимание к слотам.** Для слоёв `>= W` в `build_attn` добавляются k·M ключей/значений,
-   посчитанных из латентов через адаптер и замороженные `attn_norm`/`wk`/`wv` слоя, с RoPE
-   на виртуальной позиции перед окном. Они подаются как входной тензор графа, обновляемый
-   раз в чанк, и склеиваются с видом KV-кэша; маска получает столбцы с `log p` роутера.
+```bash
+python engine/llama.cpp/export_engram.py --model models/lin --adapter runs/lin_engram --out engram.bin
+./build/bin/llama-engram -m Lin-1.1-Epsilon-Q8_0.gguf -a engram.bin -p "..." -n 256
+```
+
+Устройство:
+- **Ядро** (`src/llama-engram.{h,cpp}`, `include/llama-engram.h`): состояние Engram и вход графа.
+  В `models/qwen2.cpp` слои `>= write_layer` пропускают латенты через адаптер слоя и свои
+  замороженные `attn_norm`/`wk`/`wv`, ставят RoPE на виртуальную позицию и дописывают
+  получившиеся K/V к окну (`build_attn_engram` в `llama-graph.cpp`). Маска получает столбцы
+  с `log p` роутера; один вызов flash attention.
+- **Драйвер** (`examples/engram/engram.cpp`, бинарник `llama-engram`): захватывает выход
+  слоя `write_layer-1` через eval-callback, на хосте считает writer (пулинг чанка в M латентов)
+  и роутер (top-k по сигнатурам), ведёт хранилище энграмм и перед каждым блоком подаёт выбранные
+  слоты. Адаптеры лежат в отдельном буфере бэкенда; формат файла — `export_engram.py`.
+
+Проверка (`verify_vs_pytorch.py`): один и тот же текст (1536 токенов, 12 чанков) через
+PyTorch-эталон `engram/qwen.py` (fp32) и через llama.cpp (f32 GGUF):
+
+| режим | NLL PyTorch | NLL llama.cpp | среднее \|Δ\| на токен |
+|---|---|---|---|
+| без памяти | 1.7899 | 1.7899 | 0.0011 |
+| с памятью | 1.7857 | 1.7858 | 0.0012 |
+
+Остаток — точность f16 во flash attention. Адаптеры, обученные `convert_hf.py distill`,
+переносятся в движок без изменений.
+
+Ограничения прототипа: одно состояние Engram на процесс; адаптеры в CPU-буфере (на GPU
+будут копироваться каждый шаг — для CUDA их надо положить в буфер устройства); префилл идёт
+блоками по `route_every` токенов; перечитывания пока нет.
 
 ## Этап 3: перечитывание (план)
 
