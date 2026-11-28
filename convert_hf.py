@@ -128,6 +128,55 @@ def cmd_distill(a):
     m.save_engram(a.out)
 
 
+# --------------------------------------------------------------------------- distill-router
+def cmd_distill_router(a):
+    """Роутер учится предсказывать, на какие старые чанки смотрит исходная модель (её внимание)."""
+    torch.manual_seed(a.seed)
+    m = load(a)
+    c = m.c
+    for p in m.parameters():
+        p.requires_grad_(False)
+    params = list(m.router.parameters())
+    for p in params:
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
+    layers = list(range(c.write_layer, c.num_hidden_layers, a.layer_stride))
+    print(f"router params {sum(p.numel() for p in params)/1e6:.2f}M; teacher layers {layers}; route_every {c.route_every or c.chunk}", flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    src_cfg = json.load(open(os.path.join(a.adapter, "engram_config.json"))) if a.adapter else {}
+    json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "teacher-attention"},
+              open(os.path.join(a.out, "engram_config.json"), "w"), indent=1)
+    it_data = batches(a.data, a.bs, a.seq, a.seed + 1)
+    log = open(os.path.join(a.out, "log.jsonl"), "a")
+    t0 = time.time()
+    for it in range(1, a.steps + 1):
+        for gp in opt.param_groups:
+            gp["lr"] = a.lr * min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
+        x = next(it_data)[:, :-1].to(a.device)
+        mass = m.teacher_chunk_attention(x, layers)          # [B,G,nC]
+        logp, valid = m.router_blocks(x)
+        tgt = mass * valid
+        tot = tgt.sum(-1, keepdim=True)
+        rows = (tot[..., 0] > 1e-6) & valid.any(-1)[None]
+        p = tgt / tot.clamp_min(1e-12)
+        kl = (p * (torch.log(p.clamp_min(1e-12)) - logp.masked_fill(~valid, 0))).masked_fill(~valid, 0).sum(-1)
+        loss = kl[rows].mean()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step(); opt.zero_grad(set_to_none=True)
+        if it % 10 == 0:
+            with torch.no_grad():
+                k = c.top_k
+                got = torch.gather(p, -1, logp.topk(k, -1).indices).sum(-1)
+                best = p.topk(k, -1).values.sum(-1)
+                cap = (got[rows] / best[rows].clamp_min(1e-12)).mean().item()
+                top1 = (logp.argmax(-1) == p.argmax(-1))[rows].float().mean().item()
+            rec = dict(it=it, kl=round(loss.item(), 4), captured_vs_oracle_topk=round(cap, 4), top1_agree=round(top1, 4),
+                       s_per_it=round((time.time() - t0) / it, 2))
+            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+    m.save_engram(a.out)
+
+
 # --------------------------------------------------------------------------- eval
 @torch.no_grad()
 def nll_by_pos(logits_fn, x, edges):
@@ -253,6 +302,11 @@ def main():
     p.add_argument("--adapter_lr_mult", type=float, default=0.1); p.add_argument("--warmup", type=int, default=30)
     p.add_argument("--kl_slice", type=int, default=512); p.add_argument("--save_every", type=int, default=100)
     p.add_argument("--seed", type=int, default=0); p.add_argument("--adapter"); add_engram_args(p)
+    p = sp.add_parser("distill-router"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
+    p.add_argument("--adapter"); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=400)
+    p.add_argument("--seq", type=int, default=4096); p.add_argument("--bs", type=int, default=1); p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--warmup", type=int, default=20); p.add_argument("--layer_stride", type=int, default=3)
+    p.add_argument("--seed", type=int, default=0); add_engram_args(p)
     p = sp.add_parser("eval"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
     p.add_argument("--adapter"); p.add_argument("--ctx", type=int, nargs="+", default=[4096]); p.add_argument("--n", type=int, default=2)
     p.add_argument("--passkey", action="store_true"); p.add_argument("--passkey_ctx", type=int, nargs="+", default=[4096, 16384])
@@ -265,7 +319,8 @@ def main():
     p.add_argument("--disk_path", default="/tmp/engram_gen"); add_engram_args(p)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
-    {"prepare": cmd_prepare, "distill": cmd_distill, "eval": cmd_eval, "generate": cmd_generate}[a.cmd](a)
+    {"prepare": cmd_prepare, "distill": cmd_distill, "distill-router": cmd_distill_router,
+     "eval": cmd_eval, "generate": cmd_generate}[a.cmd](a)
 
 
 if __name__ == "__main__":
