@@ -45,6 +45,8 @@ def main():
     ap.add_argument("--needles", type=int, default=8)
     ap.add_argument("--far_gap", type=int, default=0,
                     help="recall: мин. расстояние до иголок на оценке (0 -> n_layer*2C, дальше эстафеты по слоям)")
+    ap.add_argument("--curriculum_hold", type=float, default=0.15,
+                    help="recall: доля шагов в начале, когда иголки лежат рядом с вопросом")
     ap.add_argument("--curriculum", type=float, default=0.5,
                     help="recall: доля шагов, за которую расстояние до иголок растёт от 0 до полного")
     ap.add_argument("--data"); ap.add_argument("--val")
@@ -87,7 +89,8 @@ def main():
         if a.task == "recall":
             if not train:  # оценка: только дальние иголки
                 return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=far_gap)
-            frac = 1.0 if a.curriculum <= 0 else min(1.0, it / (a.curriculum * a.steps))
+            h = a.curriculum_hold * a.steps
+            frac = 1.0 if a.curriculum <= 0 else min(1.0, max(0.0, it - h) / (a.curriculum * a.steps))
             span = int(3 * a.needles * 2 + frac * a.seq)
             gap = int(g.integers(0, far_gap + 1)) if frac >= 1 else 0
             return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=gap, span=span)
