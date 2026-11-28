@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--top_k", type=int, default=None)
     ap.add_argument("--train_top_k", type=int, default=None)
     ap.add_argument("--route_lag", type=int, default=1)
+    ap.add_argument("--reread_k", type=int, default=0, help="перечитывание: сколько чанков из top_k читать по сырым токенам")
     ap.add_argument("--needles", type=int, default=8)
     ap.add_argument("--far_gap", type=int, default=0,
                     help="recall: мин. расстояние до иголок на оценке (0 -> n_layer*2C, дальше эстафеты по слоям)")
@@ -62,6 +63,7 @@ def main():
     kw = dict(PRESETS[a.preset])
     if a.top_k: kw["top_k"] = a.top_k
     if a.train_top_k: kw["train_top_k"] = a.train_top_k
+    if a.reread_k: kw["reread_k"] = a.reread_k
     vocab = a.vocab or (256 if a.task == "recall" else 50304)
     cfg = EngramConfig(vocab_size=vocab, mode=a.mode, route_lag=a.route_lag, **kw)
     model = EngramLM(cfg).to(dev)
@@ -78,6 +80,7 @@ def main():
 
     # Локальные окна складываются через слои: эффективная досягаемость local ~ n_layer * 2C.
     far_gap = a.far_gap or cfg.n_layer * 2 * cfg.chunk
+    far_gap = min(far_gap, a.seq - 3 * a.needles * 3)  # оставить место под иголки и запросы
 
     def get_batch(g, train=True, it=None):
         if a.task == "recall":

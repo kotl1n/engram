@@ -26,6 +26,9 @@ class EngramConfig:
                              # блоки >= write_layer читают память
     top_k: int = 8           # сколько чанков подгружать на инференсе
     train_top_k: int = 0     # top-k на обучении (0 -> = top_k)
+    # --- перечитывание (прототип 2) ---
+    reread_k: int = 0        # сколько лучших чанков из top_k "перечитывать" по сырым токенам (0 = выкл)
+    reader_layers: int = 2   # глубина Reader (двунаправленный, ширина d_latent)
     route_lag: int = 1       # 1: запрос к памяти считается в конце чанка j-1
                              # 2: в конце j-2 -> загрузка с SSD полностью
                              #    перекрывается генерацией целого чанка
@@ -35,6 +38,7 @@ class EngramConfig:
         assert self.mode in ("engram", "local", "full")
         assert 1 <= self.write_layer < self.n_layer
         assert self.route_lag in (1, 2)
+        assert self.reread_k <= self.top_k
         if self.train_top_k <= 0:
             self.train_top_k = self.top_k
 
