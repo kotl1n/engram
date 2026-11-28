@@ -21,6 +21,7 @@ from engram.data import recall_batch, TokenFile
 
 PRESETS = {
     "tiny":  dict(d_model=128, n_layer=4, n_head=4, chunk=32, slots=4, d_latent=128, d_sig=32, write_layer=2),
+    "recall": dict(d_model=256, n_layer=4, n_head=4, chunk=64, slots=4, d_latent=128, d_sig=32, write_layer=2),
     "small": dict(d_model=512, n_layer=8, n_head=8, chunk=64, slots=4, d_latent=256, d_sig=64, write_layer=3),
     "base":  dict(d_model=768, n_layer=12, n_head=12, chunk=64, slots=4, d_latent=384, d_sig=64, write_layer=4),
 }
