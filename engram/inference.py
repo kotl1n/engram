@@ -42,8 +42,9 @@ class EngramState:
                 if torch.is_tensor(t):
                     b += t.numel() * t.element_size()
         if self.cur_mem is not None:
-            for km, vm, bias in self.cur_mem:
-                b += km.numel() * km.element_size() * 2
+            for m in self.cur_mem:
+                if m is not None:
+                    b += m[0].numel() * m[0].element_size() * 2
         if self.store is not None:
             b += self.store.resident_bytes()
         b += sum(t.numel() * t.element_size() for t in self.wbuf)
@@ -113,7 +114,7 @@ def _end_chunk(st: EngramState, c):
         return
     q = model.router.query(h[:, -1])[:, None]  # [B,1,ds]
     sig_all = st.store.signatures()[:, :n_cand]
-    logit = model.router.logits(q, sig_all).float()[:, 0]  # [B,n_cand]
+    logit = model.router.logits(q.float(), sig_all.float()).float()[:, 0]  # [B,n_cand]
     logp = torch.log_softmax(logit, -1)
     k = min(cfg.top_k, n_cand)
     val, idx = logp.topk(k, -1)
