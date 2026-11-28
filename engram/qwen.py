@@ -434,6 +434,88 @@ class QwenEngram(nn.Module):
         x = x + layer.o_proj(y)
         return x + layer.mlp(layer.post_attention_layernorm(x))
 
+    # ------------------------------------------------------- обучение роутера по вниманию учителя
+    @torch.no_grad()
+    def teacher_chunk_attention(self, ids, layers, q_slice=256):
+        """
+        Доля внимания исходной модели (полное causal-внимание) на каждый чанк, для каждого блока
+        route_every токенов: [B, G, nC]. Усреднение по головам, запросам блока и слоям `layers`.
+        Позиции sink-токенов исключены (на них всегда большая доля, и они и так видны).
+        """
+        c = self.c
+        B, T = ids.shape
+        C, S = c.chunk, c.sinks
+        Rb = c.route_every or C
+        nC, G = T // C, T // Rb
+        H, KV, dh = c.num_attention_heads, c.num_key_value_heads, c.head_dim
+        rep = H // KV
+        pos = torch.arange(T, device=ids.device)
+        x = self.embed_tokens(ids)
+        cos, sin = rope_cs(pos, dh, c.rope_theta, x.dtype)
+        mass = torch.zeros(B, G, nC, device=ids.device)
+        for l, layer in enumerate(self.layers):
+            q, k, v = layer.qkv(layer.input_layernorm(x))
+            q, k = rot(q, cos, sin), rot(k, cos, sin)
+            if l in layers:
+                kk, vv = gqa(k, rep), gqa(v, rep)
+                ys = []
+                for s0 in range(0, T, q_slice):
+                    qs = q[:, :, s0:s0 + q_slice]
+                    sc = (qs.float() @ kk.float().transpose(-1, -2)) / math.sqrt(dh)   # [B,H,q,T]
+                    qi = torch.arange(s0, s0 + qs.shape[2], device=ids.device)[:, None]
+                    sc = sc.masked_fill(pos[None, :] > qi, NEG)
+                    pr = torch.softmax(sc, -1)
+                    ys.append((pr.to(vv.dtype) @ vv))
+                    pm = pr.mean(1)                                                  # [B,q,T]
+                    pm[..., :S] = 0
+                    pc = pm.view(B, -1, nC, C).sum(-1)                               # [B,q,nC]
+                    g0 = s0 // Rb
+                    mass[:, g0:g0 + pc.shape[1] // Rb] += pc.view(B, -1, Rb, nC).mean(2)
+                y = torch.cat(ys, 2)
+            else:
+                y = F.scaled_dot_product_attention(q, gqa(k, rep), gqa(v, rep), is_causal=True)
+            x = x + layer.o_proj(y.transpose(1, 2).reshape(B, T, -1))
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+        return mass / len(layers)
+
+    def router_blocks(self, ids):
+        """log p роутера по чанкам-кандидатам для каждого блока: [B, G, nC] (-inf вне кандидатов)."""
+        c = self.c
+        B, T = ids.shape
+        C, W = c.chunk, c.write_layer
+        Rb = c.route_every or C
+        nC, nb = T // C, C // Rb
+        G = nC * nb
+        dev = ids.device
+        pos = torch.arange(T, device=dev)
+        x = self.embed_tokens(ids)
+        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)
+        cosc, sinc = cos.view(nC, C, -1)[None, None], sin.view(nC, C, -1)[None, None]
+        i = torch.arange(C, device=dev)[:, None]
+        j = torch.arange(2 * C, device=dev)[None, :]
+        lm = torch.zeros(nC, C, 2 * C, device=dev)
+        lm.masked_fill_(~((j < C) | ((j - C) <= i))[None], NEG)
+        lm[0, :, :C] = NEG
+        lmb = lm.view(nC, nb, Rb, 2 * C).reshape(G, Rb, 2 * C)
+        sink_b = torch.zeros(nC, 1, c.sinks, device=dev)
+        sink_b[:2] = NEG
+        sink_b = sink_b.repeat_interleave(nb, 0)
+        with torch.no_grad():
+            for l in range(W):
+                x = self._layer_fwd(l, x, None, cosc, sinc, lmb, sink_b)
+            z = self.writer(x.view(B, nC, C, -1))
+            hb = x.view(B, G, Rb, -1)[:, :, -1]
+            q_src = torch.cat([hb[:, :1] * 0, hb[:, :-1]], 1)
+        sig = self.router.sig(z)
+        qr = self.router.query(q_src)
+        logit = torch.einsum("bgd,bid->bgi", qr, sig) * self.router.log_tau.exp().float()
+        n_valid = ((torch.arange(G, device=dev) // nb) - 1).clamp_min(0)
+        valid = torch.arange(nC, device=dev)[None, :] < n_valid[:, None]
+        logit = logit.masked_fill(~valid, NEG)
+        has = valid.any(-1)
+        logp = torch.log_softmax(torch.where(has[:, None], logit, torch.zeros_like(logit)), -1)
+        return logp.masked_fill(~valid, NEG), valid
+
     def save_engram(self, path):
         os.makedirs(path, exist_ok=True)
         sd = {k: v for k, v in self.state_dict().items() if k.startswith(("writer", "router", "adapters"))}
