@@ -53,6 +53,7 @@ class QwenEngramConfig:
     reread_k: int = 2
     d_sig: int = 64
     mem_offset: int = 0      # виртуальное расстояние слотов энграмм до начала окна (0 -> = chunk)
+    route_every: int = 0     # перевыбор памяти каждые R токенов (0 -> = chunk, раз в чанк)
 
     @property
     def head_dim(self):
@@ -316,107 +317,122 @@ class QwenEngram(nn.Module):
         cos, sin = rope_cs(vpos[:, None].expand(-1, k.shape[-2]), self.c.head_dim, self.c.rope_theta, k.dtype)
         return rot(k, cos[:, None], sin[:, None]), v
 
+    def reread_all(self, ids):
+        """K/V каждого чанка, пересчитанные замороженной моделью: по слоям [B,nC,KV,C,dh]."""
+        c = self.c
+        B, T = ids.shape
+        C, S = c.chunk, c.sinks
+        nC = T // C
+        chunks = ids.view(B, nC, C)
+        src = torch.arange(nC, device=ids.device)[None].expand(B, nC)
+        prev = torch.cat([chunks[:, :1], chunks[:, :-1]], 1)
+        sinks = ids[:, :S][:, None].expand(B, nC, S)
+        seq, pp, km = self.reread_inputs(prev.reshape(-1, C), chunks.reshape(-1, C),
+                                         sinks.reshape(-1, S), src.reshape(-1))
+        kvs = self.reread_kv(seq, pp, km)
+        return [(k.view(B, nC, *k.shape[1:]), v.view(B, nC, *v.shape[1:])) for k, v in kvs]
+
     def forward(self, ids, return_aux=False, return_hidden=False, checkpoint=False):
-        """Параллельный engram-forward (обучение/оценка). ids [B,T], T кратно chunk."""
+        """
+        Параллельный engram-forward (обучение/оценка). ids [B,T], T кратно chunk.
+        Роутинг на уровне блоков из route_every токенов: блок g выбирает память по скрытому
+        состоянию последнего токена блока g-1; кандидаты — чанки <= (чанк блока) - 2.
+        """
         c = self.c
         B, T = ids.shape
         C, S, W, M = c.chunk, c.sinks, c.write_layer, c.slots
-        assert T % C == 0
-        nC = T // C
+        Rb = c.route_every or C
+        assert T % C == 0 and C % Rb == 0
+        nC, nb = T // C, C // Rb
+        G = nC * nb
         dev = ids.device
-        rep = c.num_attention_heads // c.num_key_value_heads
         pos = torch.arange(T, device=dev)
         x = self.embed_tokens(ids)
         cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)
         cosc, sinc = cos.view(nC, C, -1)[None, None], sin.view(nC, C, -1)[None, None]
 
-        # маски
         i = torch.arange(C, device=dev)[:, None]
         j = torch.arange(2 * C, device=dev)[None, :]
         lm = torch.zeros(nC, C, 2 * C, device=dev)
         lm.masked_fill_(~((j < C) | ((j - C) <= i))[None], NEG)
         lm[0, :, :C] = NEG
+        lmb = lm.view(nC, nb, Rb, 2 * C).reshape(G, Rb, 2 * C)
         sink_b = torch.zeros(nC, 1, S, device=dev)
         sink_b[:2] = NEG  # для чанков 0,1 sinks уже в окне
+        sink_b = sink_b.repeat_interleave(nb, 0)  # [G,1,S]
 
         mem = None
         aux = {}
-        for l, layer in enumerate(self.layers):
+        for l in range(len(self.layers)):
             if l == W:
                 hc = x.view(B, nC, C, -1)
-                z = self.writer(hc)                              # [B,nC,M,D]
-                sig = self.router.sig(z)                         # [B,nC,ds]
-                q_src = torch.cat([hc[:, :1, -1] * 0, hc[:, :-1, -1]], 1)  # конец предыдущего чанка
-                qr = self.router.query(q_src)
-                n_valid = (torch.arange(nC, device=dev) - 1).clamp_min(0)  # кандидаты i <= j-2
-                idx, logp = self.route(qr, sig, n_valid)          # [B,nC,k]
+                z = self.writer(hc)                               # [B,nC,M,D]
+                sig = self.router.sig(z)                          # [B,nC,ds]
+                hb = x.view(B, G, Rb, -1)[:, :, -1]               # последний токен каждого блока
+                qr = self.router.query(torch.cat([hb[:, :1] * 0, hb[:, :-1]], 1))
+                blk_chunk = torch.arange(G, device=dev) // nb
+                idx, logp = self.route(qr, sig, (blk_chunk - 1).clamp_min(0))  # [B,G,k]
                 k_ = idx.shape[-1]
                 g = idx.clamp_min(0)
-                z_sel = torch.gather(z[:, None].expand(B, nC, nC, M, z.shape[-1]), 2,
-                                     g[..., None, None].expand(B, nC, k_, M, z.shape[-1]))
+                bidx = torch.arange(B, device=dev)[:, None, None]
+                z_sel = z[bidx, g]                                # [B,G,k,M,D]
                 R = min(c.reread_k, k_)
-                rr = None
-                if R > 0:  # перечитывание: пересчёт K/V замороженной моделью
-                    chunks = ids.view(B, nC, C)
-                    src = g[..., :R].reshape(B, -1)              # [B, nC*R]
-                    bidx = torch.arange(B, device=dev)[:, None].expand_as(src)
-                    cur = chunks[bidx, src]
-                    prev = chunks[bidx, (src - 1).clamp_min(0)]
-                    sinks = ids[:, :S][:, None].expand(B, src.shape[1], S)
-                    seq, pp, km = self.reread_inputs(prev.reshape(-1, C), cur.reshape(-1, C),
-                                                     sinks.reshape(-1, S), src.reshape(-1))
-                    rr = self.reread_kv(seq, pp, km)            # по слоям: [B*nC*R, KV, C, dh]
-                mem = (z_sel, logp, rr, R)
+                rr = self.reread_all(ids) if R > 0 else None
+                mem = (z_sel, logp, rr, R, g)
                 aux = dict(idx=idx, logp=logp)
-
             if checkpoint and self.training:
-                x = torch.utils.checkpoint.checkpoint(self._layer_fwd, l, x, mem, cosc, sinc, lm, sink_b, use_reentrant=False)
+                x = torch.utils.checkpoint.checkpoint(self._layer_fwd, l, x, mem, cosc, sinc, lmb, sink_b, use_reentrant=False)
             else:
-                x = self._layer_fwd(l, x, mem, cosc, sinc, lm, sink_b)
-        if return_hidden:
-            out = self.norm(x)
-        else:
-            out = self.logits(x)
+                x = self._layer_fwd(l, x, mem, cosc, sinc, lmb, sink_b)
+        out = self.norm(x) if return_hidden else self.logits(x)
         return (out, aux) if return_aux else out
 
-    def _layer_fwd(self, l, x, mem, cosc, sinc, lm, sink_b):
+    def _layer_fwd(self, l, x, mem, cosc, sinc, lmb, sink_b):
         c = self.c
         layer = self.layers[l]
         B, T, _ = x.shape
         C, S, W, M = c.chunk, c.sinks, c.write_layer, c.slots
-        nC = T // C
+        Rb = c.route_every or C
+        nC, nb = T // C, C // Rb
+        G = nC * nb
+        N = B * G
+        H, KV = c.num_attention_heads, c.num_key_value_heads
+        rep = H // KV
         dev = x.device
-        rep = c.num_attention_heads // c.num_key_value_heads
-        if True:
-            h = layer.input_layernorm(x)
-            q, k, v = layer.qkv(h.view(B, nC, C, -1))           # [B,nC,H|KV,C,dh]
-            q, k = rot(q, cosc.transpose(1, 2), sinc.transpose(1, 2)), rot(k, cosc.transpose(1, 2), sinc.transpose(1, 2))
-            kp = torch.cat([torch.zeros_like(k[:, :1]), k[:, :-1]], 1)
-            vp = torch.cat([torch.zeros_like(v[:, :1]), v[:, :-1]], 1)
-            N = B * nC
-            parts = []
-            ks = k[:, :1, :, :S].expand(B, nC, -1, -1, -1).reshape(N, c.num_key_value_heads, S, -1)
-            vs = v[:, :1, :, :S].expand(B, nC, -1, -1, -1).reshape(N, c.num_key_value_heads, S, -1)
-            parts.append((ks, vs, sink_b[None].expand(B, -1, -1, -1).reshape(N, 1, S)))
-            if mem is not None and l >= W:
-                z_sel, logp, rr, R = mem
-                kk = z_sel.shape[2]
-                vpos = (torch.arange(nC, device=dev) * C - (c.mem_offset or C))
-                km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, nC).reshape(N))
-                parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
-                if rr is not None:
-                    rk, rv = rr[l]
-                    rk = rk.view(B, nC, R, c.num_key_value_heads, C, -1).transpose(2, 3).reshape(N, c.num_key_value_heads, R * C, -1)
-                    rv = rv.view(B, nC, R, c.num_key_value_heads, C, -1).transpose(2, 3).reshape(N, c.num_key_value_heads, R * C, -1)
-                    parts.append((rk, rv, logp[..., :R].repeat_interleave(C, -1).reshape(N, 1, R * C)))
-            parts.append((torch.cat([kp, k], 3).reshape(N, c.num_key_value_heads, 2 * C, -1),
-                          torch.cat([vp, v], 3).reshape(N, c.num_key_value_heads, 2 * C, -1),
-                          lm[None].expand(B, -1, -1, -1).reshape(N, C, 2 * C)))
-            y = self._attend(layer, q.reshape(N, c.num_attention_heads, C, -1), parts, rep)
-            y = y.view(B, nC, c.num_attention_heads, C, -1).permute(0, 1, 3, 2, 4).reshape(B, T, -1)
-            x = x + layer.o_proj(y)
-            x = x + layer.mlp(layer.post_attention_layernorm(x))
-        return x
+        h = layer.input_layernorm(x)
+        q, k, v = layer.qkv(h.view(B, nC, C, -1))                 # [B,nC,H|KV,C,dh]
+        ct, st_ = cosc.transpose(1, 2), sinc.transpose(1, 2)
+        q, k = rot(q, ct, st_), rot(k, ct, st_)
+        kp = torch.cat([torch.zeros_like(k[:, :1]), k[:, :-1]], 1)
+        vp = torch.cat([torch.zeros_like(v[:, :1]), v[:, :-1]], 1)
+
+        def per_block(t):  # [B,nC,...] -> [B*G,...] (повтор для каждого блока чанка)
+            return t[:, :, None].expand(B, nC, nb, *t.shape[2:]).reshape(N, *t.shape[2:])
+
+        qb = q.view(B, nC, H, nb, Rb, -1).permute(0, 1, 3, 2, 4, 5).reshape(N, H, Rb, -1)
+        parts = [(per_block(k[:, :1, :, :S].expand(B, nC, -1, -1, -1)),
+                  per_block(v[:, :1, :, :S].expand(B, nC, -1, -1, -1)),
+                  sink_b[None].expand(B, -1, -1, -1).reshape(N, 1, S))]
+        if mem is not None and l >= W:
+            z_sel, logp, rr, R, g = mem
+            kk = z_sel.shape[2]
+            blk_chunk = torch.arange(G, device=dev) // nb
+            vpos = blk_chunk * C - (c.mem_offset or C)
+            km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, G).reshape(N))
+            parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
+            if rr is not None and R > 0:
+                rk, rv = rr[l]                                    # [B,nC,KV,C,dh]
+                bidx = torch.arange(B, device=dev)[:, None, None]
+                gr = g[..., :R]
+                rk = rk[bidx, gr].transpose(2, 3).reshape(N, KV, R * C, -1)  # [B,G,R,KV,C,dh] -> [N,KV,R*C,dh]
+                rv = rv[bidx, gr].transpose(2, 3).reshape(N, KV, R * C, -1)
+                parts.append((rk, rv, logp[..., :R].repeat_interleave(C, -1).reshape(N, 1, R * C)))
+        parts.append((per_block(torch.cat([kp, k], 3)), per_block(torch.cat([vp, v], 3)),
+                      lmb[None].expand(B, -1, -1, -1).reshape(N, Rb, 2 * C)))
+        y = self._attend(layer, qb, parts, rep)                   # [N,H,Rb,dh]
+        y = y.view(B, nC, nb, H, Rb, -1).permute(0, 1, 2, 4, 3, 5).reshape(B, T, -1)
+        x = x + layer.o_proj(y)
+        return x + layer.mlp(layer.post_attention_layernorm(x))
 
     def save_engram(self, path):
         os.makedirs(path, exist_ok=True)
@@ -482,7 +498,7 @@ class QwenEngramStore:
 
 
 class QwenEngramState:
-    def __init__(self, model: QwenEngram, B, device, backend="device", path=None, capacity=4096):
+    def __init__(self, model: QwenEngram, B, device, backend="device", path=None, capacity=4096, rr_cache=8):
         self.m, self.c, self.B = model, model.c, B
         self.pos = 0
         L = model.c.num_hidden_layers
@@ -491,7 +507,12 @@ class QwenEngramState:
         self.sink_ids = None
         self.cur_mem = None
         self.pending = None
+        self.last_hw = None
         self.store = QwenEngramStore(B, model.c, device, backend, path, capacity)
+        from collections import OrderedDict
+        self.rr = OrderedDict()        # LRU перечитанных чанков (B == 1): chunk -> [(k, v)] по слоям
+        self.rr_cap = rr_cache
+        self.n_reread = 0              # сколько чанков реально пересчитано
 
     def vram_state_bytes(self):
         b = 0
@@ -503,44 +524,69 @@ class QwenEngramState:
                 if mm is not None:
                     for t in mm:
                         b += t.numel() * t.element_size()
+        for kvs in self.rr.values():
+            for k, v in kvs:
+                b += (k.numel() + v.numel()) * k.element_size()
         return b + self.store.vram_bytes()
 
 
+def _q_reread(st: QwenEngramState, src):
+    """K/V чанков src [B,R] по слоям: [B, KV, R*C, dh]. Для B == 1 — через LRU-кэш."""
+    m, c = st.m, st.c
+    B, R = src.shape
+    C, S = c.chunk, c.sinks
+
+    def compute(ids_src):  # [B', R'] -> по слоям [B'*R', KV, C, dh]
+        Bp, Rp = ids_src.shape
+        cur = st.store.get_ids(ids_src)
+        prev = st.store.get_ids((ids_src - 1).clamp_min(0))
+        sinks = st.sink_ids[:Bp, None].expand(Bp, Rp, S)
+        seq, pp, km = m.reread_inputs(prev.reshape(-1, C), cur.reshape(-1, C), sinks.reshape(-1, S), ids_src.reshape(-1))
+        st.n_reread += Bp * Rp
+        return m.reread_kv(seq, pp, km)
+
+    if B != 1:
+        kvs = compute(src)
+        return [(k.view(B, R, *k.shape[1:]).transpose(1, 2).reshape(B, k.shape[1], R * C, -1),
+                 v.view(B, R, *v.shape[1:]).transpose(1, 2).reshape(B, v.shape[1], R * C, -1)) for k, v in kvs]
+    ids = src[0].tolist()
+    miss = [i for i in ids if i not in st.rr]
+    if miss:
+        kvs = compute(torch.tensor([miss], device=src.device))
+        for r, i in enumerate(miss):
+            st.rr[i] = [(k[r:r + 1], v[r:r + 1]) for k, v in kvs]
+    for i in ids:
+        st.rr.move_to_end(i)
+    while len(st.rr) > max(st.rr_cap, R):
+        st.rr.popitem(last=False)
+    L = c.num_hidden_layers
+    return [(torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
+
+
 @torch.no_grad()
-def _q_begin_chunk(st: QwenEngramState, j):
+def _q_begin_block(st: QwenEngramState, g):
     m, c = st.m, st.c
     st.cur_mem = None
-    if st.pending is None or st.pending[0] != j:
+    if st.pending is None or st.pending[0] != g:
         return
     _, idx, logp = st.pending
     st.pending = None
     B, M, C = st.B, c.slots, c.chunk
+    Rb = c.route_every or C
     k_ = idx.shape[1]
     dt = m.embed_tokens.weight.dtype
     z = st.store.get_z(idx).to(dt).reshape(B, k_ * M, -1)
-    vpos = torch.full((B,), j * C - (c.mem_offset or C), device=z.device)
+    vpos = torch.full((B,), (g * Rb // C) * C - (c.mem_offset or C), device=z.device)
     R = min(c.reread_k, k_)
-    rr = None
-    if R > 0:
-        src = idx[:, :R]
-        cur = st.store.get_ids(src)
-        prev = st.store.get_ids((src - 1).clamp_min(0))
-        sinks = st.sink_ids[:, None].expand(B, R, c.sinks)
-        seq, pp, km = m.reread_inputs(prev.reshape(-1, C), cur.reshape(-1, C), sinks.reshape(-1, c.sinks), src.reshape(-1))
-        rr = m.reread_kv(seq, pp, km)
+    rr = _q_reread(st, idx[:, :R]) if R > 0 else None
     mem = []
     for l in range(c.num_hidden_layers):
         if l < c.write_layer:
             mem.append(None); continue
         km_, vm_ = m.mem_kv(l, z, vpos)
-        bias = logp.repeat_interleave(M, -1)[:, None]
-        parts = [km_, vm_, bias]
+        parts = [km_, vm_, logp.repeat_interleave(M, -1)[:, None]]
         if rr is not None:
-            rk, rv = rr[l]
-            KV = rk.shape[1]
-            rk = rk.view(B, R, KV, C, -1).transpose(1, 2).reshape(B, KV, R * C, -1)
-            rv = rv.view(B, R, KV, C, -1).transpose(1, 2).reshape(B, KV, R * C, -1)
-            parts += [rk, rv, logp[:, :R].repeat_interleave(C, -1)[:, None]]
+            parts += [rr[l][0], rr[l][1], logp[:, :R].repeat_interleave(C, -1)[:, None]]
         mem.append(tuple(parts))
     st.cur_mem = mem
 
@@ -549,7 +595,7 @@ def _q_begin_chunk(st: QwenEngramState, j):
 def _q_end_chunk(st: QwenEngramState, cidx):
     m, c = st.m, st.c
     S = c.sinks
-    for l, cc in enumerate(st.cache):
+    for cc in st.cache:
         if cidx == 0:
             cc["ks"], cc["vs"] = cc["kc"][:, :, :S].clone(), cc["vc"][:, :, :S].clone()
         cc["kp"], cc["vp"] = cc.pop("kc"), cc.pop("vc")
@@ -559,15 +605,22 @@ def _q_end_chunk(st: QwenEngramState, cidx):
     if cidx == 0:
         st.sink_ids = ids[:, :S]
     z = m.writer(h)                       # [B,M,D]
-    sig = m.router.sig(z)
-    st.store.append(z, sig, ids)
-    j = cidx + 1
-    n_cand = j - 1                        # кандидаты i <= j-2
+    st.store.append(z, m.router.sig(z), ids)
+
+
+@torch.no_grad()
+def _q_route(st: QwenEngramState, g):
+    """Выбрать память для блока g по скрытому состоянию последнего токена блока g-1."""
+    m, c = st.m, st.c
+    C = c.chunk
+    Rb = c.route_every or C
+    j = g * Rb // C
+    n_cand = j - 1                        # кандидаты: чанки <= j-2
     if n_cand <= 0:
         return
-    q = m.router.query(h[:, -1])[:, None]
-    idx, logp = m.route(q, st.store.sig[:, :n_cand], torch.tensor([n_cand], device=h.device))
-    st.pending = (j, idx[:, 0], logp[:, 0])
+    q = m.router.query(st.last_hw)[:, None]
+    idx, logp = m.route(q, st.store.sig[:, :n_cand], torch.tensor([n_cand], device=q.device))
+    st.pending = (g, idx[:, 0], logp[:, 0])
 
 
 @torch.no_grad()
@@ -575,14 +628,15 @@ def qwen_step(st: QwenEngramState, tokens):
     """tokens [B,n] -> logits [B,n,V]. Префилл и генерация одним путём."""
     m, c = st.m, st.c
     C, S, W = c.chunk, c.sinks, c.write_layer
+    Rb = c.route_every or C
     rep = c.num_attention_heads // c.num_key_value_heads
     outs, i, n = [], 0, tokens.shape[1]
     while i < n:
         icp = st.pos % C
         j = st.pos // C
-        if icp == 0:
-            _q_begin_chunk(st, j)
-        take = min(n - i, C - icp)
+        if st.pos % Rb == 0:
+            _q_begin_block(st, st.pos // Rb)
+        take = min(n - i, Rb - st.pos % Rb)
         seg = tokens[:, i:i + take]
         B = seg.shape[0]
         pos = torch.arange(st.pos, st.pos + take, device=seg.device)
@@ -591,6 +645,7 @@ def qwen_step(st: QwenEngramState, tokens):
         for l, layer in enumerate(m.layers):
             if l == W:
                 st.wbuf.append(x)
+                st.last_hw = x[:, -1]
             cc = st.cache[l]
             q, k, v = layer.qkv(layer.input_layernorm(x))
             q, k = rot(q, cos, sin), rot(k, cos, sin)
@@ -622,6 +677,8 @@ def qwen_step(st: QwenEngramState, tokens):
         i += take
         if st.pos % C == 0:
             _q_end_chunk(st, st.pos // C - 1)
+        if st.pos % Rb == 0:
+            _q_route(st, st.pos // Rb)
     return torch.cat(outs, 1)
 
 
