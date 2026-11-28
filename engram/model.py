@@ -113,26 +113,33 @@ class Attention(nn.Module):
         vl = torch.cat([vp, vc], dim=3)
 
         scale = 1.0 / math.sqrt(self.dh)
-        s_loc = torch.einsum("bhncd,bhnsd->bhncs", qc, kl) * scale
-        s_loc = s_loc + local_mask(nC, C, x.device, s_loc.dtype)[None, None]
+        lm = local_mask(nC, C, x.device, q.dtype)  # [nC,C,2C]
+
+        def to4(t):  # [B,H,nC,L,d] -> [B*nC,H,L,d]
+            return t.transpose(1, 2).reshape(B * nC, self.H, t.shape[3], t.shape[4])
 
         if self.reads_memory and mem is not None:
             lat, bias = mem  # [B,nC,K,M,dl], [B,nC,K]
             K, M = lat.shape[2], lat.shape[3]
             km, vm = self.mem_project(lat.reshape(B, nC, K * M, -1))  # [B,nC,H,S,dh]
             km, vm = km.transpose(1, 2), vm.transpose(1, 2)           # [B,H,nC,S,dh]
-            # память — контентная адресация, без RoPE: используем q без поворота
+            # Одно fused-ядро на локальные ключи (с RoPE) и слоты памяти (без RoPE):
+            # q' = [q_rot, q], k_loc' = [k_rot, 0], k_mem' = [0, k_mem]
             qn = q.view(B, self.H, nC, C, self.dh)
-            s_mem = torch.einsum("bhncd,bhnsd->bhncs", qn, km) * scale
-            b = bias.repeat_interleave(M, dim=-1)[:, None, :, None, :].to(s_mem.dtype)
-            s_mem = s_mem + b
-            s = torch.cat([s_loc, s_mem], dim=-1)
-            p = F.softmax(s.float(), dim=-1).to(q.dtype)
-            p_loc, p_mem = p[..., : 2 * C], p[..., 2 * C:]
-            y = torch.einsum("bhncs,bhnsd->bhncd", p_loc, vl) + torch.einsum("bhncs,bhnsd->bhncd", p_mem, vm)
+            Q = torch.cat([qc, qn], -1)
+            Kl = torch.cat([kl, torch.zeros_like(kl)], -1)
+            Km = torch.cat([torch.zeros_like(km), km], -1)
+            Kall = torch.cat([Kl, Km], 3)
+            Vall = torch.cat([vl, vm], 3)
+            b = bias.repeat_interleave(M, dim=-1).to(q.dtype)  # [B,nC,S]
+            mask = torch.cat([lm[None].expand(B, -1, -1, -1),
+                              b[:, :, None, :].expand(-1, -1, C, -1)], -1)  # [B,nC,C,2C+S]
+            mask = mask.reshape(B * nC, 1, C, -1)
+            y = F.scaled_dot_product_attention(to4(Q), to4(Kall), to4(Vall), attn_mask=mask, scale=scale)
         else:
-            p = F.softmax(s_loc.float(), dim=-1).to(q.dtype)
-            y = torch.einsum("bhncs,bhnsd->bhncd", p, vl)
+            mask = lm[None].expand(B, -1, -1, -1).reshape(B * nC, 1, C, 2 * C)
+            y = F.scaled_dot_product_attention(to4(qc), to4(kl), to4(vl), attn_mask=mask, scale=scale)
+        y = y.view(B, nC, self.H, C, self.dh).transpose(1, 2)  # [B,H,nC,C,dh]
 
         y = y.reshape(B, self.H, T, self.dh).transpose(1, 2).reshape(B, T, D)
         return self.out(y)
