@@ -5,10 +5,11 @@ import torch
 from engram import EngramConfig, EngramLM, EngramState, step
 
 
-def check(mode, lag=1, backend="device", n_tok=8 * 16 + 5, split=(1, 7, 16, 3)):
+def check(mode, lag=1, backend="device", n_tok=8 * 16 + 5, split=(1, 7, 16, 3), reread=0):
     torch.manual_seed(0)
     cfg = EngramConfig(vocab_size=50, d_model=64, n_layer=4, n_head=4, chunk=16, slots=2,
-                       d_latent=32, d_sig=16, write_layer=2, top_k=3, route_lag=lag, mode=mode)
+                       d_latent=32, d_sig=16, write_layer=2, top_k=3, route_lag=lag, mode=mode,
+                       reread_k=reread)
     m = EngramLM(cfg).eval()
     x = torch.randint(0, 50, (2, n_tok))
     ref, _ = m(x)
@@ -31,6 +32,9 @@ def test_all():
     print("engram lag2", check("engram", lag=2))
     print("engram disk", check("engram", backend="disk"))
     print("engram cpu", check("engram", backend="cpu"))
+    print("reread", check("engram", reread=2))
+    print("reread lag2", check("engram", reread=2, lag=2))
+    print("reread disk", check("engram", reread=3, backend="disk"))
 
 
 def test_memory_is_used():

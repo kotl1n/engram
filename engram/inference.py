@@ -23,13 +23,15 @@ class EngramState:
         self.pos = 0
         self.caches = [dict() for _ in model.blocks]
         self.wbuf = []
+        self.tbuf = []      # id токенов текущего чанка (для перечитывания)
         self.pending = {}   # chunk_id -> (future, bias)
         self.cur_mem = None  # список (km, vm, bias) по слоям
         self.store = None
         if cfg.mode == "engram":
             dt = next(model.parameters()).dtype
             self.store = EngramStore(B, cfg.slots, cfg.d_latent, cfg.d_sig, device, backend, path,
-                                     capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32)
+                                     capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32,
+                                     chunk=cfg.chunk if cfg.reread_k > 0 else 0)
         self.t_wait = 0.0
 
     # ---------------------------------------------------------------- memory
@@ -60,18 +62,30 @@ def _begin_chunk(st: EngramState, j):
     fut, bias = st.pending.pop(j)
     import time
     t0 = time.perf_counter()
-    lat = fut.result()  # [B,k,M,dl]
+    lat, ids = fut.result()  # [B,k,M,dl], [B,r,C]
     st.t_wait += time.perf_counter() - t0
     dt = next(model.parameters()).dtype
     lat = lat.to(dt)
     B, k, M, dl = lat.shape
-    lat = lat.reshape(B, k * M, dl)
     b = bias.repeat_interleave(M, dim=-1)
+    tl = None
+    if ids is not None:
+        # перечитывание: Reader по сырым токенам выбранных чанков
+        r, C = ids.shape[1], ids.shape[2]
+        te = model.emb(ids.reshape(B * r, C))
+        tl = model.reader(te, lat[:, :r].reshape(B * r, M, dl)).reshape(B, r * C, dl)
+        bt = bias[:, :r].repeat_interleave(C, dim=-1)
+    lat = lat.reshape(B, k * M, dl)
     mem = []
     for blk in model.blocks:
         if blk.attn.reads_memory:
             km, vm = blk.attn.mem_project(lat)  # [B,H,S,dh]
-            mem.append((km, vm, b))
+            bb = b
+            if tl is not None:
+                kt, vt = blk.attn.mem_project(tl, tokens=True)
+                km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
+                bb = torch.cat([b, bt], -1)
+            mem.append((km, vm, bb))
         else:
             mem.append(None)
     st.cur_mem = mem
@@ -85,12 +99,13 @@ def _end_chunk(st: EngramState, c):
             continue
         cache["k_prev"], cache["v_prev"] = cache.pop("k_cur"), cache.pop("v_cur")
     if cfg.mode != "engram":
-        st.wbuf = []
+        st.wbuf, st.tbuf = [], []
         return
     h = torch.cat(st.wbuf, 1)  # [B,C,D]
-    st.wbuf = []
+    ids = torch.cat(st.tbuf, 1) if cfg.reread_k > 0 else None
+    st.wbuf, st.tbuf = [], []
     lat, sig = model.writer(h[:, None])
-    st.store.append(lat[:, 0], sig[:, 0])
+    st.store.append(lat[:, 0], sig[:, 0], ids)
     # роутинг для чанка j = c + lag: кандидаты i <= j-2
     j = c + cfg.route_lag
     n_cand = j - 1  # чанки 0..j-2
@@ -102,7 +117,7 @@ def _end_chunk(st: EngramState, c):
     logp = torch.log_softmax(logit, -1)
     k = min(cfg.top_k, n_cand)
     val, idx = logp.topk(k, -1)
-    st.pending[j] = (st.store.fetch_async(idx), val)
+    st.pending[j] = (st.store.fetch_async(idx, min(cfg.reread_k, k)), val)
 
 
 @torch.no_grad()
@@ -125,6 +140,8 @@ def step(st: EngramState, tokens):
         for li, blk in enumerate(model.blocks):
             if cfg.mode != "full" and li == cfg.write_layer:
                 st.wbuf.append(x)
+                if cfg.reread_k > 0:
+                    st.tbuf.append(seg)
             mem = st.cur_mem[li] if st.cur_mem is not None else None
             x = blk.forward_step(x, cos, sin, st.caches[li], icp, mem)
         outs.append(model.head(model.ln_f(x)))
