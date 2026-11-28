@@ -23,7 +23,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from engram.qwen import QwenEngram, QwenEngramState, qwen_step, qwen_generate
+from engram.qwen import NEG, QwenEngram, QwenEngramState, qwen_step, qwen_generate
 
 ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every")
 
@@ -177,6 +177,126 @@ def cmd_distill_router(a):
     m.save_engram(a.out)
 
 
+# --------------------------------------------------------------------------- grpo (роутер)
+def grpo_sampler(m, G, temp, store):
+    """route_override для GRPO (B=1): копии [greedy, без памяти, G семплов]. Семплы — top-k без
+    возвращения из softmax(logit/temp) (Gumbel top-k); log p набора — Plackett-Luce с градиентом."""
+    c = m.c
+
+    def fn(qr, sig, n_valid):
+        assert qr.shape[0] == 1
+        logit = torch.einsum("bgd,bid->bgi", qr, sig)[0] * m.router.log_tau.exp().float()  # [Gb,I]
+        Gb, I = logit.shape
+        k = min(c.top_k, I)
+        valid = torch.arange(I, device=logit.device)[None, :] < n_valid[:, None]
+        lq = torch.log_softmax(logit.masked_fill(~valid, -1e9) / temp, -1)
+        la = torch.log_softmax(logit.detach().masked_fill(~valid, -1e9), -1).masked_fill(~valid, NEG)  # смещение внимания
+        gi = la.topk(k, -1).indices[None]                                                  # [1,Gb,k]
+        u = torch.rand(G, Gb, I, device=logit.device).clamp(1e-10, 1 - 1e-7)
+        sc = (lq.detach()[None] - torch.log(-torch.log(u))).masked_fill(~valid[None], -1e30)
+        si = sc.topk(k, -1).indices                                                        # [G,Gb,k] в порядке семплирования
+        lsel = torch.gather(lq[None].expand(G, -1, -1), -1, si)
+        psel = lsel.exp()
+        rest = (1 - (torch.cumsum(psel, -1) - psel)).clamp_min(1e-6)
+        vsel = torch.gather(valid[None].expand(G, -1, -1), -1, si)
+        store["lp_set"] = ((lsel - torch.log(rest)) * vsel).sum(-1)                        # [G,Gb]
+        store["rows"] = n_valid > k                                                        # выбор что-то решает
+        idx = torch.cat([gi, gi, si], 0)                                                   # [G+2,Gb,k]
+        lp = torch.gather(la[None].expand(G + 2, -1, -1), -1, idx)
+        lp[1] = NEG                                                                        # копия без памяти
+        order = lp.argsort(-1, descending=True)                                            # перечитываются top-R по log p
+        return torch.gather(idx, -1, order), torch.gather(lp, -1, order)
+    return fn
+
+
+def passkey_seq(tok, data, T, g):
+    """Последовательность T+1 токенов: пароль на случайной глубине, вопрос+ответ в последней четверти."""
+    key = str(g.integers(10000, 99999))
+    needle = tok.encode(f" The secret pass key is {key}. Remember it: {key}. ").ids
+    q = tok.encode(" What is the secret pass key? The secret pass key is").ids
+    ans = tok.encode(f" {key}").ids
+    n_fill = T + 1 - len(needle) - len(q) - len(ans)
+    s0 = int(g.integers(0, len(data) - n_fill - 1))
+    fill = data[s0:s0 + n_fill].astype(np.int64).tolist()
+    qa = int(g.integers(int(0.75 * n_fill), n_fill))
+    p = int(g.integers(int(0.05 * n_fill), int(0.6 * n_fill)))
+    seq = fill[:p] + needle + fill[p:qa] + q + ans + fill[qa:]
+    a0 = qa + len(needle) + len(q)
+    return torch.tensor(seq), list(range(a0 - 1, a0 - 1 + len(ans)))  # позиции, предсказывающие ответ
+
+
+def cmd_grpo(a):
+    """GRPO для роутера: награда блока route_every токенов = -NLL замороженной модели с выбранной памятью."""
+    from tokenizers import Tokenizer
+    torch.manual_seed(a.seed)
+    m = load(a)
+    c = m.c
+    for p in m.parameters():
+        p.requires_grad_(False)
+    params = list(m.router.parameters())
+    for p in params:
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
+    Rb = c.route_every or c.chunk
+    print(f"router params {sum(p.numel() for p in params)/1e6:.2f}M; group {a.group}; route_every {Rb}; "
+          f"passkey frac {a.pk_frac}", flush=True)
+    os.makedirs(a.out, exist_ok=True)
+    src_cfg = json.load(open(os.path.join(a.adapter, "engram_config.json"))) if a.adapter else {}
+    json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "grpo"},
+              open(os.path.join(a.out, "engram_config.json"), "w"), indent=1)
+    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    data = np.memmap(a.data, dtype=np.uint32, mode="r")
+    gen = np.random.default_rng(a.seed + 2)
+    it_data = batches(a.data, 1, a.seq, a.seed + 3)
+    W = m.embed_tokens.weight
+    log = open(os.path.join(a.out, "log.jsonl"), "a")
+    t0 = time.time()
+    acc = {}
+    for it in range(1, a.steps + 1):
+        for gp in opt.param_groups:
+            gp["lr"] = a.lr * min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
+        w = torch.ones(a.seq, device=a.device)
+        is_pk = gen.random() < a.pk_frac
+        if is_pk:
+            seq, apos = passkey_seq(tok, data, a.seq, gen)
+            seq = seq[None]
+            w[apos] += a.pk_weight
+        else:
+            seq = next(it_data)
+        x, y = seq[:, :-1].to(a.device), seq[0, 1:].to(a.device)
+        store = {}
+        hid = m(x, return_hidden=True, route_override=grpo_sampler(m, a.group, a.temp, store))  # [G+2,T,D]
+        with torch.no_grad():
+            nll = torch.empty(hid.shape[0], a.seq, device=a.device)
+            for s0 in range(0, a.seq, a.nll_slice):
+                lg = (hid[:, s0:s0 + a.nll_slice] @ W.T).float()
+                nll[:, s0:s0 + a.nll_slice] = F.cross_entropy(lg.transpose(1, 2), y[None, s0:s0 + a.nll_slice].expand(hid.shape[0], -1), reduction="none")
+            r = -(nll * w).view(hid.shape[0], -1, Rb).sum(-1) / Rb                         # [G+2,Gb]
+            rows = store["rows"]
+            rs = r[2:]
+            adv = rs - rs.mean(0, keepdim=True)
+            adv = adv / adv[:, rows].std().clamp_min(1e-6)
+        loss = -(adv * store["lp_set"])[:, rows].mean()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step(); opt.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            st = dict(gain_greedy=(r[0] - r[1])[rows].mean().item(), gain_sample=(rs.mean(0) - r[1])[rows].mean().item(),
+                      gain_best=(rs.max(0).values - r[1])[rows].mean().item())
+            if is_pk:
+                st |= dict(pk_ans_nll_greedy=nll[0, apos].mean().item(), pk_ans_nll_nomem=nll[1, apos].mean().item(),
+                           pk_ans_nll_best=nll[2:, apos].mean(1).min().item())
+        for k_, v in st.items():
+            acc.setdefault(k_, []).append(v)
+        if it % a.log_every == 0:
+            rec = dict(it=it, **{k_: round(sum(v) / len(v), 4) for k_, v in acc.items()}, s_per_it=round((time.time() - t0) / it, 2))
+            acc = {}
+            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+        if it % a.save_every == 0:
+            m.save_engram(a.out)
+    m.save_engram(a.out)
+
+
 # --------------------------------------------------------------------------- eval
 @torch.no_grad()
 def nll_by_pos(logits_fn, x, edges):
@@ -231,6 +351,24 @@ def cmd_eval(a):
 
 
 @torch.no_grad()
+def oracle_router(m, forced):
+    """Оракул: чанки с паролем ставятся первыми (перечитываются), со смещением = лучший log p строки."""
+    def fn(qr, sig, n_valid):
+        idx, lp = m.route(qr, sig, n_valid)
+        k = idx.shape[-1]
+        I, L = idx[0].tolist(), lp[0].tolist()
+        for r_, nv in enumerate(n_valid.tolist()):
+            f = [ci for ci in forced if ci < nv]
+            if not f:
+                continue
+            best = L[r_][0]
+            rest = [(i, l) for i, l in zip(I[r_], L[r_]) if i not in f]
+            new = ([(ci, best) for ci in f] + rest)[:k]
+            I[r_], L[r_] = [i for i, _ in new], [l for _, l in new]
+        return torch.tensor([I], device=idx.device), torch.tensor([L], device=lp.device, dtype=lp.dtype)
+    return fn
+
+
 def passkey(m, a):
     """Пароль на разной глубине в тексте книги; в конце — вопрос. Точность: все цифры = argmax."""
     from tokenizers import Tokenizer
@@ -242,7 +380,7 @@ def passkey(m, a):
     out = []
     for ctx in a.passkey_ctx:
         for depth in (0.1, 0.5, 0.9):
-            hits = {"full": 0, "engram": 0}
+            hits = {"full": 0, "engram": 0, "oracle": 0}
             for trial in range(a.passkey_n):
                 key = str(g.integers(10000, 99999))
                 needle = tok.encode(f" The secret pass key is {key}. Remember it: {key}. ").ids
@@ -257,14 +395,19 @@ def passkey(m, a):
                 seq = seq + [0] * pad
                 x = torch.tensor(seq, device=a.device)[None]
                 a0 = len(seq) - pad - len(ans)  # позиция первого токена ответа
-                for name in ("full", "engram"):
-                    if name == "full" and a.skip_full:
+                nchunks = sorted({p // C, (p + len(needle) - 1) // C})
+                for name in ("full", "engram", "oracle"):
+                    if (name == "full" and a.skip_full) or (name == "oracle" and not a.passkey_oracle):
                         continue
-                    hid = m.forward_plain(x, return_hidden=True)[0] if name == "full" else m(x, return_hidden=True)
+                    if name == "full":
+                        hid = m.forward_plain(x, return_hidden=True)[0]
+                    else:
+                        hid = m(x, return_hidden=True, route_override=oracle_router(m, nchunks) if name == "oracle" else None)
                     pred = (hid[0, a0 - 1:a0 - 1 + len(ans)] @ W.T).argmax(-1).tolist()
                     hits[name] += int(pred == ans)
             r = dict(passkey_ctx=ctx, depth=depth, n=a.passkey_n, adapter=a.adapter or "zero-shot",
-                     full=None if a.skip_full else hits["full"] / a.passkey_n, engram=hits["engram"] / a.passkey_n)
+                     full=None if a.skip_full else hits["full"] / a.passkey_n, engram=hits["engram"] / a.passkey_n,
+                     oracle=hits["oracle"] / a.passkey_n if a.passkey_oracle else None)
             print(json.dumps(r), flush=True)
             out.append(r)
     return out
@@ -307,10 +450,19 @@ def main():
     p.add_argument("--seq", type=int, default=4096); p.add_argument("--bs", type=int, default=1); p.add_argument("--lr", type=float, default=3e-3)
     p.add_argument("--warmup", type=int, default=20); p.add_argument("--layer_stride", type=int, default=3)
     p.add_argument("--seed", type=int, default=0); add_engram_args(p)
+    p = sp.add_parser("grpo"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
+    p.add_argument("--adapter"); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=300)
+    p.add_argument("--seq", type=int, default=4096); p.add_argument("--group", type=int, default=8)
+    p.add_argument("--temp", type=float, default=1.0); p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--warmup", type=int, default=10); p.add_argument("--pk_frac", type=float, default=0.5)
+    p.add_argument("--pk_weight", type=float, default=16.0); p.add_argument("--nll_slice", type=int, default=256)
+    p.add_argument("--log_every", type=int, default=10); p.add_argument("--save_every", type=int, default=50)
+    p.add_argument("--seed", type=int, default=0); add_engram_args(p)
     p = sp.add_parser("eval"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
     p.add_argument("--adapter"); p.add_argument("--ctx", type=int, nargs="+", default=[4096]); p.add_argument("--n", type=int, default=2)
     p.add_argument("--passkey", action="store_true"); p.add_argument("--passkey_ctx", type=int, nargs="+", default=[4096, 16384])
     p.add_argument("--passkey_n", type=int, default=5); p.add_argument("--skip_full", action="store_true")
+    p.add_argument("--passkey_oracle", action="store_true", help="ещё и с принудительным выбором чанка с паролем")
     p.add_argument("--out"); add_engram_args(p)
     p = sp.add_parser("generate"); p.add_argument("--model", required=True); p.add_argument("--adapter")
     p.add_argument("--prompt", default="Write a Rust function that checks whether a string is a palindrome.")
@@ -319,7 +471,7 @@ def main():
     p.add_argument("--disk_path", default="/tmp/engram_gen"); add_engram_args(p)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
-    {"prepare": cmd_prepare, "distill": cmd_distill, "distill-router": cmd_distill_router,
+    {"prepare": cmd_prepare, "distill": cmd_distill, "distill-router": cmd_distill_router, "grpo": cmd_grpo,
      "eval": cmd_eval, "generate": cmd_generate}[a.cmd](a)
 
 

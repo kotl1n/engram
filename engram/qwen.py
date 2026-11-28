@@ -332,8 +332,11 @@ class QwenEngram(nn.Module):
         kvs = self.reread_kv(seq, pp, km)
         return [(k.view(B, nC, *k.shape[1:]), v.view(B, nC, *v.shape[1:])) for k, v in kvs]
 
-    def forward(self, ids, return_aux=False, return_hidden=False, checkpoint=False):
+    def forward(self, ids, return_aux=False, return_hidden=False, checkpoint=False, route_override=None):
         """
+        route_override(qr [B,G,ds], sig [B,nC,ds], n_valid [G]) -> (idx, logp) [B',G,k]: свой выбор
+        памяти (семплирование для GRPO, оракул). B' может быть кратно B: копии последовательности
+        с разной памятью считаются одним батчем (нижние слои и перечитывание — один раз).
         Параллельный engram-forward (обучение/оценка). ids [B,T], T кратно chunk.
         Роутинг на уровне блоков из route_every токенов: блок g выбирает память по скрытому
         состоянию последнего токена блока g-1; кандидаты — чанки <= (чанк блока) - 2.
@@ -371,13 +374,23 @@ class QwenEngram(nn.Module):
                 hb = x.view(B, G, Rb, -1)[:, :, -1]               # последний токен каждого блока
                 qr = self.router.query(torch.cat([hb[:, :1] * 0, hb[:, :-1]], 1))
                 blk_chunk = torch.arange(G, device=dev) // nb
-                idx, logp = self.route(qr, sig, (blk_chunk - 1).clamp_min(0))  # [B,G,k]
+                n_valid = (blk_chunk - 1).clamp_min(0)
+                if route_override is None:
+                    idx, logp = self.route(qr, sig, n_valid)      # [B,G,k]
+                else:
+                    idx, logp = route_override(qr, sig, n_valid)
                 k_ = idx.shape[-1]
+                R = min(c.reread_k, k_)
+                rr = self.reread_all(ids) if R > 0 else None
+                if idx.shape[0] != B:                             # копии с разной памятью
+                    r_ = idx.shape[0] // B
+                    x, z = x.repeat_interleave(r_, 0), z.repeat_interleave(r_, 0)
+                    if rr is not None:
+                        rr = [(k.repeat_interleave(r_, 0), v.repeat_interleave(r_, 0)) for k, v in rr]
+                    B = idx.shape[0]
                 g = idx.clamp_min(0)
                 bidx = torch.arange(B, device=dev)[:, None, None]
                 z_sel = z[bidx, g]                                # [B,G,k,M,D]
-                R = min(c.reread_k, k_)
-                rr = self.reread_all(ids) if R > 0 else None
                 mem = (z_sel, logp, rr, R, g)
                 aux = dict(idx=idx, logp=logp)
             if checkpoint and self.training:
