@@ -364,7 +364,7 @@ class QwenEngram(nn.Module):
         mem = None
         aux = {}
         for l in range(len(self.layers)):
-            if l == W:
+            if l == W and c.top_k > 0:
                 hc = x.view(B, nC, C, -1)
                 z = self.writer(hc)                               # [B,nC,M,D]
                 sig = self.router.sig(z)                          # [B,nC,ds]
