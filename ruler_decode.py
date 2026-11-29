@@ -1,6 +1,6 @@
 """
-RULER-подобные задачи в режиме генерации: текст до последнего токена вопроса — префилл (обычный
-выбор памяти), затем токены ответа предсказываются по одному с выбором памяти:
+RULER-подобные задачи в режиме генерации: текст до вопроса — префилл (обычный выбор памяти), затем
+последние --tail токенов промпта (вопрос) и токены ответа идут по одному с выбором памяти:
   lag    — роутер по последнему токену предыдущего блока (как раньше)
   token  — роутер по текущему токену
   quest  — без роутера: каждый слой >= W выбирает reread_k чанков своими запросами внимания по
@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--tasks", nargs="+", default=["niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
     ap.add_argument("--variants", nargs="+", default=["full", "lag", "lag_slots", "token", "token_slots", "quest", "oracle"])
     ap.add_argument("--mem_bias"); ap.add_argument("--reread_k", type=int); ap.add_argument("--block", type=int, default=1024)
+    ap.add_argument("--tail", type=int, default=48,
+                    help="сколько токенов перед ответом (вопрос) тоже идут по одному с выбором памяти по токену")
     ap.add_argument("--seed", type=int, default=11); ap.add_argument("--out")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -68,8 +70,9 @@ def main():
                     acc["full"] += sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
                 m.no_slots = False
                 st = QwenEngramState(m, 1, a.device, capacity=ctx // C + 8, rr_cache=64, kv_store="ram")
-                for i in range(0, a0 - 1, a.block):
-                    qwen_step(st, x[:, i:min(i + a.block, a0 - 1)])
+                p0 = max(0, a0 - 1 - a.tail)      # дальше — по одному токену с выбором памяти по варианту
+                for i in range(0, p0, a.block):
+                    qwen_step(st, x[:, i:min(i + a.block, p0)])
                 for v in a.variants:
                     if v == "full":
                         continue
@@ -79,8 +82,10 @@ def main():
                     m.no_slots = not v.endswith("_slots")
                     n_store, n_kv = st.store.n, st.kv.n
                     pred = []
-                    for t in range(a0 - 1, end - 1):
-                        pred.append(qwen_step(s2, x[:, t:t + 1])[0, -1].argmax().item())
+                    for t in range(p0, end - 1):
+                        o = qwen_step(s2, x[:, t:t + 1])[0, -1].argmax().item()
+                        if t >= a0 - 1:
+                            pred.append(o)
                     st.store.n, st.kv.n = n_store, n_kv
                     del st.kv.mem[n_kv:]
                     acc[v] += sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
