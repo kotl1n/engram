@@ -42,6 +42,8 @@ class Builder:
     def enc(self, s):
         return self.tok.encode(s).ids
 
+    depth = (0.05, 0.85)  # где в наполнителе лежат иголки (доля); обучение может ставить ближе к вопросу
+
     def build(self, ctx, needles, question, answer_items, sep=","):
         """needles: список (текст, нужна ли оракулу). answer_items: элементы ответа через sep."""
         nt = [self.enc(" " + t + " ") for t, _ in needles]
@@ -57,7 +59,7 @@ class Builder:
         s0 = int(self.g.integers(0, len(self.data) - n_fill - 1))
         fill = self.data[s0:s0 + n_fill].astype(np.int64).tolist()
         # иголки в порядке следования, на глубинах 5%..85% наполнителя
-        cuts = sorted(int(x) for x in self.g.uniform(0.05, 0.85, len(nt)) * n_fill)
+        cuts = sorted(int(x) for x in self.g.uniform(*self.depth, len(nt)) * n_fill)
         seq, pos, last = [], [], 0
         for (t, need), c in zip(zip(nt, [n for _, n in needles]), cuts):
             seq += fill[last:c]
@@ -70,16 +72,28 @@ class Builder:
         return seq, a0, spans, pos
 
 
+SIMPLE = None  # set_simple(): значения и имена из одного токена (для маленьких моделей с нуля)
+
+
+def set_simple(encode):
+    """encode(str) -> list ids. Числа 100..999 и слова, которые в токенизаторе — один токен."""
+    global SIMPLE
+    SIMPLE = dict(nums=[str(i) for i in range(100, 1000) if len(encode(f" {i}")) == 1],
+                  words=[w for w in WORDS if len(encode(" " + w)) == 1])
+
+
 def num(g):
+    if SIMPLE:
+        return SIMPLE["nums"][int(g.integers(0, len(SIMPLE["nums"])))]
     return str(int(g.integers(1_000_000, 9_999_999)))
 
 
 def task(name, b: Builder, ctx, g):
     if name == "passkey":
-        key = str(int(g.integers(10000, 99999)))
+        key = num(g) if SIMPLE else str(int(g.integers(10000, 99999)))
         return b.build(ctx, [(f"The secret pass key is {key}. Remember it: {key}.", True)],
                        "What is the secret pass key? The secret pass key is", [key])
-    keys = list(g.choice(WORDS, 4, replace=False))
+    keys = list(g.choice(SIMPLE["words"] if SIMPLE else WORDS, 4, replace=False))
     mn = "One of the special magic numbers for {} is: {}."
     if name == "niah_single":
         v = num(g)
@@ -106,7 +120,8 @@ def task(name, b: Builder, ctx, g):
                        f"provided text? The special magic numbers for {keys[0]} and {keys[1]} mentioned in the provided text are",
                        [vs[0], vs[1]])
     if name == "vt":
-        names = ["".join(g.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), 5)) for _ in range(6)]
+        names = (list(g.choice(SIMPLE["words"], 6, replace=False)) if SIMPLE else
+                 ["".join(g.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), 5)) for _ in range(6)])
         v, vd = num(g), num(g)
         chain = [(f"VAR {names[0]} = {v}.", True), (f"VAR {names[1]} = VAR {names[0]}.", True),
                  (f"VAR {names[2]} = VAR {names[1]}.", True)]
