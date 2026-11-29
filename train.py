@@ -53,6 +53,8 @@ def main():
     ap.add_argument("--mix_retrieval", type=float, default=0.0,
                     help="text: доля строк батча с задачами поиска (ruler_eval: passkey/NIAH/vt на тексте книг)")
     ap.add_argument("--retrieval_weight", type=float, default=1.0, help="вес loss на токенах ответа")
+    ap.add_argument("--retrieval_near", type=float, default=0.0,
+                    help="доля задач поиска с иголками у самого вопроса (учит само копирование)")
     ap.add_argument("--data"); ap.add_argument("--val")
     ap.add_argument("--vocab", type=int, default=None)
     ap.add_argument("--amp", action="store_true", help="bf16 autocast (GPU)")
@@ -92,7 +94,10 @@ def main():
         from ruler_eval import Builder, task as ret_task
         from ruler_scratch import Tok
         RET_TASKS = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]
-        ret_builder = Builder(Tok(), np.memmap(a.data, dtype=np.uint16, mode="r"), gen)
+        import ruler_eval
+        _tok = Tok()
+        ruler_eval.set_simple(_tok.e.encode_ordinary)  # значения из одного токена
+        ret_builder = Builder(_tok, np.memmap(a.data, dtype=np.uint16, mode="r"), gen)
     val_data = TokenFile(a.val) if a.task == "text" and a.val else None
 
     # Локальные окна складываются через слои: эффективная досягаемость local ~ n_layer * 2C.
@@ -116,6 +121,8 @@ def main():
                 if g.random() >= a.mix_retrieval:
                     continue
                 tname = RET_TASKS[int(g.integers(0, len(RET_TASKS)))]
+                near = g.random() < a.retrieval_near
+                ret_builder.depth = (0.985, 0.998) if near else (0.05, 0.85)
                 seq, a0, spans, _ = ret_task(tname, ret_builder, a.seq + 1, g)
                 t = torch.tensor(seq, device=dev)
                 x[r], y[r] = t[:-1], t[1:]
