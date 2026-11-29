@@ -1,0 +1,182 @@
+"""
+RULER-подобные синтетические задачи на длинном контексте (по мотивам RULER, Hsieh et al. 2024;
+не официальный набор: свои генераторы, наполнитель — книги PG19).
+
+Задачи:
+  niah_single     одна иголка «магическое число для KEY», вопрос о ней
+  niah_multikey   4 иголки с разными ключами, спрашивают одну (остальные — отвлекающие)
+  niah_multivalue 4 иголки с одним ключом, нужно назвать все 4 значения
+  niah_multiquery 4 иголки, спрашивают 2 ключа сразу
+  vt              отслеживание переменных: цепочка из 3 присваиваний + отвлекающая цепочка
+
+Оценка teacher-forced: элемент ответа засчитан, если все его токены — argmax модели при
+правильном префиксе. Счёт задачи — доля верных элементов.
+
+Варианты: full (исходная модель), engram, oracle (чанки с нужными иголками ставятся первыми,
+первые reread_k перечитываются), и они же без перечитывания (--reread_k 0).
+
+  python ruler_eval.py --model models/lin --adapter runs/lin_engram_grpo3 --data data/lin_val.bin \
+      --ctx 4096 16384 --n 10 --mem_bias zero
+"""
+import argparse, json, os, time
+from types import SimpleNamespace
+import numpy as np
+import torch
+
+from convert_hf import load, oracle_router
+
+WORDS = ("apple river castle violin tiger garden marble rocket lantern harbor falcon meadow pepper "
+         "silver canyon orchid thunder island copper dragon walnut glacier saddle comet velvet "
+         "anchor bamboo cactus dolphin ember fossil granite hammock iris jasmine kettle lagoon "
+         "magnet nectar oyster pebble quartz raven sparrow tulip umbrella valley willow zephyr").split()
+
+
+class Builder:
+    """Собирает последовательность: наполнитель + иголки на заданных глубинах + вопрос + ответ."""
+
+    def __init__(self, tok, data, g):
+        self.tok, self.data, self.g = tok, data, g
+
+    def enc(self, s):
+        return self.tok.encode(s).ids
+
+    def build(self, ctx, needles, question, answer_items, sep=","):
+        """needles: список (текст, нужна ли оракулу). answer_items: элементы ответа через sep."""
+        nt = [self.enc(" " + t + " ") for t, _ in needles]
+        q = self.enc(" " + question)
+        ans, spans = [], []
+        for i, it in enumerate(answer_items):
+            if i:
+                ans += self.enc(sep)
+            t = self.enc(" " + it)
+            spans.append((len(ans), len(ans) + len(t)))
+            ans += t
+        n_fill = ctx - sum(map(len, nt)) - len(q) - len(ans)
+        s0 = int(self.g.integers(0, len(self.data) - n_fill - 1))
+        fill = self.data[s0:s0 + n_fill].astype(np.int64).tolist()
+        # иголки в порядке следования, на глубинах 5%..85% наполнителя
+        cuts = sorted(int(x) for x in self.g.uniform(0.05, 0.85, len(nt)) * n_fill)
+        seq, pos, last = [], [], 0
+        for (t, need), c in zip(zip(nt, [n for _, n in needles]), cuts):
+            seq += fill[last:c]
+            pos.append((len(seq), len(seq) + len(t), need))
+            seq += t
+            last = c
+        seq += fill[last:] + q
+        a0 = len(seq)
+        seq += ans
+        return seq, a0, spans, pos
+
+
+def num(g):
+    return str(int(g.integers(1_000_000, 9_999_999)))
+
+
+def task(name, b: Builder, ctx, g):
+    keys = list(g.choice(WORDS, 4, replace=False))
+    mn = "One of the special magic numbers for {} is: {}."
+    if name == "niah_single":
+        v = num(g)
+        return b.build(ctx, [(mn.format(keys[0], v), True)],
+                       f"What is the special magic number for {keys[0]} mentioned in the provided text? "
+                       f"The special magic number for {keys[0]} mentioned in the provided text is", [v])
+    if name == "niah_multikey":
+        vs = [num(g) for _ in keys]
+        need = int(g.integers(0, 4))
+        nd = [(mn.format(k, v), i == need) for i, (k, v) in enumerate(zip(keys, vs))]
+        return b.build(ctx, nd, f"What is the special magic number for {keys[need]} mentioned in the provided text? "
+                       f"The special magic number for {keys[need]} mentioned in the provided text is", [vs[need]])
+    if name == "niah_multivalue":
+        vs = [num(g) for _ in range(4)]
+        return b.build(ctx, [(mn.format(keys[0], v), True) for v in vs],
+                       f"What are all the special magic numbers for {keys[0]} mentioned in the provided text? "
+                       f"The special magic numbers for {keys[0]} mentioned in the provided text are", vs)
+    if name == "niah_multiquery":
+        vs = [num(g) for _ in keys]
+        nd = [(mn.format(k, v), i < 2) for i, (k, v) in enumerate(zip(keys, vs))]
+        order = list(g.permutation(4))
+        nd = [nd[i] for i in order]
+        return b.build(ctx, nd, f"What are all the special magic numbers for {keys[0]} and {keys[1]} mentioned in the "
+                       f"provided text? The special magic numbers for {keys[0]} and {keys[1]} mentioned in the provided text are",
+                       [vs[0], vs[1]])
+    if name == "vt":
+        names = ["".join(g.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), 5)) for _ in range(6)]
+        v, vd = num(g), num(g)
+        chain = [(f"VAR {names[0]} = {v}.", True), (f"VAR {names[1]} = VAR {names[0]}.", True),
+                 (f"VAR {names[2]} = VAR {names[1]}.", True)]
+        dist = [(f"VAR {names[3]} = {vd}.", False), (f"VAR {names[4]} = VAR {names[3]}.", False),
+                (f"VAR {names[5]} = VAR {names[4]}.", False)]
+        # цепочки перемешаны, но внутри цепочки порядок сохраняется
+        mix, i, j = [], 0, 0
+        while i < 3 or j < 3:
+            if j >= 3 or (i < 3 and g.random() < 0.5):
+                mix.append(chain[i]); i += 1
+            else:
+                mix.append(dist[j]); j += 1
+        return b.build(ctx, mix, f"Find all variables that are assigned the value {v} in the text above. "
+                       f"Answer: According to the chain of variable assignments in the text above, 3 variables are "
+                       f"assigned the value {v}, they are:", names[:3])
+    raise ValueError(name)
+
+
+@torch.no_grad()
+def score(m, x, a0, spans, variant, forced):
+    W = m.embed_tokens.weight
+    if variant == "full":
+        hid = m.forward_plain(x, return_hidden=True)[0]
+    else:
+        hid = m(x, return_hidden=True, route_override=oracle_router(m, forced) if variant == "oracle" else None)
+    end = a0 + spans[-1][1]
+    pred = (hid[0, a0 - 1:end - 1] @ W.T).argmax(-1).tolist()
+    gold = x[0, a0:end].tolist()
+    return sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True); ap.add_argument("--adapter"); ap.add_argument("--data", required=True)
+    ap.add_argument("--ctx", type=int, nargs="+", default=[4096, 16384]); ap.add_argument("--n", type=int, default=10)
+    ap.add_argument("--tasks", nargs="+", default=["niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
+    ap.add_argument("--variants", nargs="+", default=["full", "engram", "oracle", "engram_norr", "oracle_norr"])
+    ap.add_argument("--mem_bias"); ap.add_argument("--route_every", type=int)
+    ap.add_argument("--out"); ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    from tokenizers import Tokenizer
+    m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, route_every=a.route_every))
+    rr0 = m.c.reread_k
+    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    data = np.memmap(a.data, dtype=np.uint32, mode="r")
+    C = m.c.chunk
+    out = open(a.out, "a") if a.out else None
+    table = {}
+    for ctx in a.ctx:
+        for tname in a.tasks:
+            g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
+            b = Builder(tok, data, g)
+            acc = {v: 0.0 for v in a.variants}
+            t0 = time.time()
+            for _ in range(a.n):
+                seq, a0, spans, pos = task(tname, b, ctx, g)
+                seq = seq + [0] * ((-len(seq)) % C)
+                x = torch.tensor(seq, device=a.device)[None]
+                forced = sorted({p // C for s, e, need in pos if need for p in (s, e - 1)})
+                for v in a.variants:
+                    m.c.reread_k = 0 if v.endswith("_norr") else rr0
+                    acc[v] += score(m, x, a0, spans, v.replace("_norr", ""), forced)
+            m.c.reread_k = rr0
+            rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias,
+                       **{v: round(acc[v] / a.n, 3) for v in a.variants}, sec=round(time.time() - t0, 1))
+            print(json.dumps(rec), flush=True)
+            if out:
+                out.write(json.dumps(rec) + "\n"); out.flush()
+            table[(tname, ctx)] = rec
+    print("\n| задача | ctx | " + " | ".join(a.variants) + " |")
+    print("|---|---|" + "---|" * len(a.variants))
+    for (tname, ctx), r in table.items():
+        print(f"| {tname} | {ctx} | " + " | ".join(f"{r[v]:.2f}" for v in a.variants) + " |")
+    print("RULER_DONE", flush=True)
+
+
+if __name__ == "__main__":
+    main()
