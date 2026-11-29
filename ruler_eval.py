@@ -124,6 +124,22 @@ def score(m, x, a0, spans, variant, forced):
     W = m.embed_tokens.weight
     if variant == "full":
         hid = m.forward_plain(x, return_hidden=True)[0]
+    elif variant == "lowloc":   # нижние W слоёв — только окно, верхние — полный контекст (точные K/V)
+        hid = m.forward_plain(x, return_hidden=True, local_below=m.c.write_layer)[0]
+    elif variant == "allrr":    # в памяти все старые чанки, все перечитаны (K/V в локальном контексте)
+        c = m.c
+        saved = (c.reread_k, c.route_every)
+        c.reread_k, c.route_every = 10 ** 6, 0
+
+        def allc(qr, sig, n_valid):
+            I = sig.shape[1]
+            idx = torch.arange(I, device=sig.device).flip(0)[None, None].expand(1, qr.shape[1], I)
+            lp = torch.where(idx < n_valid[None, :, None], 0.0, float("-inf"))
+            return idx, lp
+        try:
+            hid = m(x, return_hidden=True, route_override=allc)
+        finally:
+            c.reread_k, c.route_every = saved
     else:
         hid = m(x, return_hidden=True, route_override=oracle_router(m, forced) if variant == "oracle" else None)
     end = a0 + spans[-1][1]
