@@ -3,6 +3,7 @@ RULER-подобные синтетические задачи на длинно
 не официальный набор: свои генераторы, наполнитель — книги PG19).
 
 Задачи:
+  passkey         пароль из 5 цифр, повторён дважды (как в convert_hf.py eval --passkey)
   niah_single     одна иголка «магическое число для KEY», вопрос о ней
   niah_multikey   4 иголки с разными ключами, спрашивают одну (остальные — отвлекающие)
   niah_multivalue 4 иголки с одним ключом, нужно назвать все 4 значения
@@ -74,6 +75,10 @@ def num(g):
 
 
 def task(name, b: Builder, ctx, g):
+    if name == "passkey":
+        key = str(int(g.integers(10000, 99999)))
+        return b.build(ctx, [(f"The secret pass key is {key}. Remember it: {key}.", True)],
+                       "What is the secret pass key? The secret pass key is", [key])
     keys = list(g.choice(WORDS, 4, replace=False))
     mn = "One of the special magic numbers for {} is: {}."
     if name == "niah_single":
