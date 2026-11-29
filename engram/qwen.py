@@ -22,7 +22,7 @@
 
 Обучаемые части: writer (запросы пулинга), router, U_l. Учатся дистилляцией (KL к исходной модели).
 """
-import json, math, os
+import json, math, os, time
 from dataclasses import dataclass, asdict, field
 import numpy as np
 import torch
@@ -618,8 +618,62 @@ class QwenEngramStore:
         return self.B * self.n * (c.slots * c.hidden_size * 2 + c.chunk * 4)
 
 
+class KVChunkStore:
+    """
+    K/V чанков (слои >= write_layer) после префилла: при выборе роутером читаются, а не пересчитываются.
+    where="ram" — в памяти хоста; "disk" — файл на SSD (pread/pwrite). cold=True: после записи
+    сбросить страницы из кэша ОС, чтобы чтение действительно шло с диска (для честного замера).
+    Хранится bf16 как int16 (без потерь). Размер чанка: (L-W) * 2 * KV * C * dh * 2 байт.
+    """
+
+    def __init__(self, c: QwenEngramConfig, where="disk", path=None, cold=False):
+        self.c, self.where, self.cold = c, where, cold
+        self.Lu = c.num_hidden_layers - c.write_layer
+        self.shape = (self.Lu, 2, c.num_key_value_heads, c.chunk, c.head_dim)
+        self.nel = int(np.prod(self.shape))
+        self.nbytes = self.nel * 2
+        self.n = 0
+        self.t_read = 0.0
+        self.bytes_read = 0
+        if where == "disk":
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        else:
+            self.mem = []
+
+    def append(self, kvs):
+        """kvs: по слоям W..L-1 (K [1,KV,C,dh], V) bf16."""
+        t = torch.stack([torch.stack([k[0], v[0]]) for k, v in kvs])          # [Lu,2,KV,C,dh]
+        a = t.to(torch.bfloat16).view(torch.int16).cpu().numpy()
+        if self.where == "disk":
+            os.pwrite(self.fd, a.tobytes(), self.n * self.nbytes)
+            if self.cold:
+                os.fdatasync(self.fd)
+                os.posix_fadvise(self.fd, self.n * self.nbytes, self.nbytes, os.POSIX_FADV_DONTNEED)
+        else:
+            self.mem.append(a.copy())
+        self.n += 1
+
+    def get(self, i, device):
+        t0 = time.perf_counter()
+        if self.where == "disk":
+            a = np.frombuffer(bytearray(os.pread(self.fd, self.nbytes, i * self.nbytes)), dtype=np.int16).reshape(self.shape)
+            if self.cold:
+                os.posix_fadvise(self.fd, i * self.nbytes, self.nbytes, os.POSIX_FADV_DONTNEED)
+        else:
+            a = self.mem[i]
+        t = torch.from_numpy(np.ascontiguousarray(a)).to(device, non_blocking=False).view(torch.bfloat16)
+        self.t_read += time.perf_counter() - t0
+        self.bytes_read += self.nbytes
+        return t                                                              # [Lu,2,KV,C,dh]
+
+    def stored_bytes(self):
+        return self.n * self.nbytes
+
+
 class QwenEngramState:
-    def __init__(self, model: QwenEngram, B, device, backend="device", path=None, capacity=4096, rr_cache=8):
+    def __init__(self, model: QwenEngram, B, device, backend="device", path=None, capacity=4096, rr_cache=8,
+                 kv_store=None, kv_path=None, kv_cold=False):
         self.m, self.c, self.B = model, model.c, B
         self.pos = 0
         L = model.c.num_hidden_layers
@@ -633,7 +687,11 @@ class QwenEngramState:
         from collections import OrderedDict
         self.rr = OrderedDict()        # LRU перечитанных чанков (B == 1): chunk -> [(k, v)] по слоям
         self.rr_cap = rr_cache
-        self.n_reread = 0              # сколько чанков реально пересчитано
+        self.n_reread = 0              # сколько чанков реально пересчитано (или загружено)
+        self.t_reread = 0.0            # время на пересчёт/загрузку
+        # kv_store: None — перечитывание пересчётом; "ram"/"disk" — K/V чанков из префилла
+        self.kv = KVChunkStore(model.c, kv_store, kv_path, kv_cold) if kv_store else None
+        assert self.kv is None or B == 1
 
     def vram_state_bytes(self):
         b = 0
@@ -646,8 +704,9 @@ class QwenEngramState:
                     for t in mm:
                         b += t.numel() * t.element_size()
         for kvs in self.rr.values():
-            for k, v in kvs:
-                b += (k.numel() + v.numel()) * k.element_size()
+            for kv in kvs:
+                if kv is not None:
+                    b += (kv[0].numel() + kv[1].numel()) * kv[0].element_size()
         return b + self.store.vram_bytes()
 
 
@@ -673,15 +732,26 @@ def _q_reread(st: QwenEngramState, src):
     ids = src[0].tolist()
     miss = [i for i in ids if i not in st.rr]
     if miss:
-        kvs = compute(torch.tensor([miss], device=src.device))
-        for r, i in enumerate(miss):
-            st.rr[i] = [(k[r:r + 1], v[r:r + 1]) for k, v in kvs]
+        sync = torch.cuda.synchronize if src.is_cuda else (lambda: None)
+        sync(); t0 = time.perf_counter()
+        if st.kv is not None:      # загрузка K/V из префилла (слоям < W память не нужна)
+            W = c.write_layer
+            for i in miss:
+                t = st.kv.get(i, src.device)
+                st.rr[i] = [None] * W + [(t[l, 0][None], t[l, 1][None]) for l in range(t.shape[0])]
+            st.n_reread += len(miss)
+        else:
+            kvs = compute(torch.tensor([miss], device=src.device))
+            for r, i in enumerate(miss):
+                st.rr[i] = [(k[r:r + 1], v[r:r + 1]) for k, v in kvs]
+        sync(); st.t_reread += time.perf_counter() - t0
     for i in ids:
         st.rr.move_to_end(i)
     while len(st.rr) > max(st.rr_cap, R):
         st.rr.popitem(last=False)
     L = c.num_hidden_layers
-    return [(torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
+    return [None if st.rr[ids[0]][l] is None else
+            (torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
 
 
 @torch.no_grad()
@@ -716,6 +786,8 @@ def _q_begin_block(st: QwenEngramState, g):
 def _q_end_chunk(st: QwenEngramState, cidx):
     m, c = st.m, st.c
     S = c.sinks
+    if st.kv is not None:
+        st.kv.append([(st.cache[l]["kc"], st.cache[l]["vc"]) for l in range(c.write_layer, c.num_hidden_layers)])
     for cc in st.cache:
         if cidx == 0:
             cc["ks"], cc["vs"] = cc["kc"][:, :, :S].clone(), cc["vc"][:, :, :S].clone()
