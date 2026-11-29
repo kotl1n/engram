@@ -226,8 +226,11 @@ class QwenEngram(nn.Module):
         return x @ self.embed_tokens.weight.T if self.lm_head is None else self.lm_head(x)
 
     # ------------------------------------------------- исходная модель (учитель)
-    def forward_plain(self, ids, pos=None, key_mask=None, keep_last=0, return_logits=True, return_hidden=False):
+    def forward_plain(self, ids, pos=None, key_mask=None, keep_last=0, return_logits=True, return_hidden=False,
+                      local_below=0):
         """
+        local_below>0 (диагностика): слои < local_below видят только окно Engram (sinks + пред. и
+        текущий чанк), остальные — весь контекст. Показывает, сколько теряется от «слепых» нижних слоёв.
         Обычный causal-трансформер (как в HF). ids [N,L], pos [N,L].
         key_mask [N,L] bool: какие позиции можно видеть (для паддинга).
         keep_last>0: вернуть K(с RoPE)/V последних keep_last позиций каждого слоя.
@@ -244,14 +247,23 @@ class QwenEngram(nn.Module):
             causal = torch.ones(L, L, dtype=torch.bool, device=ids.device).tril()
             mask = (causal[None] & key_mask[:, None, :])[:, None]  # [N,1,L,L]
             mask = mask | torch.eye(L, dtype=torch.bool, device=ids.device)[None, None]
+        lmask = None
+        if local_below:
+            assert key_mask is None
+            i = torch.arange(L, device=ids.device)
+            ci = i // c.chunk
+            lmask = (i[None, :] <= i[:, None]) & ((i[None, :] < c.sinks) | (ci[None, :] >= ci[:, None] - 1))
+            lmask = lmask[None, None]
         kvs = []
         rep = c.num_attention_heads // c.num_key_value_heads
-        for layer in self.layers:
+        for li, layer in enumerate(self.layers):
             q, k, v = layer.qkv(layer.input_layernorm(x))
             q, k = rot(q, cos, sin), rot(k, cos, sin)
             if keep_last:
                 kvs.append((k[..., -keep_last:, :], v[..., -keep_last:, :]))
-            if mask is None:
+            if lmask is not None and li < local_below:
+                y = F.scaled_dot_product_attention(q, gqa(k, rep), gqa(v, rep), attn_mask=lmask)
+            elif mask is None:
                 y = F.scaled_dot_product_attention(q, gqa(k, rep), gqa(v, rep), is_causal=True)
             else:
                 y = F.scaled_dot_product_attention(q, gqa(k, rep), gqa(v, rep), attn_mask=mask)
