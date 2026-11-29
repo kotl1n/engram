@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from engram import EngramConfig, EngramLM
+import ruler_eval
 from ruler_eval import Builder, task
 
 
@@ -30,9 +31,13 @@ def main():
     ap.add_argument("--ctx", type=int, nargs="+", default=[2048, 4096]); ap.add_argument("--n", type=int, default=20)
     ap.add_argument("--tasks", nargs="+", default=["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
     ap.add_argument("--seed", type=int, default=7); ap.add_argument("--out")
+    ap.add_argument("--simple", action="store_true", help="значения и имена из одного токена")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     tok = Tok()
+    if a.simple:
+        import ruler_eval
+        ruler_eval.set_simple(tok.e.encode_ordinary)
     data = np.memmap(a.data, dtype=np.uint16, mode="r")
     models = {}
     for p in a.ckpt:
