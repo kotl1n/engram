@@ -750,6 +750,16 @@ class QwenEngramState:
         # kv_store: None — перечитывание пересчётом; "ram"/"disk" — K/V чанков из префилла
         self.kv = KVChunkStore(model.c, kv_store, kv_path, kv_cold) if kv_store else None
         assert self.kv is None or B == 1
+        # выбор памяти при генерации (по одному токену):
+        #   lag   — роутер по последнему токену предыдущего блока (как в обучении)
+        #   token — роутер по текущему токену (на слое W, до верхних слоёв)
+        #   quest — без роутера: каждый слой >= W выбирает чанки своими запросами внимания
+        #           по сводкам ключей чанков (поэлементные min/max, как в Quest); нужен kv_store
+        #   oracle — как token, но чанки self.forced ставятся первыми
+        self.route_mode = "lag"
+        self.forced = []
+        self.ksum = []                 # по чанкам: [Lu, KV, 2, dh] (max, min ключей чанка)
+        self._ksum_t = None
 
     def vram_state_bytes(self):
         b = 0
@@ -832,11 +842,13 @@ def _q_begin_block(st: QwenEngramState, g):
     for l in range(c.num_hidden_layers):
         if l < c.write_layer:
             mem.append(None); continue
-        km_, vm_ = m.mem_kv(l, z, vpos)
-        parts = [km_, vm_, logp.repeat_interleave(M, -1)[:, None]]
+        parts = []
+        if not getattr(m, "no_slots", False):
+            km_, vm_ = m.mem_kv(l, z, vpos)
+            parts = [km_, vm_, logp.repeat_interleave(M, -1)[:, None]]
         if rr is not None:
             parts += [rr[l][0], rr[l][1], logp[:, :R].repeat_interleave(C, -1)[:, None]]
-        mem.append(tuple(parts))
+        mem.append(tuple(parts) if parts else None)
     st.cur_mem = mem
 
 
@@ -846,6 +858,10 @@ def _q_end_chunk(st: QwenEngramState, cidx):
     S = c.sinks
     if st.kv is not None:
         st.kv.append([(st.cache[l]["kc"], st.cache[l]["vc"]) for l in range(c.write_layer, c.num_hidden_layers)])
+        if st.B == 1:
+            ks = torch.stack([st.cache[l]["kc"][0].float() for l in range(c.write_layer, c.num_hidden_layers)])  # [Lu,KV,C,dh]
+            st.ksum.append(torch.stack([ks.amax(2), ks.amin(2)], 2))                                         # [Lu,KV,2,dh]
+            st._ksum_t = None
     for cc in st.cache:
         if cidx == 0:
             cc["ks"], cc["vs"] = cc["kc"][:, :, :S].clone(), cc["vc"][:, :, :S].clone()
@@ -875,6 +891,58 @@ def _q_route(st: QwenEngramState, g):
 
 
 @torch.no_grad()
+def _q_token_route(st: QwenEngramState, h):
+    """Режимы token/oracle: выбрать память для текущего токена по его скрытому состоянию на слое W."""
+    m, c = st.m, st.c
+    C = c.chunk
+    Rb = c.route_every or C
+    n_cand = st.pos // C - 1
+    st.cur_mem = None
+    if n_cand <= 0:
+        return
+    q = m.router.query(h)[:, None]
+    idx, logp = m.route(q, st.store.sig[:, :n_cand], torch.tensor([n_cand], device=q.device))
+    idx, logp = idx[:, 0], logp[:, 0]
+    if st.route_mode == "oracle" and st.forced:
+        f = [i for i in st.forced if i < n_cand]
+        if f:
+            I, L = idx[0].tolist(), logp[0].tolist()
+            rest = [(i, l) for i, l in zip(I, L) if i not in f]
+            new = ([(i, L[0]) for i in f] + rest)[:len(I)]
+            idx = torch.tensor([[i for i, _ in new]], device=idx.device)
+            logp = torch.tensor([[l for _, l in new]], device=logp.device, dtype=logp.dtype)
+    g = st.pos // Rb
+    st.pending = (g, idx, m.mem_bias(logp))
+    _q_begin_block(st, g)
+
+
+def _q_quest(st: QwenEngramState, l, q):
+    """Режим quest: слой l выбирает reread_k чанков запросами q [1,H,1,dh] текущего токена по сводкам
+    ключей (верхняя граница q·k по min/max) и читает их K/V из kv_store. -> (K, V, bias) или None."""
+    m, c = st.m, st.c
+    C = c.chunk
+    n_cand = st.pos // C - 1
+    if n_cand <= 0 or c.reread_k <= 0:
+        return None
+    if st._ksum_t is None or st._ksum_t.shape[0] != len(st.ksum):
+        st._ksum_t = torch.stack(st.ksum)                                    # [n,Lu,KV,2,dh]
+    li = l - c.write_layer
+    ks = st._ksum_t[:n_cand, li]                                             # [n,KV,2,dh]
+    rep = c.num_attention_heads // c.num_key_value_heads
+    qh = q[0, :, -1].float()                                                 # [H,dh]
+    kmax = ks[:, :, 0].repeat_interleave(rep, 1)                             # [n,H,dh]
+    kmin = ks[:, :, 1].repeat_interleave(rep, 1)
+    bound = torch.maximum(qh[None] * kmax, qh[None] * kmin).sum(-1)          # [n,H]
+    imp = torch.softmax(bound / math.sqrt(c.head_dim), 0).mean(1)            # [n]
+    R = min(c.reread_k, n_cand)
+    sel = sorted(imp.topk(R).indices.tolist())
+    st.quest_sel = sel
+    kv = _q_reread(st, torch.tensor([sel], device=q.device))
+    k, v = kv[l]
+    return k, v, torch.zeros(1, 1, k.shape[2], device=q.device)
+
+
+@torch.no_grad()
 def qwen_step(st: QwenEngramState, tokens):
     """tokens [B,n] -> logits [B,n,V]. Префилл и генерация одним путём."""
     m, c = st.m, st.c
@@ -885,9 +953,10 @@ def qwen_step(st: QwenEngramState, tokens):
     while i < n:
         icp = st.pos % C
         j = st.pos // C
-        if st.pos % Rb == 0:
+        per_tok = st.route_mode != "lag"
+        if st.pos % Rb == 0 and not per_tok:
             _q_begin_block(st, st.pos // Rb)
-        take = min(n - i, Rb - st.pos % Rb)
+        take = 1 if per_tok else min(n - i, Rb - st.pos % Rb)
         seg = tokens[:, i:i + take]
         B = seg.shape[0]
         pos = torch.arange(st.pos, st.pos + take, device=seg.device)
@@ -897,6 +966,10 @@ def qwen_step(st: QwenEngramState, tokens):
             if l == W:
                 st.wbuf.append(x)
                 st.last_hw = x[:, -1]
+                if st.route_mode in ("token", "oracle"):
+                    _q_token_route(st, x[:, -1])
+                elif st.route_mode == "quest":
+                    st.cur_mem = None
             cc = st.cache[l]
             q, k, v = layer.qkv(layer.input_layernorm(x))
             q, k = rot(q, cos, sin), rot(k, cos, sin)
@@ -910,6 +983,10 @@ def qwen_step(st: QwenEngramState, tokens):
                 parts.append((mm[0], mm[1], mm[2]))
                 if len(mm) > 3:
                     parts.append((mm[3], mm[4], mm[5]))
+            if st.route_mode == "quest" and l >= W:
+                qm = _q_quest(st, l, q)
+                if qm is not None:
+                    parts.append(qm)
             Tc = cc["kc"].shape[2]
             qi = torch.arange(take, device=x.device)[:, None] + icp
             loc = torch.zeros(take, Tc, device=x.device).masked_fill(torch.arange(Tc, device=x.device)[None] > qi, NEG)
@@ -928,7 +1005,7 @@ def qwen_step(st: QwenEngramState, tokens):
         i += take
         if st.pos % C == 0:
             _q_end_chunk(st, st.pos // C - 1)
-        if st.pos % Rb == 0:
+        if st.pos % Rb == 0 and not per_tok:
             _q_route(st, st.pos // Rb)
     return torch.cat(outs, 1)
 
