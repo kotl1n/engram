@@ -15,7 +15,8 @@ RULER-подобные синтетические задачи на длинно
 
 Варианты: full (исходная модель), engram, oracle (чанки с нужными иголками ставятся первыми,
 первые reread_k перечитываются), и они же без перечитывания (суффикс _norr) или без слотов
-энграмм, только с перечитыванием (суффикс _noslots). Диагностика: lowloc, allrr.
+энграмм, только с перечитыванием (суффикс _noslots), с совместным перечитыванием выбранных чанков (суффикс _joint).
+Диагностика: lowloc, allrr.
 
   python ruler_eval.py --model models/lin --adapter runs/lin_engram_grpo3 --data data/lin_val.bin \
       --ctx 4096 16384 --n 10 --mem_bias zero
@@ -201,9 +202,11 @@ def main():
                 forced = sorted({p // C for s, e, need in pos if need for p in (s, e - 1)})
                 for v in a.variants:
                     m.c.reread_k = 0 if v.endswith("_norr") else rr0
-                    m.no_slots = v.endswith("_noslots")
-                    acc[v] += score(m, x, a0, spans, v.replace("_norr", "").replace("_noslots", ""), forced)
-            m.c.reread_k, m.no_slots = rr0, False
+                    m.joint_reread = "_joint" in v
+                    m.no_slots = "_noslots" in v
+                    base = v.replace("_joint", "").replace("_norr", "").replace("_noslots", "")
+                    acc[v] += score(m, x, a0, spans, base, forced)
+            m.c.reread_k, m.no_slots, m.joint_reread = rr0, False, False
             rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias, reread_k=rr0,
                        **{v: round(acc[v] / a.n, 3) for v in a.variants}, sec=round(time.time() - t0, 1))
             print(json.dumps(rec), flush=True)

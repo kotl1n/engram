@@ -341,6 +341,48 @@ class QwenEngram(nn.Module):
         cos, sin = rope_cs(vpos[:, None].expand(-1, k.shape[-2]), self.c.head_dim, self.c.rope_theta, k.dtype)
         return rot(k, cos[:, None], sin[:, None]), v
 
+    @torch.no_grad()
+    def reread_joint(self, ids, sets):
+        """
+        Совместное перечитывание (B=1): для каждого набора чанков (отсортированных) — одна
+        последовательность [sinks, i1-1, i1, i2-1, i2, ...] на настоящих позициях с causal-маской,
+        так что поздний чанк видит ранние выбранные (связи между фактами). -> по слоям K,V [U,KV,R*C,dh].
+        """
+        c = self.c
+        C, S = c.chunk, c.sinks
+        nC = ids.shape[1] // C
+        seqs, poss, sel = [], [], []
+        for st in sets:
+            union = sorted({j for i in st for j in (i - 1, i) if 0 <= j < nC})
+            tok, pos = ([], []) if 0 in union else (ids[0, :S].tolist(), list(range(S)))
+            where = {}
+            for j in union:
+                where[j] = len(tok)
+                tok += ids[0, j * C:(j + 1) * C].tolist()
+                pos += list(range(j * C, (j + 1) * C))
+            seqs.append(tok); poss.append(pos)
+            sel.append([where[i] + t for i in st for t in range(C)])
+        Lm = max(map(len, seqs))
+        dev = ids.device
+        U = len(sets)
+        seq = torch.zeros(U, Lm, dtype=torch.long, device=dev)
+        pp = torch.zeros(U, Lm, dtype=torch.long, device=dev)
+        km = torch.zeros(U, Lm, dtype=torch.bool, device=dev)
+        for u, (t, p_) in enumerate(zip(seqs, poss)):
+            seq[u, :len(t)] = torch.tensor(t, device=dev)
+            pp[u, :len(p_)] = torch.tensor(p_, device=dev)
+            km[u, :len(t)] = True
+        si = torch.tensor(sel, device=dev)                                   # [U, R*C]
+        out = None
+        mb = max(1, (8 * 1024) // Lm)                                        # наборов за проход (память)
+        for u0 in range(0, U, mb):
+            _, kvs = self.forward_plain(seq[u0:u0 + mb], pp[u0:u0 + mb], km[u0:u0 + mb], keep_last=Lm, return_logits=False)
+            gi = si[u0:u0 + mb, None, :, None]
+            part = [(torch.gather(k, 2, gi.expand(-1, k.shape[1], -1, k.shape[-1])),
+                     torch.gather(v, 2, gi.expand(-1, v.shape[1], -1, v.shape[-1]))) for k, v in kvs]
+            out = part if out is None else [(torch.cat([a[0], b[0]]), torch.cat([a[1], b[1]])) for a, b in zip(out, part)]
+        return out
+
     def reread_all(self, ids):
         """K/V каждого чанка, пересчитанные замороженной моделью: по слоям [B,nC,KV,C,dh]."""
         c = self.c
@@ -406,11 +448,24 @@ class QwenEngram(nn.Module):
                 logp = self.mem_bias(logp)
                 k_ = idx.shape[-1]
                 R = min(c.reread_k, k_)
-                rr = self.reread_all(ids) if R > 0 else None
+                joint = getattr(self, "joint_reread", False) and R > 0
+                if joint:   # совместное перечитывание: первые R чанков блока — по возрастанию номера
+                    assert B == 1 and idx.shape[0] == 1
+                    srt, order = idx[..., :R].sort(-1)
+                    idx = torch.cat([srt, idx[..., R:]], -1)
+                    logp = torch.cat([torch.gather(logp[..., :R], -1, order), logp[..., R:]], -1)
+                    rows = [tuple(r) for r in srt[0].tolist()]
+                    uniq = list(dict.fromkeys(rows))
+                    inv = torch.tensor([uniq.index(r) for r in rows], device=dev)
+                    kvj = self.reread_joint(ids, uniq)
+                    rr = ("joint", [(k[inv], v[inv]) for k, v in kvj])         # по слоям [G,KV,R*C,dh]
+                else:
+                    rr = self.reread_all(ids) if R > 0 else None
                 if idx.shape[0] != B:                             # копии с разной памятью
                     r_ = idx.shape[0] // B
                     x, z = x.repeat_interleave(r_, 0), z.repeat_interleave(r_, 0)
                     if rr is not None:
+                        assert not joint
                         rr = [(k.repeat_interleave(r_, 0), v.repeat_interleave(r_, 0)) for k, v in rr]
                     B = idx.shape[0]
                 g = idx.clamp_min(0)
@@ -459,7 +514,10 @@ class QwenEngram(nn.Module):
             if not getattr(self, "no_slots", False):            # диагностика: только перечитывание
                 km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, G).reshape(N))
                 parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
-            if rr is not None and R > 0:
+            if isinstance(rr, tuple) and rr[0] == "joint":
+                rk, rv = rr[1][l]                                 # [N,KV,R*C,dh]
+                parts.append((rk, rv, logp[..., :R].repeat_interleave(C, -1).reshape(N, 1, R * C)))
+            elif rr is not None and R > 0:
                 rk, rv = rr[l]                                    # [B,nC,KV,C,dh]
                 bidx = torch.arange(B, device=dev)[:, None, None]
                 gr = g[..., :R]
