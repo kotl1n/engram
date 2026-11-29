@@ -1,0 +1,102 @@
+"""
+RULER-подобные задачи в режиме генерации: текст до последнего токена вопроса — префилл (обычный
+выбор памяти), затем токены ответа предсказываются по одному с выбором памяти:
+  lag    — роутер по последнему токену предыдущего блока (как раньше)
+  token  — роутер по текущему токену
+  quest  — без роутера: каждый слой >= W выбирает reread_k чанков своими запросами внимания по
+           сводкам ключей чанков (min/max), K/V чанков — из хранилища префилла (kv_store)
+  oracle — чанки с нужными иголками ставятся первыми
+Слоты энграмм при выборе по токену отключены (суффикс _slots включает). Полная модель — эталон.
+
+  python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo3 --data data/lin_val.bin --ctx 4096 --n 20
+"""
+import argparse, copy, json, os, time
+from collections import OrderedDict
+from types import SimpleNamespace
+import numpy as np
+import torch
+
+from convert_hf import load
+from ruler_eval import Builder, task
+from engram.qwen import QwenEngramState, qwen_step
+
+
+def clone(st):
+    """Копия состояния после префилла (хранилища общие: на время ответа новые чанки не нужны)."""
+    s2 = copy.copy(st)
+    s2.cache = [dict(cc) for cc in st.cache]
+    s2.wbuf, s2.tbuf = list(st.wbuf), list(st.tbuf)
+    s2.rr = OrderedDict(st.rr)
+    s2.ksum = list(st.ksum)
+    return s2
+
+
+@torch.no_grad()
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True); ap.add_argument("--adapter"); ap.add_argument("--data", required=True)
+    ap.add_argument("--ctx", type=int, nargs="+", default=[4096]); ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--tasks", nargs="+", default=["niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
+    ap.add_argument("--variants", nargs="+", default=["full", "lag", "lag_slots", "token", "token_slots", "quest", "oracle"])
+    ap.add_argument("--mem_bias"); ap.add_argument("--reread_k", type=int); ap.add_argument("--block", type=int, default=1024)
+    ap.add_argument("--seed", type=int, default=11); ap.add_argument("--out")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    from tokenizers import Tokenizer
+    m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, reread_k=a.reread_k))
+    tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
+    data = np.memmap(a.data, dtype=np.uint32, mode="r")
+    C = m.c.chunk
+    W = m.embed_tokens.weight
+    out = open(a.out, "a") if a.out else None
+    rows = []
+    for ctx in a.ctx:
+        for tname in a.tasks:
+            g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
+            b = Builder(tok, data, g)
+            acc = {v: 0.0 for v in a.variants}
+            t0 = time.time()
+            for _ in range(a.n):
+                seq, a0, spans, pos = task(tname, b, ctx, g)
+                end = a0 + spans[-1][1]
+                gold = seq[a0:end]
+                forced = sorted({p // C for s, e, need in pos if need for p in (s, e - 1)})
+                x = torch.tensor(seq, device=a.device)[None]
+                if "full" in acc:
+                    hid = m.forward_plain(x[:, :end], return_hidden=True)[0]
+                    pred = (hid[0, a0 - 1:end - 1] @ W.T).argmax(-1).tolist()
+                    acc["full"] += sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
+                m.no_slots = False
+                st = QwenEngramState(m, 1, a.device, capacity=ctx // C + 8, rr_cache=64, kv_store="ram")
+                for i in range(0, a0 - 1, a.block):
+                    qwen_step(st, x[:, i:min(i + a.block, a0 - 1)])
+                for v in a.variants:
+                    if v == "full":
+                        continue
+                    s2 = clone(st)
+                    s2.route_mode = v.replace("_slots", "")
+                    s2.forced = forced
+                    m.no_slots = not v.endswith("_slots")
+                    n_store, n_kv = st.store.n, st.kv.n
+                    pred = []
+                    for t in range(a0 - 1, end - 1):
+                        pred.append(qwen_step(s2, x[:, t:t + 1])[0, -1].argmax().item())
+                    st.store.n, st.kv.n = n_store, n_kv
+                    del st.kv.mem[n_kv:]
+                    acc[v] += sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
+                m.no_slots = False
+            rec = dict(task=tname, ctx=ctx, n=a.n, reread_k=m.c.reread_k, mem_bias=m.c.mem_bias,
+                       **{k: round(v / a.n, 3) for k, v in acc.items()}, sec=round(time.time() - t0, 1))
+            print(json.dumps(rec), flush=True)
+            if out:
+                out.write(json.dumps(rec) + "\n"); out.flush()
+            rows.append(rec)
+    print("\n| задача | ctx | " + " | ".join(a.variants) + " |")
+    print("|---|---|" + "---|" * len(a.variants))
+    for r in rows:
+        print(f"| {r['task']} | {r['ctx']} | " + " | ".join(f"{r[v]:.2f}" for v in a.variants) + " |")
+    print("DECODE_DONE", flush=True)
+
+
+if __name__ == "__main__":
+    main()
