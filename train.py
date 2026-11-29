@@ -49,6 +49,10 @@ def main():
                     help="recall: доля шагов в начале, когда иголки лежат рядом с вопросом")
     ap.add_argument("--curriculum", type=float, default=0.5,
                     help="recall: доля шагов, за которую расстояние до иголок растёт от 0 до полного")
+    ap.add_argument("--init", help="начать с весов чекпоинта (конфиг берётся из него)")
+    ap.add_argument("--mix_retrieval", type=float, default=0.0,
+                    help="text: доля строк батча с задачами поиска (ruler_eval: passkey/NIAH/vt на тексте книг)")
+    ap.add_argument("--retrieval_weight", type=float, default=1.0, help="вес loss на токенах ответа")
     ap.add_argument("--data"); ap.add_argument("--val")
     ap.add_argument("--vocab", type=int, default=None)
     ap.add_argument("--amp", action="store_true", help="bf16 autocast (GPU)")
@@ -69,7 +73,12 @@ def main():
     if a.reread_k: kw["reread_k"] = a.reread_k
     vocab = a.vocab or (256 if a.task == "recall" else 50304)
     cfg = EngramConfig(vocab_size=vocab, mode=a.mode, route_lag=a.route_lag, **kw)
+    init = torch.load(a.init, map_location="cpu") if a.init else None
+    if init:
+        cfg = EngramConfig(**init["cfg"])
     model = EngramLM(cfg).to(dev)
+    if init:
+        model.load_state_dict(init["model"])
     print(f"params: {model.num_params()/1e6:.2f}M  cfg={cfg}")
     os.makedirs(a.out, exist_ok=True)
     json.dump(dict(cfg=cfg.to_dict(), args=vars(a)), open(os.path.join(a.out, "config.json"), "w"), indent=1)
@@ -79,6 +88,11 @@ def main():
     gen = np.random.default_rng(a.seed)
     egen = np.random.default_rng(12345)
     train_data = TokenFile(a.data) if a.task == "text" else None
+    if a.mix_retrieval > 0:
+        from ruler_eval import Builder, task as ret_task
+        from ruler_scratch import Tok
+        RET_TASKS = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]
+        ret_builder = Builder(Tok(), np.memmap(a.data, dtype=np.uint16, mode="r"), gen)
     val_data = TokenFile(a.val) if a.task == "text" and a.val else None
 
     # Локальные окна складываются через слои: эффективная досягаемость local ~ n_layer * 2C.
@@ -95,7 +109,19 @@ def main():
             gap = int(g.integers(0, far_gap + 1)) if frac >= 1 else 0
             return recall_batch(a.bs, a.seq, a.needles, device=dev, gen=g, min_gap=gap, span=span)
         d = train_data if (train or val_data is None) else val_data
-        return d.batch(a.bs, a.seq, dev, g)
+        x, y = d.batch(a.bs, a.seq, dev, g)
+        if train and a.mix_retrieval > 0:
+            ans = []
+            for r in range(a.bs):
+                if g.random() >= a.mix_retrieval:
+                    continue
+                tname = RET_TASKS[int(g.integers(0, len(RET_TASKS)))]
+                seq, a0, spans, _ = ret_task(tname, ret_builder, a.seq + 1, g)
+                t = torch.tensor(seq, device=dev)
+                x[r], y[r] = t[:-1], t[1:]
+                ans += [(r, p) for p in range(a0 - 1, a0 - 1 + spans[-1][1])]
+            return x, y, ans
+        return x, y
 
     @torch.no_grad()
     def evaluate(n=8):
@@ -130,9 +156,15 @@ def main():
         for gp in opt.param_groups:
             gp["lr"] = lr
         for _ in range(a.accum):
-            x, y = get_batch(gen, it=it)
+            bt = get_batch(gen, it=it)
+            x, y = bt[0], bt[1]
+            ans = bt[2] if len(bt) > 2 else []
             with torch.autocast(dev, dtype=torch.bfloat16, enabled=a.amp):
-                _, loss = fwd(x, y)
+                logits, loss = fwd(x, y)
+            if ans:  # отдельный loss на токенах ответа: иначе их ~10 на 4096 токенов строки
+                bi = torch.tensor([r for r, _ in ans], device=dev)
+                pi = torch.tensor([p for _, p in ans], device=dev)
+                loss = loss + a.retrieval_weight * F.cross_entropy(logits[bi, pi].float(), y[bi, pi])
             (loss / a.accum).backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
