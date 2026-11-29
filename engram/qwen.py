@@ -456,8 +456,9 @@ class QwenEngram(nn.Module):
             kk = z_sel.shape[2]
             blk_chunk = torch.arange(G, device=dev) // nb
             vpos = blk_chunk * C - (c.mem_offset or C)
-            km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, G).reshape(N))
-            parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
+            if not getattr(self, "no_slots", False):            # диагностика: только перечитывание
+                km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, G).reshape(N))
+                parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
             if rr is not None and R > 0:
                 rk, rv = rr[l]                                    # [B,nC,KV,C,dh]
                 bidx = torch.arange(B, device=dev)[:, None, None]
