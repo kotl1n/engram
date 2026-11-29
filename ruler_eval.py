@@ -175,12 +175,13 @@ def main():
     ap.add_argument("--ctx", type=int, nargs="+", default=[4096, 16384]); ap.add_argument("--n", type=int, default=10)
     ap.add_argument("--tasks", nargs="+", default=["niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
     ap.add_argument("--variants", nargs="+", default=["full", "engram", "oracle", "engram_norr", "oracle_norr"])
-    ap.add_argument("--mem_bias"); ap.add_argument("--route_every", type=int)
+    ap.add_argument("--mem_bias"); ap.add_argument("--route_every", type=int); ap.add_argument("--reread_k", type=int)
     ap.add_argument("--out"); ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     from tokenizers import Tokenizer
-    m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, route_every=a.route_every))
+    m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, route_every=a.route_every,
+                         reread_k=a.reread_k))
     rr0 = m.c.reread_k
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
@@ -203,7 +204,7 @@ def main():
                     m.no_slots = v.endswith("_noslots")
                     acc[v] += score(m, x, a0, spans, v.replace("_norr", "").replace("_noslots", ""), forced)
             m.c.reread_k, m.no_slots = rr0, False
-            rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias,
+            rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias, reread_k=rr0,
                        **{v: round(acc[v] / a.n, 3) for v in a.variants}, sec=round(time.time() - t0, 1))
             print(json.dumps(rec), flush=True)
             if out:
