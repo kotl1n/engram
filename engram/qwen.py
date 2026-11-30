@@ -823,6 +823,34 @@ def _q_reread(st: QwenEngramState, src):
             (torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
 
 
+def _q_compact(st: QwenEngramState, l, kind, k, j):
+    """
+    Уплотнение позиций (st.compact): ключи sink-токенов и перечитанных чанков поворачиваются RoPE
+    на виртуальные позиции прямо перед окном: [sinks][чанки памяти][окно]. Расстояния до запроса
+    остаются в пределах ~(R+2)·C при любой длине контекста (модель обучалась на 32k).
+    kind: "sinks" (k [1,KV,S,dh] на позициях 0..S-1) или "mem" (k [1,KV,R*C,dh] чанков st.mem_chunks).
+    """
+    c = st.c
+    C, S = c.chunk, c.sinks
+    R = len(st.mem_chunks)
+    win = (j - 1) * C                                   # начало окна (предыдущий чанк)
+    key = (l, kind, j, tuple(st.mem_chunks))
+    sc = st.__dict__.setdefault("_shift_cache", {})
+    if key in sc:
+        return sc[key]
+    if kind == "sinks":
+        delta = torch.full((S,), win - R * C - S, device=k.device)
+    else:
+        delta = torch.cat([torch.full((C,), win - (R - r) * C - i * C, device=k.device)
+                           for r, i in enumerate(st.mem_chunks)])[:k.shape[2]]
+    cos, sin = rope_cs(delta, c.head_dim, c.rope_theta, k.dtype)
+    out = rot(k, cos[None, None], sin[None, None])
+    if len(sc) > 4 * c.num_hidden_layers:
+        sc.clear()
+    sc[key] = out
+    return out
+
+
 def _q_reread_joint(st: QwenEngramState, src):
     """Совместное перечитывание набора чанков src [1,R] (отсортирован) по id токенов из хранилища.
     Кэш по набору: пересчёт только при смене набора. -> по слоям (K [1,KV,R*C,dh], V)."""
@@ -868,6 +896,8 @@ def _q_begin_block(st: QwenEngramState, g):
         rr = _q_reread_joint(st, idx[:, :R])
     else:
         rr = _q_reread(st, idx[:, :R]) if R > 0 else None
+    st.mem_chunks = idx[0, :R].tolist() if (R > 0 and B == 1) else []   # порядок K перечитанных чанков
+    st._shift_cache = {}
     mem = []
     for l in range(c.num_hidden_layers):
         if l < c.write_layer:
@@ -1006,13 +1036,21 @@ def qwen_step(st: QwenEngramState, tokens):
             cc["kc"] = k if "kc" not in cc else torch.cat([cc["kc"], k], 2)
             cc["vc"] = v if "vc" not in cc else torch.cat([cc["vc"], v], 2)
             parts = []
+            comp = getattr(st, "compact", False) and B == 1 and j >= 2
             if j >= 2:
-                parts.append((cc["ks"], cc["vs"], torch.zeros(B, 1, S, device=x.device)))
+                ks_ = _q_compact(st, l, "sinks", cc["ks"], j) if comp else cc["ks"]
+                parts.append((ks_, cc["vs"], torch.zeros(B, 1, S, device=x.device)))
             mm = st.cur_mem[l] if st.cur_mem is not None else None
             if mm is not None:
-                parts.append((mm[0], mm[1], mm[2]))
-                if len(mm) > 3:
-                    parts.append((mm[3], mm[4], mm[5]))
+                if len(mm) > 3:      # слоты (позиции уже виртуальные) + перечитанные чанки
+                    parts.append((mm[0], mm[1], mm[2]))
+                    rk_ = _q_compact(st, l, "mem", mm[3], j) if comp and st.mem_chunks else mm[3]
+                    parts.append((rk_, mm[4], mm[5]))
+                elif getattr(m, "no_slots", False) and st.mem_chunks:   # только перечитанные чанки
+                    rk_ = _q_compact(st, l, "mem", mm[0], j) if comp else mm[0]
+                    parts.append((rk_, mm[1], mm[2]))
+                else:
+                    parts.append((mm[0], mm[1], mm[2]))
             if st.route_mode == "quest" and l >= W:
                 qm = _q_quest(st, l, q)
                 if qm is not None:
