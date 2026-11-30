@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--tasks", nargs="+", default=["niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"])
     ap.add_argument("--variants", nargs="+", default=["full", "lag", "lag_slots", "token", "token_slots", "quest", "oracle"])
     ap.add_argument("--mem_bias"); ap.add_argument("--reread_k", type=int); ap.add_argument("--block", type=int, default=1024)
+    ap.add_argument("--window_chunks", type=int, default=32, help="точное окно: столько последних чанков (32 = ~4k токенов)")
     ap.add_argument("--tail", type=int, default=48,
                     help="сколько токенов перед ответом (вопрос) тоже идут по одному с выбором памяти по токену")
     ap.add_argument("--seed", type=int, default=11); ap.add_argument("--out")
@@ -49,6 +50,7 @@ def main():
     m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, reread_k=a.reread_k))
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
+    m.c.window_chunks = a.window_chunks
     C = m.c.chunk
     W = m.embed_tokens.weight
     out = open(a.out, "a") if a.out else None
