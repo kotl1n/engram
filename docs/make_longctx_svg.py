@@ -1,5 +1,37 @@
-"""Рисует docs/long_context.svg: длинный контекст и поиск для Lin-1.1-Epsilon → Engram (числа из RESULTS.md, раздел 7i и 8)."""
-import math, os
+"""Рисует docs/long_context.svg (ru) и docs/long_context_en.svg (en): длинный контекст и поиск для
+Lin-1.1-Epsilon → Engram (числа из RESULTS.md, разделы 7i и 8).  python docs/make_longctx_svg.py [ru|en]"""
+import math, os, sys
+
+LANG = sys.argv[1] if len(sys.argv) > 1 else "ru"
+TR = {
+    "Engram: длинный контекст до 2M токенов на одной L4": "Engram: up to 2M-token context on a single L4",
+    "Lin-1.1-Epsilon (Qwen2.5-0.5B, обучена на 32k) переведена в Engram без переобучения базы: учились ~3% параметров (writer, роутер, адаптеры). NVIDIA L4 (22 ГиБ).":
+        "Lin-1.1-Epsilon (Qwen2.5-0.5B, trained on 32k) converted to Engram with frozen base weights: only ~3% of parameters trained (writer, router, adapters). NVIDIA L4 (22 GiB).",
+    "Память под контекст: до 90 раз меньше KV-кэша": "Context memory: up to 90× smaller than the KV cache",
+    "Без весов модели (~0.92 ГиБ у обоих); ось Y логарифмическая": "Excluding model weights (~0.92 GiB for both); log Y axis",
+    "10 МиБ": "10 MiB", "100 МиБ": "100 MiB", "1 ГиБ": "1 GiB", "10 ГиБ": "10 GiB",
+    "22.9 ГиБ": "22.9 GiB", "260 МиБ": "260 MiB", "38 МиБ": "38 MiB",
+    "Трансформер: KV-кэш": "Transformer: KV cache", "Engram: вся память под контекст": "Engram: all context memory",
+    "Engram: постоянная часть (окно, кэш чанков)": "Engram: constant part (window, chunk cache)",
+    "Качество текста не падает за пределами 32k": "Text quality holds far beyond 32k",
+    "NLL по участкам книги (меньше — лучше); каждая линия — один длинный текст": "NLL by position segment (lower is better); each line is one long text",
+    "← длина обучения модели (32k)": "← model's training length (32k)",
+    "Engram, текст 1M токенов": "Engram, 1M-token text", "Engram, текст 2M токенов": "Engram, 2M-token text",
+    "Поиск факта в длинном тексте": "Finding a fact in a long text",
+    "Найдено иголок из 10 (9 похожих отвлекающих на каждый вопрос)": "Needles found out of 10 (9 similar distractors per question)",
+    "не влезает": "OOM",
+    "Engram, нужный чанк подсказан": "Engram, oracle chunk", "Трансформер": "Transformer",
+    "Engram, обученный роутер": "Engram, learned router",
+    "Роутер обучался на текстах до 4k (≤32 кандидата): среди тысяч кандидатов он пока не находит нужный чанк.":
+        "The router was trained on ≤4k texts (≤32 candidates); among thousands of candidates it does not yet find the right chunk.",
+    "Короткий контекст: поиск наравне с трансформером": "Short context: retrieval on par with the transformer",
+    "RULER-подобные задачи, 4k токенов, генерация; доля верных ответов": "RULER-style tasks, 4k tokens, generation; accuracy",
+    "Один ключ": "Single key", "4 ключа, 3 отвлекающих": "4 keys, 3 distractors", "4 значения одного ключа": "4 values of one key",
+    "2 ключа сразу": "2 keys at once", "Цепочка переменных": "Variable tracking",
+    "Engram, роутер": "Engram, router", "Engram, нужные чанки": "Engram, oracle chunks",
+    "Числа: RESULTS.md, разделы 7i и 8. «Найдено из 10» — 10 иголок в одном тексте; при n=10–15 разница в 1–2 ответа — в пределах шума.":
+        "Numbers: RESULTS.md, sections 7i and 8. 'Found out of 10' = 10 needles in one text; with n=10–15, differences of 1–2 answers are within noise.",
+}
 
 W, H = 1240, 1100
 FONT = "Inter, 'Helvetica Neue', Arial, sans-serif"
@@ -9,6 +41,8 @@ out = []
 
 
 def t(x, y, s, size=13, fill=INK, anchor="start", weight=400):
+    if LANG == "en":
+        s = TR.get(s, s)
     s = s.replace("&", "&amp;").replace("<", "&lt;")
     out.append(f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{fill}" text-anchor="{anchor}" font-weight="{weight}">{s}</text>')
 
@@ -43,13 +77,12 @@ def legend(x, y, items):
         else:
             dot(x + 8, y - 4, c, 5)
         t(x + 22, y, name, 12.5, INK)
-        x += 34 + len(name) * 6.9
+        x += 34 + len(TR.get(name, name) if LANG == "en" else name) * 6.9
 
 
 # ------------------------------------------------------------------ header
 t(40, 50, "Engram: длинный контекст до 2M токенов на одной L4", 26, INK, weight=650)
-t(40, 76, "Lin-1.1-Epsilon (Qwen2.5-0.5B, обучена на 32k) переведена в Engram без переобучения базы: учились ~3% параметров "
-          "(writer, роутер, адаптеры). NVIDIA L4 (22 ГиБ).", 14, INK2)
+t(40, 76, "Lin-1.1-Epsilon (Qwen2.5-0.5B, обучена на 32k) переведена в Engram без переобучения базы: учились ~3% параметров (writer, роутер, адаптеры). NVIDIA L4 (22 ГиБ).", 14, INK2)
 
 PW, PH = 560, 420
 pan = [(40, 110), (640, 110), (40, 590), (640, 590)]
@@ -178,6 +211,6 @@ t(40, H - 18, "Числа: RESULTS.md, разделы 7i и 8. «Найдено 
 
 svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="{FONT}">'
        f'<rect width="{W}" height="{H}" fill="{BG}"/>' + "".join(out) + "</svg>")
-p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "long_context.svg")
+p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "long_context.svg" if LANG == "ru" else "long_context_en.svg")
 open(p, "w").write(svg)
 print(p)

@@ -1,5 +1,11 @@
 # Engram: длинный контекст без растущего KV-кэша
 
+[English](README_en.md) | **Русский**
+
+[![Сайт](https://img.shields.io/badge/сайт-lindot.xyz-257de0)](https://lindot.xyz)
+[![Модель](https://img.shields.io/badge/%F0%9F%A4%97%20модель-LindotAI%2FLin--1.1--Epsilon-ffcc4d)](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
+[![Лицензия](https://img.shields.io/badge/лицензия-Apache--2.0-00a888)](LICENSE)
+
 Engram — архитектура памяти для трансформеров, у которой **память GPU почти не растёт с длиной
 контекста**. Вместо KV-кэша всех прошлых токенов модель держит:
 - короткое окно;
@@ -10,11 +16,13 @@ Engram — архитектура памяти для трансформеров
 Готовую модель можно перевести в Engram **без переобучения её весов**: учатся только роутер и
 адаптеры, около 3% параметров.
 
+Страница проекта: **[lindot.xyz](https://lindot.xyz)**
+
 ![Длинный контекст](docs/long_context.svg)
 
 ## Главное
 
-Все замеры сделаны на одной NVIDIA L4 (22 ГиБ). Модель — Lin-1.1-Epsilon (Qwen2.5-0.5B, обучена на
+Все замеры сделаны на одной NVIDIA L4 (22 ГиБ). Модель — [Lin-1.1-Epsilon](https://huggingface.co/LindotAI/Lin-1.1-Epsilon) (Qwen2.5-0.5B, обучена на
 контексте 32k), переведённая в Engram. Подробности, оговорки и все цифры — в [`RESULTS.md`](RESULTS.md).
 
 | контекст | память под контекст у Engram | KV-кэш обычного трансформера | меньше в | NLL на самом дальнем участке | факт найден, если нужный кусок подсказан |
@@ -192,6 +200,12 @@ python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
 2. Модели 1.5B–7B.
 3. Engram, обученный с нуля, в масштабе ~0.5–1B.
 4. Перечитывание и хранение K/V на SSD в llama.cpp, этап 3 движка.
+
+## Ссылки
+
+- Сайт: [lindot.xyz](https://lindot.xyz)
+- Базовая модель: [LindotAI/Lin-1.1-Epsilon на Hugging Face](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
+- Код: [github.com/kotl1n/engram](https://github.com/kotl1n/engram)
 
 ## Лицензия
 
