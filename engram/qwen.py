@@ -276,11 +276,14 @@ class QwenEngram(nn.Module):
         return (self.logits(x) if return_logits else None), kvs
 
     # ---------------------------------------------------------- перечитывание
-    def reread_inputs(self, ids_prev, ids_cur, sink_ids, chunk_idx):
+    def reread_inputs(self, ids_prev, ids_cur, sink_ids, chunk_idx, virtual=False):
         """
         Построить последовательности [sinks, чанк i-1, чанк i] для пересчёта K/V чанков i.
         ids_prev/ids_cur [N,C], sink_ids [N,S], chunk_idx [N] (номер чанка i).
         Для i<=1 sinks уже внутри чанка 0 — маскируются; для i=0 маскируется и "чанк i-1".
+        virtual=True: чанки i>=2 пересчитываются на позициях чанка 2 (как в начале документа),
+        иначе на длинном контексте расстояние до sinks выходит за обучение модели (32k).
+        K чанка тогда лежат на позициях 2C..3C-1; к окну их сдвигает _q_compact.
         """
         c = self.c
         C, S = c.chunk, c.sinks
@@ -288,6 +291,8 @@ class QwenEngram(nn.Module):
         dev = ids_cur.device
         seq = torch.cat([sink_ids, ids_prev, ids_cur], 1)
         i = chunk_idx[:, None]
+        if virtual:
+            i = torch.where(i >= 2, torch.full_like(i, 2), i)
         pos = torch.cat([torch.arange(S, device=dev)[None].expand(N, S),
                          (i - 1) * C + torch.arange(C, device=dev)[None],
                          i * C + torch.arange(C, device=dev)[None]], 1).clamp_min(0)
@@ -344,7 +349,7 @@ class QwenEngram(nn.Module):
         return rot(k, cos[:, None], sin[:, None]), v
 
     @torch.no_grad()
-    def reread_joint(self, ids, sets):
+    def reread_joint(self, ids, sets, virtual=False):
         """
         Совместное перечитывание (B=1): для каждого набора чанков (отсортированных) — одна
         последовательность [sinks, i1-1, i1, i2-1, i2, ...] на настоящих позициях с causal-маской,
@@ -353,17 +358,22 @@ class QwenEngram(nn.Module):
         c = self.c
         C, S = c.chunk, c.sinks
         nC = ids.shape[1] // C
-        seqs, poss, sel = [], [], []
+        seqs, poss, sel, bases = [], [], [], []
         for st in sets:
             union = sorted({j for i in st for j in (i - 1, i) if 0 <= j < nC})
             tok, pos = ([], []) if 0 in union else (ids[0, :S].tolist(), list(range(S)))
-            where = {}
+            where, base = {}, {}
+            cur = 0 if 0 in union else C        # virtual: чанки подряд с начала документа
             for j in union:
                 where[j] = len(tok)
                 tok += ids[0, j * C:(j + 1) * C].tolist()
-                pos += list(range(j * C, (j + 1) * C))
+                base[j] = cur if virtual else j * C
+                pos += list(range(base[j], base[j] + C))
+                cur += C
             seqs.append(tok); poss.append(pos)
             sel.append([where[i] + t for i in st for t in range(C)])
+            bases.append([base[i] for i in st])
+        self.last_joint_bases = bases                                        # позиции K выбранных чанков
         Lm = max(map(len, seqs))
         dev = ids.device
         U = len(sets)
@@ -791,7 +801,8 @@ def _q_reread(st: QwenEngramState, src):
         cur = st.store.get_ids(ids_src)
         prev = st.store.get_ids((ids_src - 1).clamp_min(0))
         sinks = st.sink_ids[:Bp, None].expand(Bp, Rp, S)
-        seq, pp, km = m.reread_inputs(prev.reshape(-1, C), cur.reshape(-1, C), sinks.reshape(-1, S), ids_src.reshape(-1))
+        seq, pp, km = m.reread_inputs(prev.reshape(-1, C), cur.reshape(-1, C), sinks.reshape(-1, S), ids_src.reshape(-1),
+                                      virtual=getattr(st, "compact", False))
         st.n_reread += Bp * Rp
         return m.reread_kv(seq, pp, km)
 
@@ -842,8 +853,8 @@ def _q_compact(st: QwenEngramState, l, kind, k, j):
     if kind == "sinks":
         delta = torch.full((S,), win - R * C - S, device=k.device)
     else:
-        delta = torch.cat([torch.full((C,), win - (R - r) * C - i * C, device=k.device)
-                           for r, i in enumerate(st.mem_chunks)])[:k.shape[2]]
+        delta = torch.cat([torch.full((C,), win - (R - r) * C - b, device=k.device)
+                           for r, b in enumerate(st.mem_bases)])[:k.shape[2]]
     cos, sin = rope_cs(delta, c.head_dim, c.rope_theta, k.dtype)
     out = rot(k, cos[None, None], sin[None, None])
     if len(sc) > 4 * c.num_hidden_layers:
@@ -862,14 +873,15 @@ def _q_reread_joint(st: QwenEngramState, src):
         sync = torch.cuda.synchronize if src.is_cuda else (lambda: None)
         sync(); t0 = time.perf_counter()
         ids = st.store.get_ids(torch.arange(st.store.n, device=src.device)[None]).reshape(1, -1)
-        kvs = m.reread_joint(ids, [key])
-        jc[key] = [(k, v) for k, v in kvs]
+        kvs = m.reread_joint(ids, [key], virtual=getattr(st, "compact", False))
+        jc[key] = ([(k, v) for k, v in kvs], m.last_joint_bases[0])
         st.n_reread += 1
         sync(); st.t_reread += time.perf_counter() - t0
         while len(jc) > 4:
             jc.popitem(last=False)
     jc.move_to_end(key)
-    return jc[key]
+    st.mem_bases = jc[key][1]
+    return jc[key][0]
 
 
 @torch.no_grad()
@@ -898,6 +910,9 @@ def _q_begin_block(st: QwenEngramState, g):
     else:
         rr = _q_reread(st, idx[:, :R]) if R > 0 else None
     st.mem_chunks = idx[0, :R].tolist() if (R > 0 and B == 1) else []   # порядок K перечитанных чанков
+    if not joint:   # позиции, на которых посчитаны K перечитанных чанков (см. reread_inputs virtual)
+        comp = getattr(st, "compact", False)
+        st.mem_bases = [2 * C if (comp and i >= 2) else i * C for i in st.mem_chunks]
     st._shift_cache = {}
     mem = []
     for l in range(c.num_hidden_layers):
