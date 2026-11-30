@@ -30,9 +30,12 @@ per-layer adapters (~3% of parameters) are trained.
 - **1M-token context on a 24 GB GPU.** Peak GPU memory was 2.8 GB and the working state 153 MB.
   A standard transformer needs 12 GB for the KV cache alone. Prefill ran at ~1,300 tok/s.
   Language-modeling loss stays flat out to 1M tokens, 32× the base model's training length:
-  NLL 3.79 on the 512k–1M segment vs 3.43 on 4k–32k of the same text. [2M result: …]
+  NLL 3.79 on the 512k–1M segment vs 3.43 on 4k–32k of the same text. At **2M tokens** peak
+  GPU memory is 2.9 GB, versus a 23.4 GB KV cache for a standard transformer, and NLL on the
+  1M–2M segment is 3.72.
 - **Retrieval beyond the trained context.** With the correct chunk selected (oracle routing),
-  the converted model found 8/10 needles spread over a 1M-token book haystack and 10/10 at 512k.
+  the converted model found 8/10 needles spread over 1M- and 2M-token book haystacks (61× the
+  training length) and 10/10 at 512k.
   In the same test the full-attention base model found 1/10 at 128k, and only the needle in the
   last ~13k tokens.
 - **Parity with full attention at short context.** RULER-style tasks at 4k (generation mode,
