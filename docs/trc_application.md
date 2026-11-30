@@ -27,11 +27,11 @@ per-layer adapters (~3% of parameters) are trained.
 
 ## What we have shown so far (Qwen2.5-0.5B-based model, one L4 GPU)
 
-- **1M-token context on a 24 GB GPU.** Peak GPU memory was 2.8 GB and the working state 153 MB.
-  A standard transformer needs 12 GB for the KV cache alone. Prefill ran at ~1,300 tok/s.
+- **1M-token context on a 24 GB GPU.** Peak GPU memory was 2.7 GiB and the working state 153 MiB.
+  A standard transformer needs 12 GiB for the KV cache alone. Prefill ran at ~1,300 tok/s.
   Language-modeling loss stays flat out to 1M tokens, 32× the base model's training length:
   NLL 3.79 on the 512k–1M segment vs 3.43 on 4k–32k of the same text. At **2M tokens** peak
-  GPU memory is 2.9 GB, versus a 23.4 GB KV cache for a standard transformer, and NLL on the
+  GPU memory is 2.8 GiB, versus a 22.9 GiB KV cache for a standard transformer (the L4 has 22 GiB), and NLL on the
   1M–2M segment is 3.72.
 - **Retrieval beyond the trained context.** With the correct chunk selected (oracle routing),
   the converted model found 8/10 needles spread over 1M- and 2M-token book haystacks (61× the
