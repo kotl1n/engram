@@ -191,7 +191,7 @@ python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
 | `nll_analysis.py` | разбор NLL длинного текста по книгам и позициям |
 | `engram/model.py`, `train.py` | прототип, обучаемый с нуля (сжатые энграммы + Reader) |
 | `engine/llama.cpp/` | патч к llama.cpp: окно Engram, слоты памяти, драйвер `llama-engram` |
-| `docs/` | графики и черновик заявки на вычислительные ресурсы |
+| `docs/` | графики и [`REPRODUCE.md`](docs/REPRODUCE.md): команды для каждого результата |
 | `RESULTS.md` | все замеры с оговорками, включая неудачные |
 
 ## Планы
