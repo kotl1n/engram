@@ -52,6 +52,7 @@ def main():
     ap.add_argument("--prefill_route_every", type=int, default=128); ap.add_argument("--block", type=int, default=1024)
     ap.add_argument("--reread_k", type=int, default=8); ap.add_argument("--mem_bias", default="zero")
     ap.add_argument("--seed", type=int, default=3); ap.add_argument("--out")
+    ap.add_argument("--window_chunks", type=int, default=2, help="точное окно: столько последних чанков")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     from tokenizers import Tokenizer
