@@ -6,7 +6,8 @@ RULER-подобные задачи в режиме генерации: текс
   quest  — без роутера: каждый слой >= W выбирает reread_k чанков своими запросами внимания по
            сводкам ключей чанков (min/max), K/V чанков — из хранилища префилла (kv_store)
   oracle — чанки с нужными иголками ставятся первыми
-Слоты энграмм при выборе по токену отключены (суффикс _slots включает). Полная модель — эталон.
+Слоты энграмм при выборе по токену отключены (суффикс _slots включает). Суффикс _joint — совместное
+перечитывание выбранных чанков (пересчёт по id токенов при смене набора). Полная модель — эталон.
 
   python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo3 --data data/lin_val.bin --ctx 4096 --n 20
 """
@@ -77,7 +78,9 @@ def main():
                     if v == "full":
                         continue
                     s2 = clone(st)
-                    s2.route_mode = v.replace("_slots", "")
+                    s2.route_mode = v.replace("_slots", "").replace("_joint", "")
+                    s2.joint = "_joint" in v
+                    s2.jcache = OrderedDict()
                     s2.forced = forced
                     m.no_slots = not v.endswith("_slots")
                     n_store, n_kv = st.store.n, st.kv.n

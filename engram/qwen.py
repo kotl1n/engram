@@ -25,6 +25,7 @@
 import json, math, os, time
 from dataclasses import dataclass, asdict, field
 import numpy as np
+from collections import OrderedDict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -822,6 +823,26 @@ def _q_reread(st: QwenEngramState, src):
             (torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
 
 
+def _q_reread_joint(st: QwenEngramState, src):
+    """Совместное перечитывание набора чанков src [1,R] (отсортирован) по id токенов из хранилища.
+    Кэш по набору: пересчёт только при смене набора. -> по слоям (K [1,KV,R*C,dh], V)."""
+    m = st.m
+    key = tuple(src[0].tolist())
+    jc = st.__dict__.setdefault("jcache", OrderedDict())
+    if key not in jc:
+        sync = torch.cuda.synchronize if src.is_cuda else (lambda: None)
+        sync(); t0 = time.perf_counter()
+        ids = st.store.get_ids(torch.arange(st.store.n, device=src.device)[None]).reshape(1, -1)
+        kvs = m.reread_joint(ids, [key])
+        jc[key] = [(k, v) for k, v in kvs]
+        st.n_reread += 1
+        sync(); st.t_reread += time.perf_counter() - t0
+        while len(jc) > 4:
+            jc.popitem(last=False)
+    jc.move_to_end(key)
+    return jc[key]
+
+
 @torch.no_grad()
 def _q_begin_block(st: QwenEngramState, g):
     m, c = st.m, st.c
@@ -831,13 +852,22 @@ def _q_begin_block(st: QwenEngramState, g):
     _, idx, logp = st.pending
     st.pending = None
     B, M, C = st.B, c.slots, c.chunk
+    joint = getattr(st, "joint", False) and c.reread_k > 0
+    if joint:   # совместное перечитывание: первые R чанков — по возрастанию номера (как в forward)
+        R0 = min(c.reread_k, idx.shape[1])
+        srt, order = idx[:, :R0].sort(-1)
+        idx = torch.cat([srt, idx[:, R0:]], 1)
+        logp = torch.cat([torch.gather(logp[:, :R0], 1, order), logp[:, R0:]], 1)
     Rb = c.route_every or C
     k_ = idx.shape[1]
     dt = m.embed_tokens.weight.dtype
     z = st.store.get_z(idx).to(dt).reshape(B, k_ * M, -1)
     vpos = torch.full((B,), (g * Rb // C) * C - (c.mem_offset or C), device=z.device)
     R = min(c.reread_k, k_)
-    rr = _q_reread(st, idx[:, :R]) if R > 0 else None
+    if joint:
+        rr = _q_reread_joint(st, idx[:, :R])
+    else:
+        rr = _q_reread(st, idx[:, :R]) if R > 0 else None
     mem = []
     for l in range(c.num_hidden_layers):
         if l < c.write_layer:
