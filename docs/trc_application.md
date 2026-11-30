@@ -1,7 +1,7 @@
 # Google TPU Research Cloud — application draft
 
 > Draft for the TRC application form. Fields in [brackets] are for the applicant to fill in.
-> Numbers below are from `RESULTS.md` (all measured on a single NVIDIA L4, 24 GB).
+> Numbers below are from `RESULTS.md` (all measured on a single NVIDIA L4, 22 GiB).
 
 ## Project title
 
@@ -17,7 +17,7 @@ Base model: https://huggingface.co/LindotAI/Lin-1.1-Epsilon
 ## Summary (short)
 
 The KV cache grows linearly with context length, which makes long contexts memory-bound: a 0.5B
-model needs 12 GB of KV cache for 1M tokens, and a 7B model needs ~57 GB. Engram replaces the
+model needs 12 GiB of KV cache for 1M tokens, and a 7B model needs ~56 GiB. Engram replaces the
 growing KV cache with a constant-size working state:
 - a sliding window;
 - a small learned router that selects a few past chunks;
@@ -29,7 +29,7 @@ per-layer adapters (~3% of parameters) are trained.
 
 ## What we have shown so far (Qwen2.5-0.5B-based model, one L4 GPU)
 
-- **1M-token context on a 24 GB GPU.** Peak GPU memory was 2.7 GiB and the working state 153 MiB.
+- **1M-token context on a single 22 GiB GPU.** Peak GPU memory was 2.7 GiB and the working state 153 MiB.
   A standard transformer needs 12 GiB for the KV cache alone. Prefill ran at ~1,300 tok/s.
   Language-modeling loss stays flat out to 1M tokens, 32× the base model's training length:
   NLL 3.79 on the 512k–1M segment vs 3.43 on 4k–32k of the same text. At **2M tokens** peak
