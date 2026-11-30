@@ -1,0 +1,80 @@
+# Google TPU Research Cloud — application draft
+
+> Draft for the TRC application form. Fields in [brackets] are for the applicant to fill in.
+> Numbers below are from `RESULTS.md` (all measured on a single NVIDIA L4, 24 GB).
+
+## Project title
+
+Engram: constant-memory long-context language models via routed exact re-reading
+
+## Applicant
+
+[Name, affiliation / independent researcher, country, contact e-mail]
+Code: https://github.com/kotl1n/engram (Apache-2.0)
+
+## Summary (short)
+
+The KV cache grows linearly with context length, which makes long contexts memory-bound: a 0.5B
+model needs 12 GB of KV cache for 1M tokens, and a 7B model needs ~57 GB. Engram replaces the
+growing KV cache with a constant-size working state:
+- a sliding window;
+- a small learned router that selects a few past chunks;
+- exact re-reading of the selected chunks, recomputed from stored token ids (4 bytes/token) or
+  loaded from SSD.
+
+Pretrained models are converted without retraining the base weights: only a writer, router and
+per-layer adapters (~3% of parameters) are trained.
+
+## What we have shown so far (Qwen2.5-0.5B-based model, one L4 GPU)
+
+- **1M-token context on a 24 GB GPU.** Peak GPU memory was 2.8 GB and the working state 153 MB.
+  A standard transformer needs 12 GB for the KV cache alone. Prefill ran at ~1,300 tok/s.
+  Language-modeling loss stays flat out to 1M tokens, 32× the base model's training length:
+  NLL 3.79 on the 512k–1M segment vs 3.43 on 4k–32k of the same text. [2M result: …]
+- **Retrieval beyond the trained context.** With the correct chunk selected (oracle routing),
+  the converted model found 8/10 needles spread over a 1M-token book haystack and 10/10 at 512k.
+  In the same test the full-attention base model found 1/10 at 128k, and only the needle in the
+  last ~13k tokens.
+- **Parity with full attention at short context.** RULER-style tasks at 4k (generation mode,
+  learned router, re-read budget of 8 chunks): 0.80 vs 0.80 (single key) and 0.55 vs 0.55
+  (multi-value). With joint re-reading and oracle routing Engram matches or exceeds full
+  attention on four of five tasks and is within 0.03 on the fifth; on multi-hop variable tracking
+  it scores 0.24 vs 0.13.
+- **Router training with GRPO.** The reward is the frozen model's NLL on the next block given the
+  chosen memory. This tripled passkey retrieval (5/30 → 16/30).
+- **SSD offload that works.** The model reads only the 2–8 selected chunks (1.1 MB each),
+  ~6× faster than recomputing them even from a ~230 MB/s cloud disk, with identical quality.
+- **llama.cpp engine.** The Engram window and memory slots are implemented in llama.cpp, matching
+  the PyTorch reference to 0.001 NLL. Window-only decode is 65 vs 19 tok/s at 16k context on CPU.
+
+## Main open problem (what the compute is for)
+
+With the right chunks, Engram matches full attention. The remaining gap is routing at scale: the
+learned router was trained only on 2–4k contexts (≤32 candidate chunks) and fails among ~8,000
+candidates at 1M tokens. Fixing this needs:
+1. **Router training on 128k–1M contexts.** GRPO over long sequences, with many rollouts per
+   sequence.
+2. **Larger base models (1.5B–7B).** To show that the method and the memory savings scale.
+3. **Engram trained from scratch (~0.5–1B).** To remove the conversion penalty: currently +0.16
+   to +0.2 NLL vs the base model. In our small from-scratch runs Engram matched full attention.
+
+These steps need far more accelerator time than a single L4. Long-context GRPO alone runs 8–10
+rollouts of a 128k+ sequence per step.
+
+## Planned use of TPUs (first 30 days)
+
+- **Week 1.** Port the training and evaluation code to JAX (or PyTorch/XLA). Reproduce the 0.5B
+  results on TPU.
+- **Week 2.** Train the router with GRPO on 128k–512k contexts with RULER-style tasks. Target:
+  close the gap to oracle routing at 128k–1M.
+- **Week 3.** Convert Qwen2.5-1.5B and -7B. Run long-context (to 1M) and RULER evaluations.
+- **Week 4.** Pretrain a ~0.5B Engram model from scratch (on the order of 10–20B tokens) and compare
+  it with a same-size full-attention baseline.
+
+Requested resources: [e.g. TPU v4-8 / v5e-8 on-demand plus preemptible v4-32 for pretraining].
+
+## Openness
+
+All code is Apache-2.0 on GitHub. We will publish trained adapters and checkpoints, evaluation
+scripts and a technical report or arXiv preprint with all results, including negative ones. TRC
+will be acknowledged in all publications.
