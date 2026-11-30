@@ -57,6 +57,7 @@ def main():
     from tokenizers import Tokenizer
     m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, reread_k=a.reread_k))
     m.no_slots = True
+    m.c.window_chunks = a.window_chunks
     c = m.c
     C = c.chunk
     re_dec = c.route_every
