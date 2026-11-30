@@ -41,7 +41,7 @@ per-layer adapters (~3% of parameters) are trained.
   In the same test the full-attention base model found 1/10 at 128k, and only the needle in the
   last ~13k tokens.
 - **Most of the conversion penalty is a window-size effect.** Widening Engram's exact window from
-  256 to ~4k tokens (+48 MiB of constant memory) lowers NLL on a 1M-token text from 3.77 to 3.54,
+  256 to ~4k tokens (+45 MiB of constant memory) lowers NLL on a 1M-token text from 3.77 to 3.54,
   versus 3.49 for the full-attention base model with a 32k sliding window and 3.56 with a 4k window.
 - **Parity with full attention at short context.** RULER-style tasks at 4k (generation mode,
   learned router, re-read budget of 8 chunks): 0.80 vs 0.80 (single key) and 0.55 vs 0.55
@@ -63,8 +63,9 @@ candidates at 1M tokens. Fixing this needs:
 1. **Router training on 128k–1M contexts.** GRPO over long sequences, with many rollouts per
    sequence.
 2. **Larger base models (1.5B–7B).** To show that the method and the memory savings scale.
-3. **Engram trained from scratch (~0.5–1B).** To remove the conversion penalty: currently +0.16
-   to +0.2 NLL vs the base model. In our small from-scratch runs Engram matched full attention.
+3. **Engram trained from scratch (~0.5–1B).** To remove the remaining conversion penalty (0.05 NLL
+   with a 4k window) and to test retrieval without a frozen base. In our small from-scratch runs
+   Engram matched full attention on text quality.
 
 These steps need far more accelerator time than a single L4. Long-context GRPO alone runs 8–10
 rollouts of a 128k+ sequence per step.
