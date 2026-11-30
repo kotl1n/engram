@@ -131,6 +131,8 @@ def main():
                 s2.route_mode = "oracle" if v.startswith("oracle") else "token"
                 s2.joint = "joint" in v
                 s2.compact = "nocompact" not in v
+                if not s2.compact:          # кэш перечитанных чанков посчитан на виртуальных позициях
+                    s2.rr = OrderedDict()
                 s2.forced = forced
                 pred = []
                 sync(a.device); t1 = time.perf_counter()
