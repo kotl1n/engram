@@ -243,7 +243,7 @@ def cmd_grpo(a):
     opt = torch.optim.AdamW(params, lr=a.lr, betas=(0.9, 0.95), weight_decay=0.0)
     Rb = c.route_every or c.chunk
     print(f"router params {sum(p.numel() for p in params)/1e6:.2f}M; group {a.group}; route_every {Rb}; "
-          f"passkey frac {a.pk_frac}", flush=True)
+          f"retrieval frac {a.pk_frac} {a.pk_tasks}; reread_k {c.reread_k}; no_slots {a.no_slots}", flush=True)
     os.makedirs(a.out, exist_ok=True)
     src_cfg = json.load(open(os.path.join(a.adapter, "engram_config.json"))) if a.adapter else {}
     json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "grpo"},
@@ -252,6 +252,9 @@ def cmd_grpo(a):
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
     gen = np.random.default_rng(a.seed + 2)
     it_data = batches(a.data, 1, a.seq, a.seed + 3)
+    m.no_slots = a.no_slots
+    from ruler_eval import Builder, task as ruler_task
+    ruler_builder = Builder(tok, data, gen)
     W = m.embed_tokens.weight
     log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
@@ -262,7 +265,12 @@ def cmd_grpo(a):
         w = torch.ones(a.seq, device=a.device)
         is_pk = gen.random() < a.pk_frac
         if is_pk:
-            seq, apos = passkey_seq(tok, data, a.seq, gen)
+            tname = a.pk_tasks[int(gen.integers(0, len(a.pk_tasks)))]
+            if tname == "passkey":
+                seq, apos = passkey_seq(tok, data, a.seq, gen)
+            else:   # задачи из ruler_eval на обучающих книгах (другой генератор, чем в оценке)
+                sq, a0, spans, _ = ruler_task(tname, ruler_builder, a.seq + 1, gen)
+                seq, apos = torch.tensor(sq), list(range(a0 - 1, a0 - 1 + spans[-1][1]))
             seq = seq[None]
             w[apos] += a.pk_weight
         else:
@@ -280,6 +288,9 @@ def cmd_grpo(a):
             rs = r[2:]
             adv = rs - rs.mean(0, keepdim=True)
             adv = adv / adv[:, rows].std().clamp_min(1e-6)
+        if not bool(rows.any()):      # нет блоков, где выбор памяти что-то решает
+            opt.zero_grad(set_to_none=True)
+            continue
         loss = -(adv * store["lp_set"])[:, rows].mean()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -461,6 +472,9 @@ def main():
     p.add_argument("--warmup", type=int, default=10); p.add_argument("--pk_frac", type=float, default=0.5)
     p.add_argument("--pk_weight", type=float, default=16.0); p.add_argument("--nll_slice", type=int, default=256)
     p.add_argument("--log_every", type=int, default=10); p.add_argument("--save_every", type=int, default=50)
+    p.add_argument("--pk_tasks", nargs="+", default=["passkey"],
+                   help="задачи поиска: passkey и/или niah_single niah_multikey niah_multivalue niah_multiquery vt")
+    p.add_argument("--no_slots", action="store_true", help="слоты энграмм не подаются во внимание (только перечитывание)")
     p.add_argument("--seed", type=int, default=0); add_engram_args(p)
     p = sp.add_parser("eval"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
     p.add_argument("--adapter"); p.add_argument("--ctx", type=int, nargs="+", default=[4096]); p.add_argument("--n", type=int, default=2)
