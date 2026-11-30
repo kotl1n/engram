@@ -119,10 +119,10 @@ model, then GRPO for the router.
 - **Routing on long contexts.** See above; this is the main open problem.
 - **Distractors.** At 4k the router trails the transformer on the task with 4 similar keys (0.60 vs
   0.87). With the right chunks given, there is no gap.
-- **Cost of conversion.** The converted model's NLL is ~0.15–0.2 worse than the original's.
-  Analysis shows the gap comes mostly from the small exact window (256 tokens): a full-attention model
-  that sees only 4k tokens is already 0.22 better. Widening the window to 2–4k is being tested now.
-  From-scratch models do not show this gap.
+- **Cost of conversion: mostly fixed by a wider window.** With a 256-token exact window, the converted
+  model's NLL is ~0.28 worse than the full model's (1M-token text). A ~4k-token window (+45 MiB of
+  constant memory) cuts the gap to 0.05 (3.54 vs 3.49 for full attention with a 32k window), and
+  retrieval keeps working. Long-range memory barely affects plain-text NLL; its job is fact retrieval.
 - **Joint re-reading is unstable on long contexts.** It scores 10/10 at 512k, 0 at 1M and 4 at 2M,
   for reasons not yet found. Separate re-reading is stable.
 - **Scale.** All results are on a 0.5B model and a single L4. Models of 1.5B–7B and from-scratch
