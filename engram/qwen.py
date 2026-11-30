@@ -74,8 +74,9 @@ class QwenEngramConfig:
 
 # ----------------------------------------------------------------------------
 def rope_cs(pos, dh, theta, dtype):
-    inv = 1.0 / (theta ** (torch.arange(0, dh, 2, device=pos.device, dtype=torch.float32) / dh))
-    f = pos.float()[..., None] * inv
+    # углы в float64: на позициях ~10^6 у float32 ошибка фазы быстрых частот ~0.05 рад
+    inv = 1.0 / (theta ** (torch.arange(0, dh, 2, device=pos.device, dtype=torch.float64) / dh))
+    f = pos.double()[..., None] * inv
     f = torch.cat([f, f], -1)
     return f.cos().to(dtype), f.sin().to(dtype)
 
