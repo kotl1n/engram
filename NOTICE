@@ -1,0 +1,20 @@
+Engram
+Copyright 2026 kotl1n and Engram contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components and models:
+
+- engine/llama.cpp/engram.patch is a patch against llama.cpp
+  (https://github.com/ggml-org/llama.cpp), which is licensed under the MIT License,
+  Copyright (c) 2023-2026 The ggml authors. The patched files remain subject to
+  that license; the patch itself is additionally offered under Apache-2.0.
+
+- Pretrained weights used in experiments are NOT part of this repository and are
+  governed by their own licenses: Qwen2.5 (Apache-2.0, Alibaba Cloud) and
+  LindotAI/Lin-1.1-Epsilon (Apache-2.0). Adapters produced by convert_hf.py are
+  derivative of the base model and must follow the base model's license.
+
+- Evaluation data: PG19 (Rae et al., 2019) via Hugging Face datasets.
+  The RULER-style tasks in ruler_eval.py are independent implementations inspired
+  by RULER (Hsieh et al., 2024); no RULER code is included.
