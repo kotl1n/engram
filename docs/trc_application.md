@@ -11,7 +11,7 @@ Engram: constant-memory long-context language models via routed exact re-reading
 
 [Name, affiliation / independent researcher, country, contact e-mail]
 Project page: https://lindot.xyz
-Code: https://github.com/kotl1n/engram (Apache-2.0); English overview: README_en.md
+Code: https://github.com/kotl1n/engram (Apache-2.0); overview: README.md (English), README_ru.md (Russian)
 Base model: https://huggingface.co/LindotAI/Lin-1.1-Epsilon
 
 ## Summary (short)
