@@ -107,28 +107,31 @@ done
 
 # 7i: memory selection at generation time; GRPO under the new settings
 python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo3 --data data/lin_val.bin --ctx 4096 --n 15 \
-    --mem_bias zero --reread_k 8 --variants full lag token quest oracle lag_joint token_joint oracle_joint
+    --window_chunks 2 --mem_bias zero --reread_k 8 --variants full lag token quest oracle lag_joint token_joint oracle_joint
 python convert_hf.py grpo --model models/lin --data data/lin_train.bin --adapter runs/lin_engram_grpo3 --route_every 16 \
     --mem_bias zero --temp 2 --reread_k 8 --no_slots --pk_frac 0.5 \
     --pk_tasks passkey niah_single niah_multikey niah_multivalue niah_multiquery vt \
     --steps 300 --seq 2048 --group 8 --lr 5e-4 --out runs/lin_engram_grpo4
 python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo4 --data data/lin_val.bin --ctx 4096 --n 15 \
-    --mem_bias zero --reread_k 8 --variants full lag token lag_joint token_joint
+    --window_chunks 2 --mem_bias zero --reread_k 8 --variants full lag token lag_joint token_joint
 ```
 
 ## Section 8: long context up to 2M tokens
 
+Sections 8 and 8a used the original 2-chunk window (`--window_chunks 2`); the default is now 32 (~4k tokens).
+
 ```bash
 A=runs/lin_engram_grpo4
+export WIN="--window_chunks 2"
 python long_ctx.py --model models/lin --adapter $A --data data/lin_val.bin \
-    --lengths 32768 131072 524288 1048576 --needles 10 --full_max 131072
+    --lengths 32768 131072 524288 1048576 --needles 10 --full_max 131072 $WIN
 python long_ctx.py --model models/lin --adapter $A --data data/lin_val.bin --seed 5 \
-    --lengths 131072 524288 1048576 --needles 10 --variants token_joint oracle oracle_joint --full_max 0
+    --lengths 131072 524288 1048576 --needles 10 --variants token_joint oracle oracle_joint --full_max 0 $WIN
 python long_ctx.py --model models/lin --adapter $A --data data/lin_val.bin --seed 7 \
-    --lengths 2000000 --needles 10 --variants token_joint oracle oracle_joint --full_max 0
+    --lengths 2000000 --needles 10 --variants token_joint oracle oracle_joint --full_max 0 $WIN
 
 # 8a: where the NLL jumps come from
-python nll_analysis.py --model models/lin --adapter $A --data data/lin_val.bin --length 1048576 --seed 3 --out nlla_1m.json
+python nll_analysis.py --model models/lin --adapter $A --data data/lin_val.bin --length 1048576 --seed 3 $WIN --out nlla_1m.json
 
 # 8b: wider exact window
 python nll_analysis.py --model models/lin --adapter $A --data data/lin_val.bin --length 1048576 --seed 3 \

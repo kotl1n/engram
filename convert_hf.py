@@ -438,7 +438,9 @@ def cmd_generate(a):
     if not a.raw:
         text = f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
     ids = torch.tensor(tok.encode(text).ids, device=a.device)[None]
+    m.c.window_chunks = a.window_chunks
     st = QwenEngramState(m, 1, a.device, a.backend, a.disk_path, capacity=ids.shape[1] // m.c.chunk + a.max_new // m.c.chunk + 8)
+    st.compact = True                         # позиции sinks и перечитанных чанков — в пределах обучения модели
     t0 = time.time()
     out = qwen_generate(m, st, ids, a.max_new, a.temperature, eos=tok.token_to_id("<|im_end|>"))
     dt = time.time() - t0
@@ -486,7 +488,9 @@ def main():
     p.add_argument("--prompt", default="Write a Rust function that checks whether a string is a palindrome.")
     p.add_argument("--prompt_file"); p.add_argument("--raw", action="store_true"); p.add_argument("--max_new", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0); p.add_argument("--backend", default="device")
-    p.add_argument("--disk_path", default="/tmp/engram_gen"); add_engram_args(p)
+    p.add_argument("--disk_path", default="/tmp/engram_gen")
+    p.add_argument("--window_chunks", type=int, default=32, help="точное окно: столько последних чанков (32 = ~4k токенов)")
+    add_engram_args(p)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     {"prepare": cmd_prepare, "distill": cmd_distill, "distill-router": cmd_distill_router, "grpo": cmd_grpo,
