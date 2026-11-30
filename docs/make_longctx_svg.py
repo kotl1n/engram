@@ -62,30 +62,37 @@ def logx(L, R):
     return lambda n: L + (math.log2(n) - a) / (b - a) * (R - L)
 
 
-# ------------------------------------------------------------------ A: memory
+# ------------------------------------------------------------------ A: memory for context
 x0, y0 = pan[0]
-panel_title(x0, y0 + 20, "Память GPU не растёт с длиной контекста", "ГиБ (1024³ байт); ось X логарифмическая")
-L, R, T, B = x0 + 50, x0 + PW - 30, y0 + 80, y0 + PH - 60
+panel_title(x0, y0 + 20, "Память под контекст: до 90 раз меньше KV-кэша",
+            "Без весов модели (~0.92 ГиБ у обоих); ось Y логарифмическая")
+L, R, T, B = x0 + 70, x0 + PW - 30, y0 + 80, y0 + PH - 70
 sx = logx(L, R)
-sy = lambda v: B - v / 26 * (B - T)
-for v in range(0, 26, 5):
-    line(L, sy(v), R, sy(v)); t(L - 10, sy(v) + 4, f"{v}", 12, INK2, "end")
-for n, s in zip(CTX, CTXL):
-    t(sx(n), B + 20, s, 12, INK2, "middle")
-line(L, sy(22.0), R, sy(22.0), COL["limit"], 1.5, "6 4")
-t(L + 6, sy(22.0) - 6, "вся память L4 — 22 ГиБ", 11.5, INK2)
-kv = [0.375, 1.5, 6.0, 12.0, 22.9]   # ГиБ (MiB/1024)
-eng = [2.58, 2.60, 2.66, 2.71, 2.83]
+ylo, yhi = math.log10(10), math.log10(65536)            # МиБ
+sy = lambda mib: B - (math.log10(mib) - ylo) / (yhi - ylo) * (B - T)
+for mib, lab in [(10, "10 МиБ"), (100, "100 МиБ"), (1024, "1 ГиБ"), (10240, "10 ГиБ")]:
+    line(L, sy(mib), R, sy(mib)); t(L - 10, sy(mib) + 4, lab, 12, INK2, "end")
+for n, s_ in zip(CTX, CTXL):
+    t(sx(n), B + 20, s_, 12, INK2, "middle")
+kv = [384, 1536, 6144, 12288, 23437.5]                    # МиБ, KV fp16 трансформера
+tot = [38.3, 49.4, 93.6, 152.6, 259.7]                   # МиБ, всё состояние Engram в VRAM (вкл. хранилище)
+const = [34.7, 34.9, 35.6, 36.6, 38.4]                   # МиБ, окно + sinks + кэш перечитанных чанков
+mini = [n * 6 / 2**20 + 36 for n in CTX]                 # МиБ, если не хранить неиспользуемые энграммы (~6 Б/токен)
 poly([(sx(n), sy(v)) for n, v in zip(CTX, kv)], COL["full"])
 for n, v in zip(CTX, kv):
     dot(sx(n), sy(v), COL["full"], 4.5)
-poly([(sx(n), sy(v)) for n, v in zip(CTX, eng)], COL["engram"])
-for n, v in zip(CTX, eng):
+poly([(sx(n), sy(v)) for n, v in zip(CTX, tot)], COL["engram"])
+for n, v in zip(CTX, tot):
     dot(sx(n), sy(v), COL["engram"], 4.5)
-t(sx(CTX[-1]) - 8, sy(22.9) + 18, "22.9 ГБ", 12.5, INK, "end", 600)
-t(sx(CTX[-1]) - 8, sy(2.83) - 10, "2.8 ГБ", 12.5, INK, "end", 600)
-legend(L, B + 46, [("Трансформер: только KV-кэш", COL["full"], "line"),
-                   ("Engram: пик памяти всего прогона", COL["engram"], "line")])
+poly([(sx(n), sy(v)) for n, v in zip(CTX, const)], COL["alt"], 2, "5 4")
+for n, v in zip(CTX, const):
+    dot(sx(n), sy(v), COL["alt"], 3.5)
+t(sx(CTX[-1]) - 4, sy(23437.5) + 22, "22.9 ГиБ", 12.5, INK, "end", 600)
+t(sx(CTX[-1]) - 8, sy(259.7) - 10, "260 МиБ", 12.5, INK, "end", 600)
+t(sx(CTX[-1]) - 8, sy(38.4) + 18, "38 МиБ", 12.5, INK, "end", 600)
+legend(L - 30, B + 42, [("Трансформер: KV-кэш", COL["full"], "line"),
+                        ("Engram: вся память под контекст", COL["engram"], "line")])
+legend(L - 30, B + 62, [("Engram: постоянная часть (окно, кэш чанков)", COL["alt"], "dash")])
 
 # ------------------------------------------------------------------ B: NLL by position
 x0, y0 = pan[1]
