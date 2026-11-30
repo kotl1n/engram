@@ -40,6 +40,9 @@ per-layer adapters (~3% of parameters) are trained.
   training length) and 10/10 at 512k.
   In the same test the full-attention base model found 1/10 at 128k, and only the needle in the
   last ~13k tokens.
+- **Most of the conversion penalty is a window-size effect.** Widening Engram's exact window from
+  256 to ~4k tokens (+48 MiB of constant memory) lowers NLL on a 1M-token text from 3.77 to 3.54,
+  versus 3.49 for the full-attention base model with a 32k sliding window and 3.56 with a 4k window.
 - **Parity with full attention at short context.** RULER-style tasks at 4k (generation mode,
   learned router, re-read budget of 8 chunks): 0.80 vs 0.80 (single key) and 0.55 vs 0.55
   (multi-value). With joint re-reading and oracle routing Engram matches or exceeds full
@@ -76,7 +79,15 @@ rollouts of a 128k+ sequence per step.
 - **Week 4.** Pretrain a ~0.5B Engram model from scratch (on the order of 10–20B tokens) and compare
   it with a same-size full-attention baseline.
 
-Requested resources: [e.g. TPU v4-8 / v5e-8 on-demand plus preemptible v4-32 for pretraining].
+Requested resources:
+- **2× on-demand Cloud TPU v4-8** (or v5e-8 / v6e-8, whichever is available) for development, the
+  JAX/XLA port, evaluation and conversion of 1.5B–7B models. 128 GiB of HBM per v4-8 fits a 7B model
+  with long-context evaluation.
+- **Preemptible TPU v4-32** (or an equivalent v5e/v6e slice) for the two compute-heavy jobs:
+  long-context router GRPO (8–10 rollouts of 128k+ sequences per step) and pretraining a ~0.5B Engram
+  model from scratch. 0.5B params × ~15B tokens ≈ 4.5·10¹⁹ FLOPs, roughly 7–10 hours on a v4-32 at
+  realistic utilization; several runs and ablations are planned.
+- Any region, preemptible capacity is fine for everything except interactive development.
 
 ## Openness
 
