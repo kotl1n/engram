@@ -1,155 +1,155 @@
-# Engram: длинный контекст без растущего KV-кэша
+# Engram: long context without a growing KV cache
 
-[English](README_en.md) | **Русский**
+**English** | [Русский](README_ru.md)
 
-[![Сайт](https://img.shields.io/badge/сайт-lindot.xyz-257de0)](https://lindot.xyz)
-[![Модель](https://img.shields.io/badge/%F0%9F%A4%97%20модель-LindotAI%2FLin--1.1--Epsilon-ffcc4d)](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
-[![Лицензия](https://img.shields.io/badge/лицензия-Apache--2.0-00a888)](LICENSE)
+[![Website](https://img.shields.io/badge/website-lindot.xyz-257de0)](https://lindot.xyz)
+[![Model](https://img.shields.io/badge/%F0%9F%A4%97%20model-LindotAI%2FLin--1.1--Epsilon-ffcc4d)](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
+[![License](https://img.shields.io/badge/license-Apache--2.0-00a888)](LICENSE)
 
-Engram — архитектура памяти для трансформеров, у которой **память GPU почти не растёт с длиной
-контекста**. Вместо KV-кэша всех прошлых токенов модель держит:
-- короткое окно;
-- маленький роутер, который выбирает нужные куски прошлого;
-- **точное перечитывание** выбранных кусков: их K/V пересчитываются по сохранённым id токенов
-  (4 байта на токен) или читаются с SSD.
+Engram is a memory architecture for transformers whose **GPU memory barely grows with context
+length**. Instead of keeping a KV cache for every past token, the model keeps:
+- a short window;
+- a small router that selects the relevant past chunks;
+- **exact re-reading** of the selected chunks: their K/V are recomputed from stored token ids
+  (4 bytes per token) or loaded from SSD.
 
-Готовую модель можно перевести в Engram **без переобучения её весов**: учатся только роутер и
-адаптеры, около 3% параметров.
+An existing pretrained model can be converted to Engram **without retraining its weights**: only
+the router and adapters are trained, about 3% of the parameters.
 
-Страница проекта: **[lindot.xyz](https://lindot.xyz)**
+Project page: **[lindot.xyz](https://lindot.xyz)**
 
-![Длинный контекст](docs/long_context.svg)
+![Long context](docs/long_context_en.svg)
 
-## Главное
+## Highlights
 
-Все замеры сделаны на одной NVIDIA L4 (22 ГиБ). Модель — [Lin-1.1-Epsilon](https://huggingface.co/LindotAI/Lin-1.1-Epsilon) (Qwen2.5-0.5B, обучена на
-контексте 32k), переведённая в Engram. Подробности, оговорки и все цифры — в [`RESULTS.md`](RESULTS.md).
+All measurements were taken on a single NVIDIA L4 (22 GiB). The model is
+[Lin-1.1-Epsilon](https://huggingface.co/LindotAI/Lin-1.1-Epsilon) (Qwen2.5-0.5B, trained on a 32k
+context) converted to Engram. Full numbers and caveats are in [`RESULTS.md`](RESULTS.md) (in Russian).
 
-| контекст | память под контекст у Engram | KV-кэш обычного трансформера | меньше в | NLL на самом дальнем участке | факт найден, если нужный кусок подсказан |
+| context | Engram context memory | standard KV cache | smaller by | NLL, farthest segment | fact found when the right chunk is given |
 |---|---|---|---|---|---|
-| 128k | 49 МиБ | 1.5 ГиБ | 31× | 3.86 | 5–8 из 10 (трансформер: 1 из 10) |
-| 1M | 153 МиБ | 12 ГиБ | 80× | 3.79 | 8 из 10 |
-| 2M | 260 МиБ | 22.9 ГиБ (не влезает в L4) | 90× | 3.72 | 8 из 10 |
+| 128k | 49 MiB | 1.5 GiB | 31× | 3.86 | 5–8 / 10 (transformer: 1 / 10) |
+| 1M | 153 MiB | 12 GiB | 80× | 3.79 | 8 / 10 |
+| 2M | 260 MiB | 22.9 GiB (does not fit on an L4) | 90× | 3.72 | 8 / 10 |
 
-Память под контекст — это то, что растёт с длиной текста. Веса модели (~0.92 ГиБ) одинаковы у
-обоих вариантов и в таблицу не входят. У Engram эта память состоит из двух частей:
-- **постоянная**, ~38 МиБ: окно, sink-токены, кэш перечитанных чанков;
-- **хранилище**, ~118 байт на токен. Из них 112 байт — сжатые энграммы, которые в текущем
-  режиме не используются. Без них было бы ~6 байт на токен, то есть ~11 МиБ на 2M.
+"Context memory" is the memory that grows with the text. Model weights (~0.92 GiB) are the same for
+both and are excluded. Engram's context memory has two parts:
+- a **constant part**, ~38 MiB: window, sink tokens and the cache of re-read chunks;
+- a **store**, ~118 bytes per token. 112 of those bytes are compressed engrams that the current mode
+  does not use; without them the store would be ~6 bytes per token, or ~11 MiB at 2M.
 
-Пик всей памяти GPU за прогон (веса, буферы префилла и состояние) — 2.6–2.8 ГиБ на любой длине.
+Peak total GPU memory (weights, prefill buffers and state) is 2.6–2.8 GiB at any length.
 
-- **2M токенов на одной видеокарте.** Это в 61 раз больше контекста, на котором обучали модель.
-  Память под контекст в 30–90 раз меньше KV-кэша, скорость чтения ~1250–1380 токенов/с,
-  качество текста с длиной не падает.
-- **Факты доступны далеко за пределами обучения.** Если подсказать нужный кусок текста, модель
-  находит факт в 2M токенов. Полный трансформер уже на 128k находит только то, что лежит у
-  самого конца.
-- **Короткий контекст, 4k токенов: поиск наравне с трансформером.** На RULER-подобных задачах
-  в режиме генерации обученный роутер даёт 0.80 против 0.80 на одном ключе и 0.55 против 0.55
-  на сборе 4 значений. Если перечитать нужные куски вместе, Engram не хуже трансформера на
-  4 задачах из 5.
-- **Модели, обученные с нуля (~65M).** По качеству текста Engram с перечитыванием на уровне
-  полного внимания (3.874 против 3.876). На контексте в 16–32 раза длиннее обучающего Engram
-  стабилен, а трансформер разваливается (5.5–5.7 против 3.94–3.98).
-- **Работает в llama.cpp.** Патч с окном и слотами памяти совпадает с PyTorch-эталоном до
-  0.001 NLL. С одним окном, без памяти, генерация на CPU при 16k идёт быстрее штатного
-  llama.cpp: 65 против 19 токенов/с. Перечитывания в движке пока нет.
+- **2M tokens on a single GPU.** This is 61× the model's training context. Context memory is 30–90×
+  smaller than the KV cache, prefill runs at ~1,250–1,380 tokens/s, and text quality does not degrade
+  with length.
+- **Facts stay reachable far beyond the training length.** Given the right chunk, the model finds a
+  fact anywhere in 2M tokens. The full-attention model at 128k only finds what sits near the very end.
+- **Short context (4k): retrieval on par with the transformer.** On RULER-style tasks in generation
+  mode, the learned router scores 0.80 vs 0.80 on single-key retrieval and 0.55 vs 0.55 on
+  collecting 4 values. With the right chunks re-read jointly, Engram matches or beats full
+  attention on 4 of 5 tasks.
+- **From-scratch models (~65M).** Engram with re-reading matches full attention on text quality
+  (3.874 vs 3.876). At 16–32× the training length Engram stays stable (3.94–3.98), while the
+  transformer collapses (5.5–5.7).
+- **Runs in llama.cpp.** The patch with the Engram window and memory slots matches the PyTorch
+  reference to within 0.001 NLL. With the window alone, without memory, CPU decoding at 16k is faster
+  than stock llama.cpp: 65 vs 19 tokens/s. Re-reading is not in the engine yet.
 
-**Главная открытая задача — роутер на длинном контексте.** Его обучали на текстах до 4k, где
-кандидатов было не больше 32. На 128k–2M, где кандидатов тысячи, он пока не находит нужный кусок
-(0 из 10). Архитектура это позволяет: с подсказанным куском поиск работает. Нужно обучить роутер
-на длинных текстах.
+**The main open problem is routing on long contexts.** The router was trained on texts of up to 4k
+tokens, where there were at most 32 candidates. At 128k–2M there are thousands, and it does not yet
+find the right chunk (0 / 10). The architecture supports it: when the right chunk is given,
+retrieval works. The router has to be trained on long texts.
 
-## Зачем это нужно
+## Why
 
-Обычный трансформер хранит K/V каждого прошлого токена в каждом слое и на каждом шаге генерации
-читает их все. Память растёт линейно: модели 0.5B на 1M токенов нужно 12 ГиБ KV-кэша, модели 7B —
-около 56 ГиБ. Вынести кэш на SSD не помогает: каждый токен всё равно читает весь кэш, а это
-гигабайты на шаг.
+A standard transformer stores K/V for every past token in every layer and reads all of them at every
+generation step. Memory grows linearly: a 0.5B model needs 12 GiB of KV cache for 1M tokens, a 7B model
+about 56 GiB. Offloading the cache to SSD does not help, because every token still reads the whole
+cache, which is gigabytes per step.
 
-Engram меняет саму схему доступа к контексту:
-- на каждом шаге модель видит **окно** и **несколько выбранных кусков** прошлого;
-- выбранные куски читаются **точно**, а не сжатыми;
-- всё остальное лежит в дешёвом хранилище, 4 байта на токен.
+Engram changes how the context is accessed:
+- at each step the model sees a **window** and **a few selected past chunks**;
+- the selected chunks are read **exactly**, not in compressed form;
+- everything else lives in cheap storage at 4 bytes per token.
 
-## Как это устроено
+## How it works
 
 ```
-текст ─► чанки по 128 токенов
-         │
-         ├─ окно: предыдущий + текущий чанк + sink-токены (точный KV, постоянный размер)
-         │
-         ├─ при закрытии чанка: id токенов → хранилище (4 Б/токен), сигнатура чанка → индекс роутера
-         │
-         ├─ роутер: по токенам вопроса выбирает до 8 прошлых чанков из индекса
-         │
-         ├─ перечитывание выбранных чанков:
-         │     • пересчёт K/V замороженной моделью по id токенов, или
-         │     • загрузка готовых K/V с SSD (1.1 МБ на чанк у модели 0.5B)
-         │     • раздельно (каждый чанк со своим соседом) или совместно (чанки видят друг друга)
-         │
-         └─ внимание верхних слоёв: окно ∪ перечитанные чанки
+text ─► chunks of 128 tokens
+        │
+        ├─ window: previous + current chunk + sink tokens (exact KV, constant size)
+        │
+        ├─ when a chunk closes: token ids → store (4 B/token), chunk signature → router index
+        │
+        ├─ router: picks up to 8 past chunks from the index using the question tokens
+        │
+        ├─ re-reading of the selected chunks:
+        │     • K/V recomputed by the frozen model from token ids, or
+        │     • precomputed K/V loaded from SSD (1.1 MB per chunk for a 0.5B model)
+        │     • separately (each chunk with its neighbour) or jointly (chunks attend to each other)
+        │
+        └─ upper-layer attention: window ∪ re-read chunks
 ```
 
-Ключевые решения:
-- **Разделение по глубине.** Нижние слои видят только окно, по их выходу строятся сигнатуры
-  чанков. Память подключается в верхних слоях.
-- **Точное перечитывание вместо сжатия.** Сжатые представления (энграммы) точные значения не
-  хранят: без перечитывания поиск чисел даёт 0. Поэтому выбранные чанки восстанавливаются
-  полностью.
-- **Совместное перечитывание** нужно для задач, где связываются несколько фактов: собрать все
-  значения, пройти цепочку присваиваний, отличить нужный ключ от похожих. Раздельный пересчёт
-  упирается здесь в потолок ~0.25, совместный доводит до уровня трансформера.
-- **Уплотнение позиций.** Ключи sink-токенов и перечитанных чанков переносятся поворотом RoPE на
-  позиции прямо перед окном, а сами чанки пересчитываются как будто в начале документа. Поэтому
-  расстояния внутри внимания при любой длине остаются в пределах ~1.3k токенов, то есть в зоне,
-  на которой модель обучалась. Без этого поиск ломается после ~350k токенов.
-- **Роутер учится по реальной пользе (GRPO).** Награда — насколько выбранная память снижает
-  NLL замороженной модели. GRPO поднял поиск пароля с 5 до 16 из 30.
-- **SSD.** С диска читаются только выбранные чанки. Даже с облачного диска на 230 МБ/с чанк
-  читается в ~6 раз быстрее, чем пересчитывается, а качество то же.
+Key design choices:
+- **Split by depth.** Lower layers see only the window, and chunk signatures are built from their
+  output. Memory enters in the upper layers.
+- **Exact re-reading instead of compression.** Compressed representations (engrams) do not keep
+  exact values: without re-reading, number retrieval scores 0. So the selected chunks are restored
+  in full.
+- **Joint re-reading** is needed when facts must be linked: collect all values, follow a chain of
+  assignments, tell the right key from similar ones. Separate re-reading plateaus at ~0.25 on these
+  tasks; joint re-reading reaches the transformer's level.
+- **Position compaction.** Keys of sink tokens and re-read chunks are moved by a RoPE rotation to
+  positions just before the window, and chunks are recomputed as if they were at the start of a
+  document. Attention distances therefore stay within ~1.3k tokens at any length, inside the range
+  the model was trained on. Without this, retrieval breaks after ~350k tokens.
+- **Router trained on actual usefulness (GRPO).** The reward is how much the chosen memory lowers
+  the frozen model's NLL. GRPO raised passkey retrieval from 5 to 16 out of 30.
+- **SSD.** Only the selected chunks are read from disk. Even from a 230 MB/s cloud disk a chunk loads
+  ~6× faster than it can be recomputed, with the same quality.
 
-Перевод готовой модели (`convert_hf.py`): веса базы заморожены, учатся writer (сигнатуры),
-роутер и адаптеры слоёв. Сначала дистилляция к исходной модели (KL), затем GRPO для роутера.
+Converting a pretrained model (`convert_hf.py`): base weights stay frozen, and only the writer
+(signatures), router and per-layer adapters are trained. First KL distillation to the original
+model, then GRPO for the router.
 
-## Ограничения
+## Limitations
 
-- **Роутер на длинном контексте** — см. выше, главная задача.
-- **Задачи с отвлекающими фактами.** На 4k роутер отстаёт от трансформера на задаче с 4 похожими
-  ключами (0.60 против 0.87). С подсказанными кусками разрыва нет.
-- **Цена перевода модели.** У переведённой модели NLL хуже исходной на ~0.15–0.2, потому что база
-  заморожена. У моделей, обученных с нуля, такого разрыва нет.
-- **Совместное перечитывание на длинном контексте нестабильно.** 10 из 10 на 512k, 0 на 1M,
-  4 на 2M. Причина пока не найдена. Раздельное перечитывание стабильно.
-- **Масштаб.** Все результаты получены на модели 0.5B и одной L4. Модели 1.5B–7B и обучение
-  с нуля в масштабе ~1B — следующий шаг.
-- **NLL по участкам длинного текста скачет из-за разных книг.** Тестовый текст на 1M — это 16 книг
-  PG19 подряд, и их средний NLL различается на 1.5–2 nats. У Engram и у полной модели скачки
-  синхронны (корреляция 0.92–0.995). Разрыв Engram по NLL в основном даёт маленькое окно
-  (256 токенов): полная модель, которая видит всего 4k токенов, уже на 0.22 лучше. Расширение
-  окна до 2–4k — следующий шаг (`RESULTS.md`, раздел 8a).
+- **Routing on long contexts.** See above; this is the main open problem.
+- **Distractors.** At 4k the router trails the transformer on the task with 4 similar keys (0.60 vs
+  0.87). With the right chunks given, there is no gap.
+- **Cost of conversion.** The converted model's NLL is ~0.15–0.2 worse than the original's.
+  Analysis shows the gap comes mostly from the small exact window (256 tokens): a full-attention model
+  that sees only 4k tokens is already 0.22 better. Widening the window to 2–4k is being tested now.
+  From-scratch models do not show this gap.
+- **Joint re-reading is unstable on long contexts.** It scores 10/10 at 512k, 0 at 1M and 4 at 2M,
+  for reasons not yet found. Separate re-reading is stable.
+- **Scale.** All results are on a 0.5B model and a single L4. Models of 1.5B–7B and from-scratch
+  training at ~1B are the next step.
+- **NLL by segment fluctuates because of different books.** The 1M-token test text is 16 PG19 books
+  in a row, and their average NLL differs by 1.5–2 nats. Engram and the full model fluctuate in sync
+  (correlation 0.92–0.995).
 
-## Чем это отличается от похожих работ
+## Related work
 
-Идея «окно плюс выбор блоков прошлого» есть у InfLLM, Landmark Attention, Quest, а в нативных
-архитектурах — у NSA (DeepSeek) и MoBA (Moonshot). Отличия Engram:
-1. **Перечитывание по id токенов.** Прошлое хранится как id (4 байта на токен), а не как K/V или
-   сжатые векторы. Выбранное восстанавливается точно пересчётом или чтением с SSD.
-2. **Совместное перечитывание.** Выбранные куски пересчитываются вместе, и связи между фактами
-   сохраняются.
-3. **Уплотнение позиций** для перечитанных кусков. Благодаря ему модель с контекстом обучения
-   32k работает на 2M токенах.
-4. **Роутер, обученный через GRPO по реальной пользе памяти.** Плюс диагностика оракулом,
-   которая отделяет ошибки выбора от ошибок архитектуры.
+The idea of a window plus selected past blocks also appears in InfLLM, Landmark Attention and Quest,
+and in native architectures such as NSA (DeepSeek) and MoBA (Moonshot). Engram differs in four ways:
+1. **Re-reading from token ids.** The past is stored as ids (4 bytes per token), not as K/V or
+   compressed vectors. Selected chunks are restored exactly, by recomputation or by an SSD read.
+2. **Joint re-reading.** Selected chunks are recomputed together, which keeps links between facts.
+3. **Position compaction** for re-read chunks. Thanks to it, a model trained on 32k works on
+   2M tokens.
+4. **A router trained with GRPO on actual memory usefulness.** Plus oracle diagnostics that separate
+   routing errors from architecture limits.
 
-## Быстрый старт
+## Quick start
 
 ```bash
 pip install -r requirements.txt
-python -m pytest tests/                      # согласованность параллельного и пошагового режимов
+python -m pytest tests/                      # parallel vs step-by-step consistency
 
-# Перевод готовой модели (любая Qwen2/Qwen2.5)
+# Convert a pretrained model (any Qwen2/Qwen2.5)
 huggingface-cli download LindotAI/Lin-1.1-Epsilon --local-dir models/lin
 python convert_hf.py prepare  --model models/lin --dataset pg19 --out data/lin
 python convert_hf.py distill  --model models/lin --data data/lin_train.bin --route_every 16 --out runs/lin_engram
@@ -158,7 +158,7 @@ python convert_hf.py grpo     --model models/lin --data data/lin_train.bin --ada
     --pk_tasks passkey niah_single niah_multikey niah_multivalue niah_multiquery vt \
     --seq 2048 --steps 300 --out runs/lin_engram_grpo
 
-# Оценка
+# Evaluation
 python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
     --ctx 4096 --n 15 --mem_bias zero --reread_k 8 --variants full lag token lag_joint token_joint oracle
 python long_ctx.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
@@ -166,49 +166,49 @@ python long_ctx.py --model models/lin --adapter runs/lin_engram_grpo --data data
 python kv_ssd_bench.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
     --ctx 16384 32768 --kv_dir /path/on/ssd
 
-# Генерация
+# Generation
 python convert_hf.py generate --model models/lin --adapter runs/lin_engram_grpo --prompt "..."
 ```
 
-Движок llama.cpp: [`engine/llama.cpp/README.md`](engine/llama.cpp/README.md).
+llama.cpp engine: [`engine/llama.cpp/README.md`](engine/llama.cpp/README.md).
 
-Модели с нуля (прототип на синтетике и PG19):
+From-scratch models (prototype on synthetic data and PG19):
 ```bash
 python prepare_data.py --dataset pg19 --max_tokens 300000000
 python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
     --mode engram --reread_k 2 --preset small --seq 4096 --steps 3000 --amp --out runs/pg19_engram
 ```
 
-## Структура репозитория
+## Repository layout
 
-| путь | что внутри |
+| path | contents |
 |---|---|
-| `engram/qwen.py` | Engram для готовых Qwen2-моделей: окно, роутер, перечитывание (раздельное/совместное), уплотнение позиций, хранилища (VRAM/RAM/SSD), пошаговый инференс |
-| `convert_hf.py` | перевод модели: подготовка данных, дистилляция, обучение роутера (по вниманию учителя, GRPO), оценка, генерация |
-| `ruler_eval.py`, `ruler_decode.py` | RULER-подобные задачи: параллельная оценка и оценка в режиме генерации |
-| `long_ctx.py` | длинный контекст до 2M: NLL по позициям, поиск иголок, память, скорость |
-| `kv_ssd_bench.py` | перечитывание с SSD против пересчёта |
-| `nll_analysis.py` | разбор NLL длинного текста по книгам и позициям |
-| `engram/model.py`, `train.py` | прототип, обучаемый с нуля (сжатые энграммы + Reader) |
-| `engine/llama.cpp/` | патч к llama.cpp: окно Engram, слоты памяти, драйвер `llama-engram` |
-| `docs/` | графики и черновик заявки на вычислительные ресурсы |
-| `RESULTS.md` | все замеры с оговорками, включая неудачные |
+| `engram/qwen.py` | Engram for pretrained Qwen2 models: window, router, re-reading (separate/joint), position compaction, stores (VRAM/RAM/SSD), step-by-step inference |
+| `convert_hf.py` | model conversion: data prep, distillation, router training (teacher attention, GRPO), evaluation, generation |
+| `ruler_eval.py`, `ruler_decode.py` | RULER-style tasks: parallel and generation-mode evaluation |
+| `long_ctx.py` | long context up to 2M: NLL by position, needle retrieval, memory, speed |
+| `kv_ssd_bench.py` | re-reading from SSD vs recomputation |
+| `nll_analysis.py` | NLL of long texts by book and by position |
+| `engram/model.py`, `train.py` | from-scratch prototype (compressed engrams + Reader) |
+| `engine/llama.cpp/` | llama.cpp patch: Engram window, memory slots, `llama-engram` driver |
+| `docs/` | figures and the compute-grant application draft |
+| `RESULTS.md` | all measurements with caveats, including negative results (in Russian) |
 
-## Планы
+## Roadmap
 
-1. Обучить роутер на контекстах 128k–1M: GRPO на длинных текстах, двухступенчатый выбор.
-2. Модели 1.5B–7B.
-3. Engram, обученный с нуля, в масштабе ~0.5–1B.
-4. Перечитывание и хранение K/V на SSD в llama.cpp, этап 3 движка.
+1. Train the router on 128k–1M contexts: long-context GRPO and two-stage selection.
+2. Scale to 1.5B–7B models.
+3. Engram trained from scratch at ~0.5–1B.
+4. Re-reading and SSD-backed K/V in llama.cpp (engine stage 3).
 
-## Ссылки
+## Links
 
-- Сайт: [lindot.xyz](https://lindot.xyz)
-- Базовая модель: [LindotAI/Lin-1.1-Epsilon на Hugging Face](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
-- Код: [github.com/kotl1n/engram](https://github.com/kotl1n/engram)
+- Website: [lindot.xyz](https://lindot.xyz)
+- Base model: [LindotAI/Lin-1.1-Epsilon on Hugging Face](https://huggingface.co/LindotAI/Lin-1.1-Epsilon)
+- Code: [github.com/kotl1n/engram](https://github.com/kotl1n/engram)
 
-## Лицензия
+## License
 
-Apache License 2.0 (`LICENSE`). Сторонние компоненты и модели перечислены в `NOTICE`: патч к
-llama.cpp относится к коду под MIT, веса Qwen2.5 и Lin-1.1-Epsilon распространяются под своими
-лицензиями (Apache-2.0).
+Apache License 2.0 (`LICENSE`). Third-party components and models are listed in `NOTICE`: the
+llama.cpp patch applies to MIT-licensed code, and the Qwen2.5 and Lin-1.1-Epsilon weights are under
+their own licenses (Apache-2.0).
