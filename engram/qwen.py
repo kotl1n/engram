@@ -55,6 +55,7 @@ class QwenEngramConfig:
     d_sig: int = 64
     mem_offset: int = 0      # виртуальное расстояние слотов энграмм до начала окна (0 -> = chunk)
     route_every: int = 0     # перевыбор памяти каждые R токенов (0 -> = chunk, раз в чанк)
+    window_chunks: int = 2   # точное окно при пошаговом инференсе: текущий + (window_chunks-1) предыдущих чанков
     mem_bias: str = "logp"   # смещение внимания на память: logp | renorm (log p среди выбранных k) | zero
 
     @property
@@ -845,7 +846,7 @@ def _q_compact(st: QwenEngramState, l, kind, k, j):
     c = st.c
     C, S = c.chunk, c.sinks
     R = len(st.mem_chunks)
-    win = (j - 1) * C                                   # начало окна (предыдущий чанк)
+    win = (j - c.window_chunks + 1) * C                 # начало окна (самый ранний чанк окна)
     key = (l, kind, j, tuple(st.mem_chunks))
     sc = st.__dict__.setdefault("_shift_cache", {})
     if key in sc:
@@ -941,7 +942,13 @@ def _q_end_chunk(st: QwenEngramState, cidx):
     for cc in st.cache:
         if cidx == 0:
             cc["ks"], cc["vs"] = cc["kc"][:, :, :S].clone(), cc["vc"][:, :, :S].clone()
-        cc["kp"], cc["vp"] = cc.pop("kc"), cc.pop("vc")
+        kc, vc = cc.pop("kc"), cc.pop("vc")
+        keep = (c.window_chunks - 1) * c.chunk                 # предыдущие чанки окна
+        if "kp" in cc and keep > c.chunk:
+            cc["kp"] = torch.cat([cc["kp"], kc], 2)[:, :, -keep:]
+            cc["vp"] = torch.cat([cc["vp"], vc], 2)[:, :, -keep:]
+        else:
+            cc["kp"], cc["vp"] = kc, vc
     h = torch.cat(st.wbuf, 1)
     ids = torch.cat(st.tbuf, 1)
     st.wbuf, st.tbuf = [], []
@@ -958,7 +965,7 @@ def _q_route(st: QwenEngramState, g):
     C = c.chunk
     Rb = c.route_every or C
     j = g * Rb // C
-    n_cand = j - 1                        # кандидаты: чанки <= j-2
+    n_cand = j - c.window_chunks + 1      # кандидаты: чанки вне окна (<= j - window_chunks)
     if n_cand <= 0:
         return
     q = m.router.query(st.last_hw)[:, None]
@@ -972,7 +979,7 @@ def _q_token_route(st: QwenEngramState, h):
     m, c = st.m, st.c
     C = c.chunk
     Rb = c.route_every or C
-    n_cand = st.pos // C - 1
+    n_cand = st.pos // C - c.window_chunks + 1
     st.cur_mem = None
     if n_cand <= 0:
         return
@@ -997,7 +1004,7 @@ def _q_quest(st: QwenEngramState, l, q):
     ключей (верхняя граница q·k по min/max) и читает их K/V из kv_store. -> (K, V, bias) или None."""
     m, c = st.m, st.c
     C = c.chunk
-    n_cand = st.pos // C - 1
+    n_cand = st.pos // C - c.window_chunks + 1
     if n_cand <= 0 or c.reread_k <= 0:
         return None
     if st._ksum_t is None or st._ksum_t.shape[0] != len(st.ksum):
@@ -1052,8 +1059,9 @@ def qwen_step(st: QwenEngramState, tokens):
             cc["kc"] = k if "kc" not in cc else torch.cat([cc["kc"], k], 2)
             cc["vc"] = v if "vc" not in cc else torch.cat([cc["vc"], v], 2)
             parts = []
-            comp = getattr(st, "compact", False) and B == 1 and j >= 2
-            if j >= 2:
+            wch = c.window_chunks
+            comp = getattr(st, "compact", False) and B == 1 and j >= wch
+            if j >= wch:                     # чанк 0 (с sinks) уже вышел из окна
                 ks_ = _q_compact(st, l, "sinks", cc["ks"], j) if comp else cc["ks"]
                 parts.append((ks_, cc["vs"], torch.zeros(B, 1, S, device=x.device)))
             mm = st.cur_mem[l] if st.cur_mem is not None else None
@@ -1075,7 +1083,7 @@ def qwen_step(st: QwenEngramState, tokens):
             qi = torch.arange(take, device=x.device)[:, None] + icp
             loc = torch.zeros(take, Tc, device=x.device).masked_fill(torch.arange(Tc, device=x.device)[None] > qi, NEG)
             if "kp" in cc:
-                loc = torch.cat([torch.zeros(take, C, device=x.device), loc], 1)
+                loc = torch.cat([torch.zeros(take, cc["kp"].shape[2], device=x.device), loc], 1)
                 kl, vl = torch.cat([cc["kp"], cc["kc"]], 2), torch.cat([cc["vp"], cc["vc"]], 2)
             else:
                 kl, vl = cc["kc"], cc["vc"]

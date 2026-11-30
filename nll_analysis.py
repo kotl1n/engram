@@ -71,12 +71,14 @@ def main():
     ap.add_argument("--seed", type=int, default=3); ap.add_argument("--block", type=int, default=1024)
     ap.add_argument("--bin", type=int, default=32768); ap.add_argument("--reread_k", type=int, default=8)
     ap.add_argument("--mem_bias", default="zero"); ap.add_argument("--methods", nargs="+", default=["engram", "local", "full4k", "full32k"])
+    ap.add_argument("--window_chunks", type=int, default=2, help="точное окно: столько последних чанков")
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     from tokenizers import Tokenizer
     m = load(SimpleNamespace(model=a.model, adapter=a.adapter, device=a.device, mem_bias=a.mem_bias, reread_k=a.reread_k))
     m.no_slots = True
+    m.c.window_chunks = a.window_chunks
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     eos = tok.token_to_id("<|endoftext|>")
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
