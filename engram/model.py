@@ -30,6 +30,27 @@ import torch.nn.functional as F
 
 from .config import EngramConfig
 
+_flex_cache = {}
+
+
+def _local_block_mask(T, C, device):
+    """Блочная маска окна для flex_attention: предыдущий чанк целиком + causal внутри текущего."""
+    key = (T, C, str(device))
+    if key not in _flex_cache:
+        from torch.nn.attention.flex_attention import create_block_mask
+
+        def mask_mod(b, h, q, kv):
+            return (kv <= q) & (kv // C >= q // C - 1)
+
+        _flex_cache[key] = create_block_mask(mask_mod, None, None, T, T, device=device)   # блок 128 (требование ядра); маска точная по токенам
+    return _flex_cache[key]
+
+
+def _flex_local(q, k, v, C, scale):
+    from torch.nn.attention.flex_attention import flex_attention
+    bm = _local_block_mask(q.shape[2], C, q.device)
+    return flex_attention(q, k, v, block_mask=bm, scale=scale, return_lse=True)
+
 NEG_INF = float("-inf")
 
 
@@ -120,6 +141,8 @@ class Attention(nn.Module):
         vl = torch.cat([vp, vc], dim=3)
 
         scale = 1.0 / math.sqrt(self.dh)
+        if cfg.attn_impl == "flex":
+            return self._forward_flex(q, q_r, k_r, v, mem, B, T, D, C, nC, scale)
         lm = local_mask(nC, C, x.device, q.dtype)  # [nC,C,2C]
 
         def to4(t):  # [B,H,nC,L,d] -> [B*nC,H,L,d]
@@ -163,6 +186,46 @@ class Attention(nn.Module):
 
         y = y.reshape(B, self.H, T, self.dh).transpose(1, 2).reshape(B, T, D)
         return self.out(y)
+
+    def _mem_kv(self, mem, B, nC, C, device):
+        """K/V памяти [B,H,nC,S,dh] и смещения [B,nC,S] (см. forward_parallel)."""
+        lat, idx, bias = mem[0], mem[1], mem[2]
+        M = lat.shape[2]
+        bi = torch.arange(B, device=device)[:, None, None]
+
+        def proj_sel(lin, src, ix):
+            kv = lin(src)[bi, ix]
+            return kv.reshape(B, nC, -1, 2, self.H, self.dh).permute(3, 0, 4, 1, 2, 5)  # 2,B,H,nC,S,dh
+
+        km, vm = proj_sel(self.mem_kv, lat, idx)
+        b = bias.repeat_interleave(M, dim=-1)
+        if len(mem) == 6:
+            kt, vt = proj_sel(self.tok_kv, mem[3], mem[4])
+            km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
+            b = torch.cat([b, mem[5].repeat_interleave(C, dim=-1)], -1)
+        return km, vm, b
+
+    def _forward_flex(self, q, q_r, k_r, v, mem, B, T, D, C, nC, scale):
+        """То же внимание, что в forward_parallel, но без float-маски и удвоенной головы:
+        окно (RoPE) — flex_attention по всей последовательности с блочной маской; память (без RoPE) —
+        плотный softmax по S слотам чанка; две части сливаются точно по logsumexp."""
+        y1, lse1 = _flex_local(q_r, k_r, v, C, scale)                 # [B,H,T,dh], [B,H,T]
+        if not (self.reads_memory and mem is not None):
+            return self.out(y1.transpose(1, 2).reshape(B, T, D))
+        km, vm, b = self._mem_kv(mem, B, nC, C, q.device)             # [B,H,nC,S,dh], [B,nC,S]
+        qn = q.view(B, self.H, nC, C, self.dh)
+        s2 = torch.einsum("bhncd,bhnsd->bhncs", qn, km).float() * scale + b[:, None, :, None, :].float()
+        lse2 = torch.logsumexp(s2, -1)                                  # [B,H,nC,C]
+        ok = torch.isfinite(lse2)
+        p2 = torch.where(ok[..., None], torch.exp(s2 - torch.where(ok, lse2, 0.0)[..., None]), 0.0)
+        y2 = torch.einsum("bhncs,bhnsd->bhncd", p2.to(vm.dtype), vm).reshape(B, self.H, T, self.dh)
+        lse1 = lse1.float()
+        lse2 = lse2.reshape(B, self.H, T)
+        lse = torch.logaddexp(lse1, lse2)
+        w1 = torch.exp(lse1 - lse)[..., None]
+        w2 = torch.where(torch.isfinite(lse2), torch.exp(lse2 - lse), 0.0)[..., None]
+        y = (y1.float() * w1 + y2.float() * w2).to(y1.dtype)
+        return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     # ------------------------------------------------------------- inference
     def forward_step(self, x, cos, sin, cache, in_chunk_pos, mem=None):
