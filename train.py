@@ -211,8 +211,6 @@ def main():
         opt.step(); opt.zero_grad(set_to_none=True)
         if it % 50 == 0:
             print(f"it {it} loss {loss.item():.4f} lr {lr:.2e} {(time.time()-t0)/(it-start+1):.3f}s/it", flush=True)
-        if a.save_every and it % a.save_every == 0:
-            save_state(it)
         if it % a.eval_every == 0 or it == a.steps:
             vl, acc, buckets = evaluate()
             rec = dict(it=it, val_loss=vl, acc=acc, time=time.time() - t0)
@@ -223,6 +221,8 @@ def main():
             torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), os.path.join(a.out, "ckpt.pt"))
             if not a.save_every:
                 save_state(it)
+        if a.save_every and it % a.save_every == 0:     # после eval: в log.jsonl на HF попадает и оценка этого шага
+            save_state(it)
 
 
 if __name__ == "__main__":
