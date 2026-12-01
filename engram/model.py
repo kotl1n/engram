@@ -95,8 +95,10 @@ class Attention(nn.Module):
     # ------------------------------------------------------------------ train
     def forward_parallel(self, x, cos, sin, mem=None):
         """x [B,T,D], T кратно C.
-        mem = (latents_sel [B,nC,K,M,dl], bias [B,nC,K]
-               [, tok_sel [B,nC,R,C,dl], tok_bias [B,nC,R]]) или None"""
+        mem = (lat [B,nC,M,dl], idx [B,nC,K], bias [B,nC,K]
+               [, tl [B,nC,C,dl], idx_r [B,nC,R], tok_bias [B,nC,R]]) или None.
+        K/V памяти проецируются один раз на чанк (nC·M и nC·C строк), а уже потом выбираются по idx:
+        раньше проекция шла по каждой выбранной копии (nC·K·M и nC·R·C строк) в каждом слое."""
         cfg = self.cfg
         B, T, D = x.shape
         q, k, v = self.qkv(x).chunk(3, dim=-1)
@@ -124,14 +126,20 @@ class Attention(nn.Module):
             return t.transpose(1, 2).reshape(B * nC, self.H, t.shape[3], t.shape[4])
 
         if self.reads_memory and mem is not None:
-            lat, bias = mem[0], mem[1]  # [B,nC,K,M,dl], [B,nC,K]
-            K, M = lat.shape[2], lat.shape[3]
-            km, vm = self.mem_project(lat.reshape(B, nC, K * M, -1))  # [B,nC,H,S,dh]
+            lat, idx, bias = mem[0], mem[1], mem[2]  # [B,nC,M,dl], [B,nC,K], [B,nC,K]
+            K, M = idx.shape[2], lat.shape[2]
+            bi = torch.arange(B, device=x.device)[:, None, None]
+
+            def proj_sel(lin, src, ix, n):  # src [B,nC,n,dl] -> k,v [B,nC,H,K'*n,dh]
+                kv = lin(src)[bi, ix]                                   # [B,nC,K',n,2D]
+                k_, v_ = kv.reshape(B, nC, -1, 2, self.H, self.dh).permute(3, 0, 1, 4, 2, 5)
+                return k_, v_
+
+            km, vm = proj_sel(self.mem_kv, lat, idx, M)
             b = bias.repeat_interleave(M, dim=-1)
-            if len(mem) == 4:  # токенные слоты перечитанных чанков
-                tl, tb = mem[2], mem[3]  # [B,nC,R,C,dl], [B,nC,R]
-                R = tl.shape[2]
-                kt, vt = self.mem_project(tl.reshape(B, nC, R * C, -1), tokens=True)
+            if len(mem) == 6:  # токенные слоты перечитанных чанков
+                tl, ir, tb = mem[3], mem[4], mem[5]  # [B,nC,C,dl], [B,nC,R], [B,nC,R]
+                kt, vt = proj_sel(self.tok_kv, tl, ir, C)
                 km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
                 b = torch.cat([b, tb.repeat_interleave(C, dim=-1)], -1)
             km, vm = km.transpose(1, 2), vm.transpose(1, 2)           # [B,H,nC,S,dh]
@@ -435,17 +443,14 @@ class EngramLM(nn.Module):
                 k = cfg.train_top_k if self.training else cfg.top_k
                 idx, bias = self.route_parallel(x, lat, sig, k)
                 g = idx.clamp_min(0)
-                bi = torch.arange(B, device=g.device)[:, None, None]
-                lat_sel = lat[bi, g]                       # [B,nC,k,M,dl]; без gather по expand(nC×nC)
-                mem = (lat_sel, bias)
+                mem = (lat, g, bias)                       # выбор — в слоях, после проекции K/V
                 R = min(cfg.reread_k, g.shape[-1])
                 if R > 0:
                     # перечитываем лучшие R чанков (topk отсортирован по убыванию)
                     te = self.emb(tokens).view(B * nC, C, -1)
                     tl = self.reader(te, lat.reshape(B * nC, cfg.slots, -1)).view(B, nC, C, -1)
                     gr = g[..., :R]
-                    tok_sel = tl[bi, gr]                   # [B,nC,R,C,dl]
-                    mem = (lat_sel, bias, tok_sel, bias[..., :R])
+                    mem = (lat, g, bias, tl, gr, bias[..., :R])
                 aux = dict(idx=idx, bias=bias)
             x = blk.forward_parallel(x, cos, sin, mem)
         logits = self.head(self.ln_f(x))[:, :T]
