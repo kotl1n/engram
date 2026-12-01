@@ -56,11 +56,14 @@ def lower_hidden(m, ids, w, R=0):
         delta = ((j - w + 1) * C - R * C - S).clamp_min(0)                             # сдвиг sinks к окну
         dc, ds_ = rope_cs(delta[:, None].expand(nC, S), dh, c.rope_theta, k.dtype)
         ks = torch.where((j >= w)[:, None, None, None], rot(ks, dc[:, None], ds_[:, None]), ks)
-        kk = torch.cat([ks, k[0][:, kp].permute(1, 0, 2, 3)], 2)                       # [nC,KV,S+wC,dh]
-        vv = torch.cat([v[0][:, :S][None].expand(nC, -1, -1, -1), v[0][:, kp].permute(1, 0, 2, 3)], 2)
         qq = q[0].view(H, nC, C, dh).transpose(0, 1)                                  # [nC,H,C,dh]
-        y = F.scaled_dot_product_attention(qq, gqa(kk, rep), gqa(vv, rep), attn_mask=bias[:, None])
-        y = y.transpose(1, 2).reshape(1, T, H * dh)
+        ys = []
+        for b0 in range(0, nC, 128):                                                   # частями: память на 128k+
+            sl = slice(b0, b0 + 128)
+            kk = torch.cat([ks[sl], k[0][:, kp[sl]].permute(1, 0, 2, 3)], 2)           # [n,KV,S+wC,dh]
+            vv = torch.cat([v[0][:, :S][None].expand(kk.shape[0], -1, -1, -1), v[0][:, kp[sl]].permute(1, 0, 2, 3)], 2)
+            ys.append(F.scaled_dot_product_attention(qq[sl], gqa(kk, rep), gqa(vv, rep), attn_mask=bias[sl, None]))
+        y = torch.cat(ys).transpose(1, 2).reshape(1, T, H * dh)
         x = x + layer.o_proj(y)
         x = x + layer.mlp(layer.post_attention_layernorm(x))
     return x
