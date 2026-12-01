@@ -63,6 +63,9 @@ def main():
     ap.add_argument("--out", default="runs/run")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--resume", action="store_true", help="продолжить с out/state.pt (модель, оптимизатор, шаг, генератор)")
+    ap.add_argument("--save_every", type=int, default=0, help="сохранять state.pt каждые N шагов (0 — только на eval)")
+    ap.add_argument("--hf_repo", help="загружать state.pt и log.jsonl в этот репозиторий HF (токен: HF_TOKEN)")
     a = ap.parse_args()
 
     torch.manual_seed(a.seed)
@@ -156,9 +159,40 @@ def main():
                    for i in range(len(edges) - 1) if bcnt[i] > 0}
         return float(np.mean(losses)), correct / max(total, 1), buckets
 
+    state_path = os.path.join(a.out, "state.pt")
+    start = 1
+    if a.resume and a.hf_repo and not os.path.exists(state_path):
+        from huggingface_hub import hf_hub_download
+        try:
+            for f in ("state.pt", "log.jsonl"):
+                hf_hub_download(a.hf_repo, f"{os.path.basename(a.out)}/{f}", local_dir=os.path.dirname(a.out) or ".")
+        except Exception as e:
+            print("resume: в HF нет состояния:", e, flush=True)
+    if a.resume and os.path.exists(state_path):
+        sd = torch.load(state_path, map_location=dev, weights_only=False)
+        model.load_state_dict(sd["model"]); opt.load_state_dict(sd["opt"])
+        gen.bit_generator.state = sd["gen"]; torch.set_rng_state(sd["torch_rng"])
+        start = sd["it"] + 1
+        print(f"resume: шаг {start}", flush=True)
+
+    def save_state(it):
+        tmp = state_path + ".tmp"
+        torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), it=it, gen=gen.bit_generator.state,
+                        torch_rng=torch.get_rng_state(), cfg=cfg.to_dict()), tmp)
+        os.replace(tmp, state_path)
+        if a.hf_repo:
+            from huggingface_hub import HfApi
+            try:
+                api = HfApi()
+                for f in ("state.pt", "log.jsonl", "config.json"):
+                    api.upload_file(path_or_fileobj=os.path.join(a.out, f), path_in_repo=f"{os.path.basename(a.out)}/{f}",
+                                    repo_id=a.hf_repo, commit_message=f"step {it}")
+            except Exception as e:      # сеть/HF не должны останавливать обучение
+                print("hf upload failed:", e, flush=True)
+
     log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
-    for it in range(1, a.steps + 1):
+    for it in range(start, a.steps + 1):
         lr = a.lr * min(1, it / a.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1, it / a.steps))))
         for gp in opt.param_groups:
             gp["lr"] = lr
@@ -176,7 +210,9 @@ def main():
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
         if it % 50 == 0:
-            print(f"it {it} loss {loss.item():.4f} lr {lr:.2e} {(time.time()-t0)/it:.3f}s/it", flush=True)
+            print(f"it {it} loss {loss.item():.4f} lr {lr:.2e} {(time.time()-t0)/(it-start+1):.3f}s/it", flush=True)
+        if a.save_every and it % a.save_every == 0:
+            save_state(it)
         if it % a.eval_every == 0 or it == a.steps:
             vl, acc, buckets = evaluate()
             rec = dict(it=it, val_loss=vl, acc=acc, time=time.time() - t0)
@@ -185,6 +221,8 @@ def main():
             print("EVAL", rec, flush=True)
             log.write(json.dumps(rec) + "\n"); log.flush()
             torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), os.path.join(a.out, "ckpt.pt"))
+            if not a.save_every:
+                save_state(it)
 
 
 if __name__ == "__main__":
