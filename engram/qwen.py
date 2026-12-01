@@ -74,8 +74,15 @@ class QwenEngramConfig:
 
 
 # ----------------------------------------------------------------------------
+ROPE_FP32 = os.environ.get("ENGRAM_ROPE_FP32", "0") == "1"   # проверить на 1M, потом включить
+
+
 def rope_cs(pos, dh, theta, dtype):
-    # углы в float64: на позициях ~10^6 у float32 ошибка фазы быстрых частот ~0.05 рад
+    # углы в float64: на позициях ~10^6 у float32 ошибка фазы быстрых частот ~0.05 рад.
+    # cos/sin и сам поворот — в float32 (ROPE_FP32): в bf16 на больших позициях ошибка ~0.4% во всех
+    # измерениях q и k, ~±1 в логитах внимания.
+    if ROPE_FP32:
+        dtype = torch.float32
     inv = 1.0 / (theta ** (torch.arange(0, dh, 2, device=pos.device, dtype=torch.float64) / dh))
     f = pos.double()[..., None] * inv
     f = torch.cat([f, f], -1)
@@ -83,8 +90,9 @@ def rope_cs(pos, dh, theta, dtype):
 
 
 def rot(x, cos, sin):  # HF rotate_half; x [..., L, dh], cos/sin broadcastable [..., L, dh]
-    x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2:]
-    return x * cos + torch.cat([-x2, x1], -1) * sin
+    xf = x.to(cos.dtype)
+    x1, x2 = xf[..., : x.shape[-1] // 2], xf[..., x.shape[-1] // 2:]
+    return (xf * cos + torch.cat([-x2, x1], -1) * sin).to(x.dtype)
 
 
 class RMSNorm(nn.Module):

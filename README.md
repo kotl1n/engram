@@ -28,7 +28,7 @@ context) converted to Engram. Full numbers and caveats are in [`RESULTS.md`](RES
 
 | context | Engram context memory | standard KV cache | smaller by | NLL, farthest segment | fact found when the right chunk is given |
 |---|---|---|---|---|---|
-| 128k | 49 MiB | 1.5 GiB | 31× | 3.86 | 5–8 / 10 (transformer: 1 / 10) |
+| 128k | 49 MiB | 1.5 GiB | 31× | 3.86 | 9 / 10; learned router 8 / 10 (transformer: 1 / 10) |
 | 1M | 153 MiB | 12 GiB | 80× | 3.79 | 8 / 10 |
 | 2M | 260 MiB | 22.9 GiB (does not fit on an L4) | 90× | 3.72 | 8 / 10 |
 
@@ -56,10 +56,10 @@ Peak total GPU memory (weights, prefill buffers and state) is 2.6–2.8 GiB at a
   reference to within 0.001 NLL. With the window alone, without memory, CPU decoding at 16k is faster
   than stock llama.cpp: 65 vs 19 tokens/s. Re-reading is not in the engine yet.
 
-**The main open problem is routing on long contexts.** The router was trained on texts of up to 4k
-tokens, where there were at most 32 candidates. At 128k–2M there are thousands, and it does not yet
-find the right chunk (0 / 10). The architecture supports it: when the right chunk is given,
-retrieval works. The router has to be trained on long texts.
+**Routing on long contexts: in progress.** A router trained only on 4k texts (at most 32 candidates)
+found 1 / 10 needles at 128k. After supervised training on 128k–512k texts (`router_long.py`, ~25 min
+on one RTX PRO 6000), it finds **8 / 10 at 128k and 4 / 10 at 512k** among thousands of candidates,
+against 9 / 10 when the right chunks are given. At 1M retrieval still fails (see Limitations).
 
 ## Why
 
@@ -123,8 +123,10 @@ model, then GRPO for the router.
   model's NLL is ~0.28 worse than the full model's (1M-token text). A ~4k-token window (+45 MiB of
   constant memory) cuts the gap to 0.05 (3.54 vs 3.49 for full attention with a 32k window), and
   retrieval keeps working. Long-range memory barely affects plain-text NLL; its job is fact retrieval.
-- **Joint re-reading is unstable on long contexts.** It scores 10/10 at 512k, 0 at 1M and 4 at 2M,
-  for reasons not yet found. Separate re-reading is stable.
+- **Joint re-reading degrades past ~700k tokens.** With the right chunks given: 9 / 10 at 512k,
+  7 / 10 at 768k, 0 at 1M. The router also needs joint re-reading, because it brings in chunks with
+  similar distractor facts. The cause is under investigation; the current suspect is bf16 precision
+  of RoPE rotations at positions ~10⁶ (an fp32 switch, `ENGRAM_ROPE_FP32=1`, is being tested).
 - **Scale.** All results are on a 0.5B model and a single L4. Models of 1.5B–7B and from-scratch
   training at ~1B are the next step.
 - **NLL by segment fluctuates because of different books.** The 1M-token test text is 16 PG19 books
@@ -196,7 +198,7 @@ python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
 
 ## Roadmap
 
-1. Train the router on 128k–1M contexts: long-context GRPO and two-stage selection.
+1. Router on 512k–2M contexts and joint re-reading past ~700k.
 2. Scale to 1.5B–7B models.
 3. Engram trained from scratch at ~0.5–1B.
 4. Re-reading and SSD-backed K/V in llama.cpp (engine stage 3).
