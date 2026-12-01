@@ -86,7 +86,8 @@ def make_example(tok, data, L, K, g, C):
     hay = np.concatenate(hay)
     qs = [enc(f" What is the special magic number for {k} mentioned in the provided text? "
               f"The special magic number for {k} mentioned in the provided text is") for k in keys]
-    return hay, npos, qs
+    ans = [enc(f" {v}") for v in vals]
+    return hay, npos, qs, ans
 
 
 def main():
@@ -96,6 +97,7 @@ def main():
     ap.add_argument("--needles", type=int, default=10); ap.add_argument("--steps", type=int, default=1500)
     ap.add_argument("--lr", type=float, default=3e-4); ap.add_argument("--warmup", type=int, default=50)
     ap.add_argument("--window_chunks", type=int, default=32); ap.add_argument("--q_tokens", type=int, default=8)
+    ap.add_argument("--answer_queries", type=int, default=1, help="учить и запросы с токенов ответа (teacher forcing)")
     ap.add_argument("--train_writer", action="store_true", help="учить и writer (сигнатуры), а не только роутер")
     ap.add_argument("--log_every", type=int, default=25); ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -125,11 +127,11 @@ def main():
         for gp in opt.param_groups:
             gp["lr"] = a.lr * min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
         L = int(a.lengths[int(g.integers(0, len(a.lengths)))])
-        hay, npos, qs = make_example(tok, data, L, a.needles, g, C)
+        hay, npos, qs, ans = make_example(tok, data, L, a.needles, g, C)
         # текст + один вопрос в конце (вопросы к разным иголкам — батчем: общий префикс, разные хвосты)
         T0 = (len(hay) // C) * C                   # префикс, кратный чанку; хвост текста идёт вместе с вопросом
         base = hay[:T0]
-        qmax = max(len(q) for q in qs)
+        qmax = max(len(q) + len(an) for q, an in zip(qs, ans))
         tail = hay[T0:]
         with torch.no_grad():
             ids = torch.from_numpy(base).to(a.device)[None]
@@ -140,11 +142,15 @@ def main():
             # начало документа (чанк 0 с sink-токенами) + последние W чанков + хвост + вопрос
             ctx = base[max(C, T0 - W * C):]
             qh = []
-            for q in qs:
-                seq = np.concatenate([base[:C], ctx, tail, np.array(q)])
+            # запросы: последние q_tokens токенов вопроса + токены ответа (кроме последнего): на инференсе
+            # в режиме token роутер выбирает память заново на каждом токене ответа
+            nq = a.q_tokens + (min(map(len, ans)) - 1 if a.answer_queries else 0)
+            for q, an in zip(qs, ans):
+                qa = list(q) + (list(an[:-1]) if a.answer_queries else [])
+                seq = np.concatenate([base[:C], ctx, tail, np.array(qa)])
                 pad = (-len(seq)) % C
                 seqp = np.concatenate([seq, np.zeros(pad, np.int64)])
-                hq = lower_hidden(m, torch.from_numpy(seqp).to(a.device)[None], W, c.reread_k)[0, len(seq) - a.q_tokens:len(seq)]
+                hq = lower_hidden(m, torch.from_numpy(seqp).to(a.device)[None], W, c.reread_k)[0, len(seq) - nq:len(seq)]
                 qh.append(hq)
             qh = torch.stack(qh)                                                         # [K, qt, D]
         z = m.writer(hc) if a.train_writer else m.writer(hc).detach()
@@ -154,7 +160,7 @@ def main():
         qv = m.router.query(qh)                                                          # [K, qt, ds]
         logit = torch.einsum("kqd,nd->kqn", qv, sig[:n_cand]) * m.router.log_tau.exp().float()
         lp = torch.log_softmax(logit, -1)
-        losses, hit1, hit8, rank = [], [], [], []
+        losses, hit1, hit8, hit8a, rank = [], [], [], [], []
         for i, (p, n) in enumerate(npos):
             tgt = sorted({p // C, (p + n - 1) // C})
             tgt = [t for t in tgt if t < n_cand]
@@ -163,9 +169,11 @@ def main():
             lpi = torch.logsumexp(lp[i][:, tgt], -1)                                     # [qt]
             losses.append(-lpi.mean())
             with torch.no_grad():
-                top = logit[i, -1].topk(min(8, n_cand)).indices.tolist()
+                top = logit[i, a.q_tokens - 1].topk(min(8, n_cand)).indices.tolist()
+                ta = logit[i, a.q_tokens - 1:].topk(min(8, n_cand), -1).indices
+                hit8a.append(float(all(any(t in row for t in tgt) for row in ta.tolist())))
                 hit1.append(float(top[0] in tgt)); hit8.append(float(any(t in top for t in tgt)))
-                r = (logit[i, -1] > logit[i, -1, tgt].max()).sum().item()
+                r = (logit[i, a.q_tokens - 1] > logit[i, a.q_tokens - 1, tgt].max()).sum().item()
                 rank.append(r)
         if not losses:
             continue
@@ -173,7 +181,7 @@ def main():
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step(); opt.zero_grad(set_to_none=True)
-        for k_, v in dict(loss=loss.item(), top1=np.mean(hit1), top8=np.mean(hit8), rank=np.median(rank), L=L, cand=n_cand).items():
+        for k_, v in dict(loss=loss.item(), top1=np.mean(hit1), top8=np.mean(hit8), top8_all=np.mean(hit8a), rank=np.median(rank), L=L, cand=n_cand).items():
             acc.setdefault(k_, []).append(v)
         if it % a.log_every == 0:
             rec = dict(it=it, **{k_: round(float(np.mean(v)), 4) for k_, v in acc.items()}, s_per_it=round((time.time() - t0) / it, 2))
