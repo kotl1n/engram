@@ -171,7 +171,7 @@ def main():
     if a.resume and os.path.exists(state_path):
         sd = torch.load(state_path, map_location=dev, weights_only=False)
         model.load_state_dict(sd["model"]); opt.load_state_dict(sd["opt"])
-        gen.bit_generator.state = sd["gen"]; torch.set_rng_state(sd["torch_rng"])
+        gen.bit_generator.state = sd["gen"]; torch.set_rng_state(sd["torch_rng"].cpu())
         start = sd["it"] + 1
         print(f"resume: шаг {start}", flush=True)
 
