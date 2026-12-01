@@ -215,15 +215,17 @@ class Attention(nn.Module):
         km, vm, b = self._mem_kv(mem, B, nC, C, q.device)             # [B,H,nC,S,dh], [B,nC,S]
         qn = q.view(B, self.H, nC, C, self.dh)
         s2 = torch.einsum("bhncd,bhnsd->bhncs", qn, km).float() * scale + b[:, None, :, None, :].float()
+        # пустые слоты (-inf): конечное -1e30, чтобы backward logsumexp по строке без памяти не дал NaN;
+        # вес такой памяти при слиянии exp(-1e30 - lse) = 0
+        s2 = s2.clamp_min(-1e30)
         lse2 = torch.logsumexp(s2, -1)                                  # [B,H,nC,C]
-        ok = torch.isfinite(lse2)
-        p2 = torch.where(ok[..., None], torch.exp(s2 - torch.where(ok, lse2, 0.0)[..., None]), 0.0)
+        p2 = torch.exp(s2 - lse2[..., None])
         y2 = torch.einsum("bhncs,bhnsd->bhncd", p2.to(vm.dtype), vm).reshape(B, self.H, T, self.dh)
         lse1 = lse1.float()
         lse2 = lse2.reshape(B, self.H, T)
         lse = torch.logaddexp(lse1, lse2)
         w1 = torch.exp(lse1 - lse)[..., None]
-        w2 = torch.where(torch.isfinite(lse2), torch.exp(lse2 - lse), 0.0)[..., None]
+        w2 = torch.exp(lse2 - lse)[..., None]
         y = (y1.float() * w1 + y2.float() * w2).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
