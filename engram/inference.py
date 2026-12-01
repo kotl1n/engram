@@ -101,7 +101,12 @@ def _end_chunk(st: EngramState, c):
     for cache in st.caches:
         if cfg.mode == "full":
             continue
-        cache["k_prev"], cache["v_prev"] = cache.pop("k_cur"), cache.pop("v_cur")
+        kc, vc = cache.pop("k_cur"), cache.pop("v_cur")
+        keep = (cfg.window_chunks - 1) * cfg.chunk          # предыдущие чанки окна
+        if cache.get("k_prev") is not None and keep > cfg.chunk:
+            kc = torch.cat([cache["k_prev"], kc], 2)[:, :, -keep:]
+            vc = torch.cat([cache["v_prev"], vc], 2)[:, :, -keep:]
+        cache["k_prev"], cache["v_prev"] = kc, vc
     if cfg.mode != "engram":
         st.wbuf, st.tbuf = [], []
         return
@@ -112,7 +117,7 @@ def _end_chunk(st: EngramState, c):
     st.store.append(lat[:, 0], sig[:, 0], ids)
     # роутинг для чанка j = c + lag: кандидаты i <= j-2
     j = c + cfg.route_lag
-    n_cand = j - 1  # чанки 0..j-2
+    n_cand = j - cfg.window_chunks + 1  # чанки вне окна: 0..j-window_chunks
     if n_cand <= 0:
         return
     q = model.router.query(h[:, -1])[:, None]  # [B,1,ds]

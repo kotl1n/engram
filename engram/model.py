@@ -33,22 +33,22 @@ from .config import EngramConfig
 _flex_cache = {}
 
 
-def _local_block_mask(T, C, device):
-    """Блочная маска окна для flex_attention: предыдущий чанк целиком + causal внутри текущего."""
-    key = (T, C, str(device))
+def _local_block_mask(T, C, device, W=2):
+    """Блочная маска окна для flex_attention: W-1 предыдущих чанков целиком + causal внутри текущего."""
+    key = (T, C, str(device), W)
     if key not in _flex_cache:
         from torch.nn.attention.flex_attention import create_block_mask
 
         def mask_mod(b, h, q, kv):
-            return (kv <= q) & (kv // C >= q // C - 1)
+            return (kv <= q) & (kv // C >= q // C - (W - 1))
 
         _flex_cache[key] = create_block_mask(mask_mod, None, None, T, T, device=device)   # блок 128 (требование ядра); маска точная по токенам
     return _flex_cache[key]
 
 
-def _flex_local(q, k, v, C, scale):
+def _flex_local(q, k, v, C, scale, W=2):
     from torch.nn.attention.flex_attention import flex_attention
-    bm = _local_block_mask(q.shape[2], C, q.device)
+    bm = _local_block_mask(q.shape[2], C, q.device, W)
     return flex_attention(q, k, v, block_mask=bm, scale=scale, return_lse=True)
 
 NEG_INF = float("-inf")
@@ -209,7 +209,7 @@ class Attention(nn.Module):
         """То же внимание, что в forward_parallel, но без float-маски и удвоенной головы:
         окно (RoPE) — flex_attention по всей последовательности с блочной маской; память (без RoPE) —
         плотный softmax по S слотам чанка; две части сливаются точно по logsumexp."""
-        y1, lse1 = _flex_local(q_r, k_r, v, C, scale)                 # [B,H,T,dh], [B,H,T]
+        y1, lse1 = _flex_local(q_r, k_r, v, C, scale, self.cfg.window_chunks)                 # [B,H,T,dh], [B,H,T]
         if not (self.reads_memory and mem is not None):
             return self.out(y1.transpose(1, 2).reshape(B, T, D))
         km, vm, b = self._mem_kv(mem, B, nC, C, q.device)             # [B,H,nC,S,dh], [B,nC,S]
@@ -478,7 +478,7 @@ class EngramLM(nn.Module):
         logit = self.router.logits(q, sig).float()  # [B,nC,nC]
         j = torch.arange(nC, device=sig.device)[:, None]
         i = torch.arange(nC, device=sig.device)[None, :]
-        valid = i <= j - 2
+        valid = i <= j - cfg.window_chunks          # кандидаты — чанки вне точного окна
         logit = logit.masked_fill(~valid, NEG_INF)
         has = valid.any(-1)  # [nC]
         logp = torch.log_softmax(torch.where(has[:, None], logit, torch.zeros_like(logit)), -1)
