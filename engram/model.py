@@ -435,10 +435,8 @@ class EngramLM(nn.Module):
                 k = cfg.train_top_k if self.training else cfg.top_k
                 idx, bias = self.route_parallel(x, lat, sig, k)
                 g = idx.clamp_min(0)
-                lat_sel = torch.gather(
-                    lat[:, None].expand(B, nC, nC, cfg.slots, cfg.d_latent), 2,
-                    g[..., None, None].expand(B, nC, g.shape[-1], cfg.slots, cfg.d_latent),
-                )
+                bi = torch.arange(B, device=g.device)[:, None, None]
+                lat_sel = lat[bi, g]                       # [B,nC,k,M,dl]; без gather по expand(nC×nC)
                 mem = (lat_sel, bias)
                 R = min(cfg.reread_k, g.shape[-1])
                 if R > 0:
@@ -446,10 +444,7 @@ class EngramLM(nn.Module):
                     te = self.emb(tokens).view(B * nC, C, -1)
                     tl = self.reader(te, lat.reshape(B * nC, cfg.slots, -1)).view(B, nC, C, -1)
                     gr = g[..., :R]
-                    tok_sel = torch.gather(
-                        tl[:, None].expand(B, nC, nC, C, tl.shape[-1]), 2,
-                        gr[..., None, None].expand(B, nC, R, C, tl.shape[-1]),
-                    )
+                    tok_sel = tl[bi, gr]                   # [B,nC,R,C,dl]
                     mem = (lat_sel, bias, tok_sel, bias[..., :R])
                 aux = dict(idx=idx, bias=bias)
             x = blk.forward_parallel(x, cos, sin, mem)
