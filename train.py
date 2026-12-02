@@ -66,7 +66,7 @@ def main():
     ap.add_argument("--n_layer", type=int, default=0, help="переопределить число слоёв пресета (выравнивание параметров)")
     ap.add_argument("--window_chunks", type=int, default=2, help="точное окно в чанках (>2 требует --attn flex)")
     ap.add_argument("--router_distill", type=float, default=0.0, help="вес KL(внимание-учитель || роутер), mem_mode=kv")
-    ap.add_argument("--mem_mode", default="latent", choices=["latent", "kv"], help="kv: точное перечитывание K/V выбранных чанков")
+    ap.add_argument("--mem_mode", default="latent", choices=["latent", "kv", "sel"], help="kv: точное перечитывание по роутеру; sel: выбор по q·mean(K) в каждом слое + сжатая ветка")
     ap.add_argument("--attn", default="sdpa", choices=["sdpa", "flex"], help="реализация локального внимания")
     ap.add_argument("--resume", action="store_true", help="продолжить с out/state.pt (модель, оптимизатор, шаг, генератор)")
     ap.add_argument("--save_every", type=int, default=0, help="сохранять state.pt каждые N шагов (0 — только на eval)")

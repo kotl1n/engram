@@ -67,6 +67,16 @@ def _flex_mem_kv(q, k, v, C, scale, bm, bias):
     return flex_attention(q, k, v, score_mod=score_mod, block_mask=bm, scale=scale, return_lse=True)
 
 
+def _sel_block_mask(sel, C, T):
+    """Маска выбранных чанков для каждого токена-запроса: sel [B,T,nC] (bool)."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    def mask_mod(b, h, qi, kv):
+        return sel[b, qi, kv // C]
+
+    return create_block_mask(mask_mod, sel.shape[0], None, T, T, device=sel.device)
+
+
 def _flex_local(q, k, v, C, scale, W=2):
     from torch.nn.attention.flex_attention import flex_attention
     bm = _local_block_mask(q.shape[2], C, q.device, W)
@@ -163,6 +173,8 @@ class Attention(nn.Module):
 
         scale = 1.0 / math.sqrt(self.dh)
         if cfg.attn_impl == "flex":
+            if cfg.mem_mode == "sel":
+                return self._forward_sel(q, k, q_r, k_r, v, B, T, D, C, nC, scale)
             if cfg.mem_mode == "kv":
                 return self._forward_flex_kv(q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale)
             return self._forward_flex(q, q_r, k_r, v, mem, B, T, D, C, nC, scale)
@@ -227,6 +239,46 @@ class Attention(nn.Module):
             km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
             b = torch.cat([b, mem[5].repeat_interleave(C, dim=-1)], -1)
         return km, vm, b
+
+    def _forward_sel(self, q, k, q_r, k_r, v, B, T, D, C, nC, scale):
+        """mem_mode=sel: окно (RoPE) + точные K/V top-k чанков, выбранных по q·mean(K чанка) (сумма по
+        головам, свой выбор у каждого токена и слоя) + сжатая ветка (средние K/V всех чанков вне окна).
+        Три части — один softmax (слияние по logsumexp). Через сжатую ветку оценки выбора учатся от LM-loss."""
+        from torch.nn.attention.flex_attention import flex_attention
+        cfg = self.cfg
+        W, K = cfg.window_chunks, cfg.top_k
+        y1, lse1 = _flex_local(q_r, k_r, v, C, scale, W)
+        if not self.reads_memory:
+            return self.out(y1.transpose(1, 2).reshape(B, T, D))
+        H, dh = self.H, self.dh
+        kc = k.view(B, H, nC, C, dh).mean(3)                                  # [B,H,nC,dh]
+        vc = v.view(B, H, nC, C, dh).mean(3)
+        tq = torch.arange(T, device=q.device) // C
+        cand = torch.arange(nC, device=q.device)[None, :] <= tq[:, None] - W  # [T,nC]
+        sc = torch.einsum("bhtd,bhnd->bhtn", q, kc).float() * scale           # [B,H,T,nC]
+        # сжатая ветка
+        s3 = sc.masked_fill(~cand, NEG_INF)
+        lse3 = torch.logsumexp(s3, -1)                                         # [B,H,T]
+        ok3 = torch.isfinite(lse3)
+        p3 = torch.exp(s3 - torch.where(ok3, lse3, 0.0)[..., None]).nan_to_num(0.0)
+        y3 = torch.einsum("bhtn,bhnd->bhtd", p3.to(vc.dtype), vc)
+        # выбор top-k по сумме оценок голов (без градиента: дискретный)
+        with torch.no_grad():
+            g = sc.sum(1).masked_fill(~cand, NEG_INF)                          # [B,T,nC]
+            kk = min(K, nC)
+            val, idx = g.topk(kk, -1)
+            ok = torch.isfinite(val)
+            gi = torch.where(ok, idx, nC)
+            sel = torch.zeros(B, T, nC + 1, dtype=torch.bool, device=q.device).scatter(2, gi, ok)[..., :nC].contiguous()
+        y2, lse2 = flex_attention(q, k, v, block_mask=_sel_block_mask(sel, C, T), scale=scale, return_lse=True)
+        lse1, lse2 = lse1.float(), lse2.float()
+        neg = torch.full_like(lse1, -1e30)
+        lse2 = torch.where(torch.isfinite(lse2), lse2, neg)
+        lse3 = torch.where(ok3, lse3, neg)
+        lse = torch.logsumexp(torch.stack([lse1, lse2, lse3]), 0)
+        y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+             + y3.float() * torch.exp(lse3 - lse)[..., None]).to(y1.dtype)
+        return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     def _forward_flex_kv(self, q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale):
         """mem_mode=kv: окно (RoPE) + точные K/V выбранных чанков того же слоя (без RoPE, не зависит от
@@ -485,7 +537,7 @@ class EngramLM(nn.Module):
         self.ln_f = nn.RMSNorm(cfg.d_model)
         self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
         self.head.weight = self.emb.weight
-        if use_mem:
+        if use_mem and cfg.mem_mode != "sel":
             self.writer = EngramWriter(cfg)
             self.router = Router(cfg)
             if cfg.reread_k > 0:
@@ -565,7 +617,7 @@ class EngramLM(nn.Module):
         mem = None
         aux = {}
         for li, blk in enumerate(self.blocks):
-            if cfg.mode == "engram" and li == cfg.write_layer:
+            if cfg.mode == "engram" and li == cfg.write_layer and cfg.mem_mode != "sel":
                 nC = Tp // C
                 lat, sig = self.writer(x.view(B, nC, C, -1))
                 k = cfg.train_top_k if self.training else cfg.top_k
