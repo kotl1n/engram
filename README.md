@@ -49,9 +49,12 @@ Peak total GPU memory (weights, prefill buffers and state) is 2.6–2.8 GiB at a
   mode, the learned router scores 0.80 vs 0.80 on single-key retrieval and 0.55 vs 0.55 on
   collecting 4 values. With the right chunks re-read jointly, Engram matches or beats full
   attention on 4 of 5 tasks.
-- **From-scratch models (~65M).** Engram with re-reading matches full attention on text quality
-  (3.874 vs 3.876). At 16–32× the training length Engram stays stable (3.94–3.98), while the
-  transformer collapses (5.5–5.7).
+- **Trained from scratch (~150M, 1B tokens of PG19).** With a 1024-token exact window, Engram
+  matches a same-size transformer at the training length (validation 3.036 vs 3.029; next-token
+  accuracy 41.98% vs 41.95%; the two agree on the top-1 token 76% of the time). At 16× the training
+  length (64k) Engram holds 2.93 while the transformer collapses to 6.73, with ~40 MB of context
+  memory vs 2.3 GB. Training step: +11% at 4k, −18% at 16k. An earlier ~65M prototype showed the
+  same pattern (3.874 vs 3.876; 3.94–3.98 vs 5.5–5.7 at 16–32×).
 - **Runs in llama.cpp.** The patch with the Engram window and memory slots matches the PyTorch
   reference to within 0.001 NLL. With the window alone, without memory, CPU decoding at 16k is faster
   than stock llama.cpp: 65 vs 19 tokens/s. Re-reading is not in the engine yet.
@@ -200,7 +203,7 @@ python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
 
 1. Router on 512k–2M contexts and joint re-reading past ~700k.
 2. Scale to 1.5B–7B models.
-3. Engram trained from scratch at ~0.5–1B.
+3. Engram trained from scratch at ~0.5–1B, on mixed data (FineWeb), with retrieval tasks.
 4. Re-reading and SSD-backed K/V in llama.cpp (engine stage 3).
 
 ## Links
