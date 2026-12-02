@@ -31,9 +31,10 @@ class EngramConfig:
     reader_layers: int = 2   # глубина Reader (двунаправленный, ширина d_latent)
     route_lag: int = 1       # 1: запрос к памяти считается в конце чанка j-1
     window_chunks: int = 2   # точное окно: столько последних чанков (включая текущий); >2 требует attn_impl="flex"
-    attn_impl: str = "sdpa"
+    attn_impl: str = "sdpa"  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
     router_distill: float = 0.0  # вес KL(внимание-учитель || роутер) на обучении (mem_mode=kv)
-    mem_mode: str = "latent"  # "kv": верхние слои смотрят на точные K/V выбранных чанков (без RoPE), только flex  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
+    mem_mode: str = "latent"  # "kv": точные K/V чанков, выбранных роутером; "sel": выбор по q·(средний K чанка)
+                              # в каждом слое + сжатая ветка (как NSA); оба только с attn_impl="flex"
                              # 2: в конце j-2 -> загрузка с SSD полностью
                              #    перекрывается генерацией целого чанка
 
@@ -44,7 +45,7 @@ class EngramConfig:
         assert self.route_lag in (1, 2)
         assert self.reread_k <= self.top_k
         assert self.window_chunks >= 2
-        assert self.mem_mode in ("latent", "kv")
+        assert self.mem_mode in ("latent", "kv", "sel")
         assert self.mem_mode == "latent" or self.attn_impl == "flex", "mem_mode=kv реализован только в attn_impl=flex"
         assert self.window_chunks == 2 or self.attn_impl == "flex" or self.mode == "full", \
             "window_chunks > 2 реализовано только в attn_impl=flex"
