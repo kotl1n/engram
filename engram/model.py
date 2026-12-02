@@ -571,6 +571,12 @@ class EngramLM(nn.Module):
                 k = cfg.train_top_k if self.training else cfg.top_k
                 idx, bias = self.route_parallel(x, lat, sig, k)
                 g = idx.clamp_min(0)
+                if cfg.mem_mode == "kv" and getattr(self, "oracle_sel", None) is not None:
+                    # диагностика: выбор задан снаружи (sel [B,nC,nC]), смещение 0
+                    sel = self.oracle_sel
+                    mem = ("kv", _mem_block_mask(sel, C, Tp), torch.zeros(sel.shape, device=x.device))
+                    x = blk.forward_parallel(x, cos, sin, mem)
+                    continue
                 if cfg.mem_mode == "kv":                   # таблица выбора [B,nC,nC] и смещения роутера
                     ok = torch.isfinite(bias)
                     gi = torch.where(ok, g, nC)                # пустые выборы -> лишний столбец, потом отрезаем
