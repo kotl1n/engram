@@ -63,6 +63,7 @@ def main():
     ap.add_argument("--out", default="runs/run")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--n_layer", type=int, default=0, help="переопределить число слоёв пресета (выравнивание параметров)")
     ap.add_argument("--window_chunks", type=int, default=2, help="точное окно в чанках (>2 требует --attn flex)")
     ap.add_argument("--attn", default="sdpa", choices=["sdpa", "flex"], help="реализация локального внимания")
     ap.add_argument("--resume", action="store_true", help="продолжить с out/state.pt (модель, оптимизатор, шаг, генератор)")
@@ -80,6 +81,8 @@ def main():
     if a.reread_k: kw["reread_k"] = a.reread_k
     kw["attn_impl"] = a.attn
     kw["window_chunks"] = a.window_chunks
+    if a.n_layer:
+        kw["n_layer"] = a.n_layer
     vocab = a.vocab or (256 if a.task == "recall" else 50304)
     cfg = EngramConfig(vocab_size=vocab, mode=a.mode, route_lag=a.route_lag, **kw)
     init = torch.load(a.init, map_location="cpu") if a.init else None
