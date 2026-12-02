@@ -523,11 +523,34 @@ class EngramLM(nn.Module):
         has = valid.any(-1)  # [nC]
         logp = torch.log_softmax(torch.where(has[:, None], logit, torch.zeros_like(logit)), -1)
         logp = logp.masked_fill(~valid, NEG_INF)
+        self._route_logp, self._route_valid = logp, valid
         kk = min(k, nC)
         val, idx = logp.topk(kk, dim=-1)
         return idx, val
 
     # ---------------------------------------------------------- parallel fwd
+    @torch.no_grad()
+    def _teacher_chunks(self, blk, x, nC):
+        """Учитель для роутера: куда смотрело бы полное внимание первого слоя памяти (q,k без RoPE, как в
+        памяти) среди токенов чанков вне окна. -> A [B,nC,nC]: доля массы внимания запросов чанка j на чанк i
+        (среднее по токенам и головам), строки без кандидатов — нули."""
+        cfg = self.cfg
+        C, W = cfg.chunk, cfg.window_chunks
+        B, T, _ = x.shape
+        a = blk.attn
+        q, k, _ = a.qkv(blk.ln1(x)).chunk(3, -1)
+        q, k = a.split(q), a.split(k)                                  # [B,H,T,dh]
+        tq = torch.arange(T, device=x.device) // C
+        cand = tq[None, :] <= tq[:, None] - W                          # [T(q),T(k)]
+        out = []
+        for b in range(B):
+            s = (q[b] @ k[b].transpose(-1, -2)).float() / math.sqrt(a.dh)   # [H,T,T]
+            s = s.masked_fill(~cand, NEG_INF)
+            p = torch.softmax(s, -1).nan_to_num(0.0)                    # строки без кандидатов -> 0
+            p = p.view(a.H, nC, C, nC, C).sum(-1).mean((0, 2))          # [nC(q), nC(k)]
+            out.append(p)
+        return torch.stack(out)
+
     def forward(self, tokens, targets=None, return_aux=False):
         cfg = self.cfg
         B, T = tokens.shape
@@ -557,6 +580,12 @@ class EngramLM(nn.Module):
                     biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
                     mem = ("kv", _mem_block_mask(sel, C, Tp), biasT)
                     aux = dict(idx=idx, bias=bias)
+                    if self.training and cfg.router_distill > 0 and targets is not None:
+                        A = self._teacher_chunks(blk, x, nC)                 # [B,nC,nC]
+                        lp = self._route_logp.clamp_min(-1e4)
+                        rows = self._route_valid.any(-1)[None].expand(B, -1)   # [B,nC]
+                        kl = (A * (torch.log(A.clamp_min(1e-9)) - lp)).masked_fill(A <= 0, 0.0).sum(-1)
+                        aux["router_kl"] = kl[rows].mean() if rows.any() else kl.sum() * 0
                     x = blk.forward_parallel(x, cos, sin, mem)
                     continue
                 mem = (lat, g, bias)                       # выбор — в слоях, после проекции K/V
@@ -573,6 +602,8 @@ class EngramLM(nn.Module):
         loss = None
         if targets is not None:
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1), ignore_index=-100)
+            if "router_kl" in aux:
+                loss = loss + cfg.router_distill * aux["router_kl"]
         if return_aux:
             return logits, loss, aux
         return logits, loss

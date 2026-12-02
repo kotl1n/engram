@@ -32,6 +32,7 @@ class EngramConfig:
     route_lag: int = 1       # 1: запрос к памяти считается в конце чанка j-1
     window_chunks: int = 2   # точное окно: столько последних чанков (включая текущий); >2 требует attn_impl="flex"
     attn_impl: str = "sdpa"
+    router_distill: float = 0.0  # вес KL(внимание-учитель || роутер) на обучении (mem_mode=kv)
     mem_mode: str = "latent"  # "kv": верхние слои смотрят на точные K/V выбранных чанков (без RoPE), только flex  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
                              # 2: в конце j-2 -> загрузка с SSD полностью
                              #    перекрывается генерацией целого чанка
