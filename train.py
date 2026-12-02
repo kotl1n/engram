@@ -65,6 +65,7 @@ def main():
     ap.add_argument("--threads", type=int, default=0)
     ap.add_argument("--n_layer", type=int, default=0, help="переопределить число слоёв пресета (выравнивание параметров)")
     ap.add_argument("--window_chunks", type=int, default=2, help="точное окно в чанках (>2 требует --attn flex)")
+    ap.add_argument("--sel_gate", action="store_true", help="sel: сжатая ветка с гейтом (как NSA)")
     ap.add_argument("--router_distill", type=float, default=0.0, help="вес KL(внимание-учитель || роутер), mem_mode=kv")
     ap.add_argument("--mem_mode", default="latent", choices=["latent", "kv", "sel"], help="kv: точное перечитывание по роутеру; sel: выбор по q·mean(K) в каждом слое + сжатая ветка")
     ap.add_argument("--attn", default="sdpa", choices=["sdpa", "flex"], help="реализация локального внимания")
@@ -85,6 +86,7 @@ def main():
     kw["window_chunks"] = a.window_chunks
     kw["mem_mode"] = a.mem_mode
     kw["router_distill"] = a.router_distill
+    kw["sel_gate"] = a.sel_gate
     if a.n_layer:
         kw["n_layer"] = a.n_layer
     vocab = a.vocab or (256 if a.task == "recall" else 50304)
