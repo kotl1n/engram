@@ -125,6 +125,8 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
         self.out = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.reads_memory = reads_memory
+        if reads_memory and cfg.mem_mode == "sel" and cfg.sel_gate:
+            self.cmp_gate = nn.Linear(cfg.d_model, cfg.n_head)      # гейт сжатой ветки по головам
         if reads_memory and cfg.mem_mode == "latent":
             # энграмма общая для всех слоёв; каждый слой разворачивает её сам
             self.mem_kv = nn.Linear(cfg.d_latent, 2 * cfg.d_model, bias=False)
@@ -174,7 +176,7 @@ class Attention(nn.Module):
         scale = 1.0 / math.sqrt(self.dh)
         if cfg.attn_impl == "flex":
             if cfg.mem_mode == "sel":
-                return self._forward_sel(q, k, q_r, k_r, v, B, T, D, C, nC, scale)
+                return self._forward_sel(q, k, q_r, k_r, v, B, T, D, C, nC, scale, x)
             if cfg.mem_mode == "kv":
                 return self._forward_flex_kv(q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale)
             return self._forward_flex(q, q_r, k_r, v, mem, B, T, D, C, nC, scale)
@@ -240,7 +242,7 @@ class Attention(nn.Module):
             b = torch.cat([b, mem[5].repeat_interleave(C, dim=-1)], -1)
         return km, vm, b
 
-    def _forward_sel(self, q, k, q_r, k_r, v, B, T, D, C, nC, scale):
+    def _forward_sel(self, q, k, q_r, k_r, v, B, T, D, C, nC, scale, x=None):
         """mem_mode=sel: окно (RoPE) + точные K/V top-k чанков, выбранных по q·mean(K чанка) (сумма по
         головам, свой выбор у каждого токена и слоя) + сжатая ветка (средние K/V всех чанков вне окна).
         Три части — один softmax (слияние по logsumexp). Через сжатую ветку оценки выбора учатся от LM-loss."""
@@ -275,6 +277,13 @@ class Attention(nn.Module):
         neg = torch.full_like(lse1, -1e30)
         lse2 = torch.where(torch.isfinite(lse2), lse2, neg)
         lse3 = torch.where(ok3, lse3, neg)
+        if cfg.sel_gate:
+            # окно + выбранные чанки — один softmax; сжатая ветка — свой softmax, добавляется с гейтом
+            lse = torch.logaddexp(lse1, lse2)
+            y = y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+            gt = torch.sigmoid(self.cmp_gate(x).float()).transpose(1, 2)[..., None]       # [B,H,T,1]
+            y = (y + gt * ok3[..., None] * y3.float()).to(y1.dtype)
+            return self.out(y.transpose(1, 2).reshape(B, T, D))
         lse = torch.logsumexp(torch.stack([lse1, lse2, lse3]), 0)
         y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
              + y3.float() * torch.exp(lse3 - lse)[..., None]).to(y1.dtype)
@@ -548,6 +557,8 @@ class EngramLM(nn.Module):
     def _init(m):
         if isinstance(m, nn.Linear):
             nn.init.normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.constant_(m.bias, -2.0)      # единственный Linear с bias — гейт сжатой ветки: старт ~0,12
         elif isinstance(m, nn.Embedding):
             nn.init.normal_(m.weight, std=0.02)
 

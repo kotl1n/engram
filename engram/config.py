@@ -32,6 +32,7 @@ class EngramConfig:
     route_lag: int = 1       # 1: запрос к памяти считается в конце чанка j-1
     window_chunks: int = 2   # точное окно: столько последних чанков (включая текущий); >2 требует attn_impl="flex"
     attn_impl: str = "sdpa"  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
+    sel_gate: bool = False   # sel: сжатая ветка — отдельный softmax с гейтом sigmoid(Wx) по головам (как NSA)
     router_distill: float = 0.0  # вес KL(внимание-учитель || роутер) на обучении (mem_mode=kv)
     mem_mode: str = "latent"  # "kv": точные K/V чанков, выбранных роутером; "sel": выбор по q·(средний K чанка)
                               # в каждом слое + сжатая ветка (как NSA); оба только с attn_impl="flex"
