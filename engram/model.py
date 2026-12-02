@@ -281,6 +281,8 @@ class Attention(nn.Module):
         q, k, v = self.split(q), self.split(k), self.split(v)
         q_r, k_r = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         scale = 1.0 / math.sqrt(self.dh)
+        if cfg.mem_mode == "kv" and self.reads_memory:   # K без RoPE текущего чанка -> в память при закрытии
+            cache["kraw_cur"] = k if cache.get("kraw_cur") is None else torch.cat([cache["kraw_cur"], k], 2)
 
         if cfg.mode == "full":
             # Честный бейзлайн: предвыделенный KV-кэш (рост удвоением), запись на место,

@@ -33,6 +33,7 @@ class EngramState:
                                      capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32,
                                      chunk=cfg.chunk if cfg.reread_k > 0 else 0)
         self.t_wait = 0.0
+        self.kvmem = [[] for _ in model.blocks]   # mem_mode=kv: K (без RoPE) и V закрытых чанков по слоям
 
     # ---------------------------------------------------------------- memory
     def vram_state_bytes(self):
@@ -62,6 +63,21 @@ def _begin_chunk(st: EngramState, j):
     cfg, model = st.cfg, st.model
     st.cur_mem = None
     if cfg.mode != "engram" or j not in st.pending:
+        return
+    if cfg.mem_mode == "kv":     # точные K/V выбранных чанков из хранилища по слоям
+        idx, bias = st.pending.pop(j)
+        C = cfg.chunk
+        bb = bias.repeat_interleave(C, dim=-1)
+        sel = idx[0].tolist()
+        mem = []
+        for li, blk in enumerate(model.blocks):
+            if blk.attn.reads_memory:
+                km = torch.cat([st.kvmem[li][i][0] for i in sel], 2)
+                vm = torch.cat([st.kvmem[li][i][1] for i in sel], 2)
+                mem.append((km, vm, bb))
+            else:
+                mem.append(None)
+        st.cur_mem = mem
         return
     fut, bias = st.pending.pop(j)
     import time
@@ -98,10 +114,12 @@ def _begin_chunk(st: EngramState, j):
 @torch.no_grad()
 def _end_chunk(st: EngramState, c):
     cfg, model = st.cfg, st.model
-    for cache in st.caches:
+    for li, cache in enumerate(st.caches):
         if cfg.mode == "full":
             continue
         kc, vc = cache.pop("k_cur"), cache.pop("v_cur")
+        if "kraw_cur" in cache:
+            st.kvmem[li].append((cache.pop("kraw_cur"), vc))
         keep = (cfg.window_chunks - 1) * cfg.chunk          # предыдущие чанки окна
         if cache.get("k_prev") is not None and keep > cfg.chunk:
             kc = torch.cat([cache["k_prev"], kc], 2)[:, :, -keep:]
@@ -126,6 +144,10 @@ def _end_chunk(st: EngramState, c):
     logp = torch.log_softmax(logit, -1)
     k = min(cfg.top_k, n_cand)
     val, idx = logp.topk(k, -1)
+    if cfg.mem_mode == "kv":
+        assert idx.shape[0] == 1, "mem_mode=kv: инференс пока для B=1"
+        st.pending[j] = (idx, val)
+        return
     st.pending[j] = (st.store.fetch_async(idx, min(cfg.reread_k, k)), val)
 
 
