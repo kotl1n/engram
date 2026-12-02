@@ -21,7 +21,7 @@ def load(path, dev):
     m = EngramLM(EngramConfig(**sd["cfg"]))
     m.load_state_dict({k: v.float() for k, v in sd["model"].items()})
     m = m.to(dev).eval()
-    return m, torch.compile(m)
+    return m, m      # последовательности короткие (256): без компиляции (у flex на коротких T падал автотюнинг)
 
 
 def tasks(n, seed):
