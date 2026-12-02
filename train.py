@@ -191,6 +191,8 @@ def main():
                 for f in ("state.pt", "log.jsonl", "config.json"):
                     api.upload_file(path_or_fileobj=os.path.join(a.out, f), path_in_repo=f"{os.path.basename(a.out)}/{f}",
                                     repo_id=a.hf_repo, commit_message=f"step {it}")
+                # каждая версия state.pt (~2 ГБ) остаётся в истории и съедает лимит приватного хранилища HF
+                api.super_squash_history(a.hf_repo, commit_message=f"{os.path.basename(a.out)} step {it}")
             except Exception as e:      # сеть/HF не должны останавливать обучение
                 print("hf upload failed:", e, flush=True)
 
