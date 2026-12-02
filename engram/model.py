@@ -46,19 +46,24 @@ def _local_block_mask(T, C, device, W=2):
     return _flex_cache[key]
 
 
-def _flex_mem_kv(q, k, v, C, scale, sel, bias):
-    """Точное перечитывание: запрос чанка j смотрит на все токены чанков i, где sel[b,j,i]; к оценке
-    добавляется bias[b,j,i] (log p роутера, через него идёт градиент в роутер). -> y, lse."""
-    from torch.nn.attention.flex_attention import flex_attention, create_block_mask
-    B, H, T, _ = q.shape
+def _mem_block_mask(sel, C, T):
+    """Блочная маска памяти по таблице выбора sel [B,nC,nC] (одна на проход, общая для всех слоёв)."""
+    from torch.nn.attention.flex_attention import create_block_mask
 
     def mask_mod(b, h, qi, kv):
         return sel[b, qi // C, kv // C]
 
+    return create_block_mask(mask_mod, sel.shape[0], None, T, T, device=sel.device)
+
+
+def _flex_mem_kv(q, k, v, C, scale, bm, bias):
+    """Точное перечитывание: запрос чанка j смотрит на все токены выбранных чанков (маска bm); к оценке
+    добавляется bias[b,j,i] (log p роутера, через него идёт градиент в роутер). -> y, lse."""
+    from torch.nn.attention.flex_attention import flex_attention
+
     def score_mod(score, b, h, qi, kv):
         return score + bias[b, qi // C, kv // C]
 
-    bm = create_block_mask(mask_mod, B, None, T, T, device=q.device)
     return flex_attention(q, k, v, score_mod=score_mod, block_mask=bm, scale=scale, return_lse=True)
 
 
@@ -229,8 +234,8 @@ class Attention(nn.Module):
         y1, lse1 = _flex_local(q_r, k_r, v, C, scale, self.cfg.window_chunks)
         if not (self.reads_memory and mem is not None):
             return self.out(y1.transpose(1, 2).reshape(B, T, D))
-        _, sel, biasT = mem
-        y2, lse2 = _flex_mem_kv(q, k, v, C, scale, sel, biasT)
+        _, bm, biasT = mem
+        y2, lse2 = _flex_mem_kv(q, k, v, C, scale, bm, biasT)
         lse1, lse2 = lse1.float(), lse2.float()
         lse2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, -1e30))   # строки без памяти
         lse = torch.logaddexp(lse1, lse2)
@@ -548,7 +553,7 @@ class EngramLM(nn.Module):
                     sel = sel.scatter(2, gi, ok)[..., :nC].contiguous()
                     biasT = torch.zeros(B, nC, nC + 1, dtype=torch.float32, device=x.device)
                     biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
-                    mem = ("kv", sel, biasT)
+                    mem = ("kv", _mem_block_mask(sel, C, Tp), biasT)
                     aux = dict(idx=idx, bias=bias)
                     x = blk.forward_parallel(x, cos, sin, mem)
                     continue
