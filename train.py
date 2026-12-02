@@ -194,6 +194,11 @@ def main():
             except Exception as e:      # сеть/HF не должны останавливать обучение
                 print("hf upload failed:", e, flush=True)
 
+    if a.hf_repo:     # проверить загрузку сразу: молча упавшая загрузка = потерянный прогон при обрыве сессии
+        from huggingface_hub import HfApi
+        HfApi().upload_file(path_or_fileobj=os.path.join(a.out, "config.json"),
+                            path_in_repo=f"{os.path.basename(a.out)}/config.json", repo_id=a.hf_repo, commit_message="start")
+        print("hf upload ok", flush=True)
     log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
     for it in range(start, a.steps + 1):
