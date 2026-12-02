@@ -45,6 +45,8 @@ def main():
         m = EngramLM(EngramConfig(**ck["cfg"])).to(a.device)
         m.load_state_dict(ck["model"])
         m = m.to(torch.bfloat16 if a.device == "cuda" else torch.float32).eval()
+        if m.cfg.attn_impl == "flex" and a.device == "cuda":   # flex без компиляции материализует T×T (OOM на 32k)
+            m.forward = torch.compile(m.forward, dynamic=False)
         name = ck["cfg"]["mode"] + ("+reread" if ck["cfg"].get("reread_k", 0) and ck["cfg"]["mode"] == "engram" else "")
         models[name] = m
     out = open(a.out, "a") if a.out else None
