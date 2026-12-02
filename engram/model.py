@@ -46,6 +46,22 @@ def _local_block_mask(T, C, device, W=2):
     return _flex_cache[key]
 
 
+def _flex_mem_kv(q, k, v, C, scale, sel, bias):
+    """Точное перечитывание: запрос чанка j смотрит на все токены чанков i, где sel[b,j,i]; к оценке
+    добавляется bias[b,j,i] (log p роутера, через него идёт градиент в роутер). -> y, lse."""
+    from torch.nn.attention.flex_attention import flex_attention, create_block_mask
+    B, H, T, _ = q.shape
+
+    def mask_mod(b, h, qi, kv):
+        return sel[b, qi // C, kv // C]
+
+    def score_mod(score, b, h, qi, kv):
+        return score + bias[b, qi // C, kv // C]
+
+    bm = create_block_mask(mask_mod, B, None, T, T, device=q.device)
+    return flex_attention(q, k, v, score_mod=score_mod, block_mask=bm, scale=scale, return_lse=True)
+
+
 def _flex_local(q, k, v, C, scale, W=2):
     from torch.nn.attention.flex_attention import flex_attention
     bm = _local_block_mask(q.shape[2], C, q.device, W)
@@ -94,7 +110,7 @@ class Attention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=False)
         self.out = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
         self.reads_memory = reads_memory
-        if reads_memory:
+        if reads_memory and cfg.mem_mode == "latent":
             # энграмма общая для всех слоёв; каждый слой разворачивает её сам
             self.mem_kv = nn.Linear(cfg.d_latent, 2 * cfg.d_model, bias=False)
             if cfg.reread_k > 0:
@@ -142,6 +158,8 @@ class Attention(nn.Module):
 
         scale = 1.0 / math.sqrt(self.dh)
         if cfg.attn_impl == "flex":
+            if cfg.mem_mode == "kv":
+                return self._forward_flex_kv(q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale)
             return self._forward_flex(q, q_r, k_r, v, mem, B, T, D, C, nC, scale)
         lm = local_mask(nC, C, x.device, q.dtype)  # [nC,C,2C]
 
@@ -204,6 +222,21 @@ class Attention(nn.Module):
             km, vm = torch.cat([km, kt], -2), torch.cat([vm, vt], -2)
             b = torch.cat([b, mem[5].repeat_interleave(C, dim=-1)], -1)
         return km, vm, b
+
+    def _forward_flex_kv(self, q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale):
+        """mem_mode=kv: окно (RoPE) + точные K/V выбранных чанков того же слоя (без RoPE, не зависит от
+        длины), слияние по logsumexp."""
+        y1, lse1 = _flex_local(q_r, k_r, v, C, scale, self.cfg.window_chunks)
+        if not (self.reads_memory and mem is not None):
+            return self.out(y1.transpose(1, 2).reshape(B, T, D))
+        _, sel, biasT = mem
+        y2, lse2 = _flex_mem_kv(q, k, v, C, scale, sel, biasT)
+        lse1, lse2 = lse1.float(), lse2.float()
+        lse2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, -1e30))   # строки без памяти
+        lse = torch.logaddexp(lse1, lse2)
+        w1, w2 = torch.exp(lse1 - lse)[..., None], torch.exp(lse2 - lse)[..., None]
+        y = (y1.float() * w1 + y2.float() * w2).to(y1.dtype)
+        return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     def _forward_flex(self, q, q_r, k_r, v, mem, B, T, D, C, nC, scale):
         """То же внимание, что в forward_parallel, но без float-маски и удвоенной головы:
@@ -508,6 +541,17 @@ class EngramLM(nn.Module):
                 k = cfg.train_top_k if self.training else cfg.top_k
                 idx, bias = self.route_parallel(x, lat, sig, k)
                 g = idx.clamp_min(0)
+                if cfg.mem_mode == "kv":                   # таблица выбора [B,nC,nC] и смещения роутера
+                    ok = torch.isfinite(bias)
+                    gi = torch.where(ok, g, nC)                # пустые выборы -> лишний столбец, потом отрезаем
+                    sel = torch.zeros(B, nC, nC + 1, dtype=torch.bool, device=x.device)
+                    sel = sel.scatter(2, gi, ok)[..., :nC].contiguous()
+                    biasT = torch.zeros(B, nC, nC + 1, dtype=torch.float32, device=x.device)
+                    biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
+                    mem = ("kv", sel, biasT)
+                    aux = dict(idx=idx, bias=bias)
+                    x = blk.forward_parallel(x, cos, sin, mem)
+                    continue
                 mem = (lat, g, bias)                       # выбор — в слоях, после проекции K/V
                 R = min(cfg.reread_k, g.shape[-1])
                 if R > 0:
