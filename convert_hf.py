@@ -25,13 +25,14 @@ from torch.utils.checkpoint import checkpoint
 
 from engram.qwen import NEG, QwenEngram, QwenEngramState, qwen_step, qwen_generate
 
-ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every", "mem_bias")
+ENGRAM_KEYS = ("chunk", "sinks", "slots", "write_layer", "top_k", "reread_k", "route_every", "mem_bias", "window_chunks")
 
 
 def load(a, train=False):
     kw = {k: getattr(a, k) for k in ENGRAM_KEYS if getattr(a, k, None) is not None}
     if getattr(a, "adapter", None):
-        cfg = json.load(open(os.path.join(a.adapter, "engram_config.json")))
+        with open(os.path.join(a.adapter, "engram_config.json")) as f:
+            cfg = json.load(f)
         kw = {**{k: cfg[k] for k in ENGRAM_KEYS if k in cfg}, **kw}
     m = QwenEngram.from_pretrained(a.model, dtype=torch.bfloat16, **kw).to(a.device)
     if getattr(a, "adapter", None):
@@ -39,35 +40,69 @@ def load(a, train=False):
     return m.train(train)
 
 
-def add_engram_args(ap):
+def add_engram_args(ap, with_window=True):
     ap.add_argument("--chunk", type=int); ap.add_argument("--sinks", type=int)
     ap.add_argument("--slots", type=int); ap.add_argument("--write_layer", type=int)
     ap.add_argument("--top_k", type=int); ap.add_argument("--reread_k", type=int)
     ap.add_argument("--mem_bias", choices=["logp", "renorm", "zero"], help="смещение внимания на выбранную память")
     ap.add_argument("--route_every", type=int, help="перевыбор памяти каждые N токенов (по умолчанию раз в чанк)")
+    if with_window:
+        ap.add_argument("--window_chunks", type=int, help="число чанков в точном локальном окне")
 
 
 # --------------------------------------------------------------------------- prepare
+def _resolve_eos_id(model_dir, tok):
+    eos = tok.token_to_id("<|endoftext|>")
+    if eos is not None:
+        return eos
+    tcfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    if os.path.exists(tcfg_path):
+        with open(tcfg_path) as f:
+            tcfg = json.load(f)
+        et = tcfg.get("eos_token")
+        if isinstance(et, dict):
+            et = et.get("content")
+        if isinstance(et, str):
+            eos = tok.token_to_id(et)
+            if eos is not None:
+                return eos
+    cfg_path = os.path.join(model_dir, "config.json")
+    if os.path.exists(cfg_path):
+        with open(cfg_path) as f:
+            cfg = json.load(f)
+        eid = cfg.get("eos_token_id")
+        if isinstance(eid, list) and eid:
+            eid = eid[0]
+        if isinstance(eid, int):
+            return eid
+    raise ValueError(f"Could not determine EOS token ID for tokenizer in {model_dir}")
+
+
 def cmd_prepare(a):
     from tokenizers import Tokenizer
     from datasets import load_dataset
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     src = {"pg19": ("emozilla/pg19", None, "text", "train", "validation")}[a.dataset]
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    eos = tok.token_to_id("<|endoftext|>")
+    eos = _resolve_eos_id(a.model, tok)
     for split, lim, suf in ((src[3], a.max_tokens, "train"), (src[4], a.val_tokens, "val")):
         ds = load_dataset(src[0], src[1], split=split, streaming=True)
         n, buf = 0, []
-        with open(f"{a.out}_{suf}.bin", "wb") as f:
-            for ex in ds:
-                ids = tok.encode(ex[src[2]]).ids + [eos]
-                buf.extend(ids); n += len(ids)
-                if len(buf) > 1 << 22:
-                    np.asarray(buf, np.uint32).tofile(f); buf = []
-                if n >= lim:
-                    break
-            np.asarray(buf, np.uint32).tofile(f)
-        print(f"{a.out}_{suf}.bin: {n/1e6:.1f}M tokens", flush=True)
+        out_path = f"{a.out}_{suf}.bin"
+        tmp_path = out_path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            if lim > 0:
+                for ex in ds:
+                    ids = tok.encode(ex[src[2]], add_special_tokens=False).ids + [eos]
+                    buf.extend(ids); n += len(ids)
+                    if len(buf) > 1 << 22:
+                        np.asarray(buf, np.uint32).tofile(f); buf = []
+                    if n >= lim:
+                        break
+            if buf:
+                np.asarray(buf, np.uint32).tofile(f)
+        os.replace(tmp_path, out_path)
+        print(f"{out_path}: {n/1e6:.1f}M tokens", flush=True)
 
 
 def batches(path, B, T, seed):
@@ -79,10 +114,10 @@ def batches(path, B, T, seed):
 
 
 # --------------------------------------------------------------------------- distill
-def kl_slice(hs, ht, W):
+def kl_slice(hs, ht, proj):
     """KL(teacher || student) по куску позиций; логиты считаются тут, чтобы не держать [T, V]."""
-    ls = (hs @ W.T).float().log_softmax(-1)
-    lt = (ht @ W.T).float().log_softmax(-1)
+    ls = proj(hs).float().log_softmax(-1)
+    lt = proj(ht).float().log_softmax(-1)
     return (lt.exp() * (lt - ls)).sum(-1).sum()
 
 
@@ -90,6 +125,8 @@ def cmd_distill(a):
     torch.manual_seed(a.seed)
     m = load(a, train=True)
     c = m.c
+    start = c.window_chunks * c.chunk  # раньше этих позиций engram == исходная модель
+    assert a.seq > start, f"seq ({a.seq}) must exceed window_chunks*chunk ({start})"
     params = m.new_parameters()
     print(f"base params {sum(p.numel() for p in m.base_parameters())/1e6:.1f}M (заморожены), "
           f"trainable {sum(p.numel() for p in params)/1e6:.2f}M", flush=True)
@@ -98,34 +135,34 @@ def cmd_distill(a):
         {"params": list(m.adapters.parameters()), "lr": a.lr * a.adapter_lr_mult, "weight_decay": 0.0},
     ], betas=(0.9, 0.95), weight_decay=0.0)
     os.makedirs(a.out, exist_ok=True)
-    json.dump({k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model}, open(os.path.join(a.out, "engram_config.json"), "w"), indent=1)
-    W = m.embed_tokens.weight
-    start = 2 * c.chunk  # раньше этих позиций engram == исходная модель
+    with open(os.path.join(a.out, "engram_config.json"), "w") as f:
+        json.dump({k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model}, f, indent=1)
     it_data = batches(a.data, a.bs, a.seq, a.seed)
-    log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
-    for it in range(1, a.steps + 1):
-        lr_scale = min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
-        for gp, base in zip(opt.param_groups, (a.lr, a.lr * a.adapter_lr_mult)):
-            gp["lr"] = base * lr_scale
-        x = next(it_data)[:, :-1].to(a.device)
-        with torch.no_grad():
-            ht, _ = m.forward_plain(x, return_hidden=True)
-        hs = m(x, return_hidden=True, checkpoint=True)
-        n = (a.seq - start) * a.bs
-        loss_tot = 0.0
-        for s0 in range(start, a.seq, a.kl_slice):
-            sl = slice(s0, min(a.seq, s0 + a.kl_slice))
-            l = checkpoint(kl_slice, hs[:, sl], ht[:, sl], W, use_reentrant=False) / n
-            loss_tot += l
-        loss_tot.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step(); opt.zero_grad(set_to_none=True)
-        if it % 10 == 0:
-            rec = dict(it=it, kl=loss_tot.item(), s_per_it=round((time.time() - t0) / it, 2))
-            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
-        if it % a.save_every == 0 or it == a.steps:
-            m.save_engram(a.out)
+    warmup = max(1, a.warmup)
+    with open(os.path.join(a.out, "log.jsonl"), "a") as log:
+        for it in range(1, a.steps + 1):
+            lr_scale = min(1.0, it / warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
+            for gp, base in zip(opt.param_groups, (a.lr, a.lr * a.adapter_lr_mult)):
+                gp["lr"] = base * lr_scale
+            x = next(it_data)[:, :-1].to(a.device)
+            with torch.no_grad():
+                ht, _ = m.forward_plain(x, return_hidden=True)
+            hs = m(x, return_hidden=True, checkpoint=True)
+            n = (a.seq - start) * a.bs
+            loss_tot = 0.0
+            for s0 in range(start, a.seq, a.kl_slice):
+                sl = slice(s0, min(a.seq, s0 + a.kl_slice))
+                l = checkpoint(kl_slice, hs[:, sl], ht[:, sl], m.project, use_reentrant=False) / n
+                loss_tot += l
+            loss_tot.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+            if it % 10 == 0:
+                rec = dict(it=it, kl=loss_tot.item(), s_per_it=round((time.time() - t0) / it, 2))
+                print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+            if it % a.save_every == 0 or it == a.steps:
+                m.save_engram(a.out)
     m.save_engram(a.out)
 
 
@@ -135,6 +172,7 @@ def cmd_distill_router(a):
     torch.manual_seed(a.seed)
     m = load(a)
     c = m.c
+    assert a.seq > c.window_chunks * c.chunk, f"seq ({a.seq}) must exceed window_chunks*chunk ({c.window_chunks * c.chunk})"
     for p in m.parameters():
         p.requires_grad_(False)
     params = list(m.router.parameters())
@@ -144,37 +182,46 @@ def cmd_distill_router(a):
     layers = list(range(c.write_layer, c.num_hidden_layers, a.layer_stride))
     print(f"router params {sum(p.numel() for p in params)/1e6:.2f}M; teacher layers {layers}; route_every {c.route_every or c.chunk}", flush=True)
     os.makedirs(a.out, exist_ok=True)
-    src_cfg = json.load(open(os.path.join(a.adapter, "engram_config.json"))) if a.adapter else {}
-    json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "teacher-attention"},
-              open(os.path.join(a.out, "engram_config.json"), "w"), indent=1)
+    if a.adapter:
+        with open(os.path.join(a.adapter, "engram_config.json")) as f:
+            src_cfg = json.load(f)
+    else:
+        src_cfg = {}
+    with open(os.path.join(a.out, "engram_config.json"), "w") as f:
+        json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "teacher-attention"}, f, indent=1)
     it_data = batches(a.data, a.bs, a.seq, a.seed + 1)
-    log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
-    for it in range(1, a.steps + 1):
-        for gp in opt.param_groups:
-            gp["lr"] = a.lr * min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
-        x = next(it_data)[:, :-1].to(a.device)
-        mass = m.teacher_chunk_attention(x, layers)          # [B,G,nC]
-        logp, valid = m.router_blocks(x)
-        tgt = mass * valid
-        tot = tgt.sum(-1, keepdim=True)
-        rows = (tot[..., 0] > 1e-6) & valid.any(-1)[None]
-        p = tgt / tot.clamp_min(1e-12)
-        kl = (p * (torch.log(p.clamp_min(1e-12)) - logp.masked_fill(~valid, 0))).masked_fill(~valid, 0).sum(-1)
-        loss = kl[rows].mean()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step(); opt.zero_grad(set_to_none=True)
-        if it % 10 == 0:
-            with torch.no_grad():
-                k = c.top_k
-                got = torch.gather(p, -1, logp.topk(k, -1).indices).sum(-1)
-                best = p.topk(k, -1).values.sum(-1)
-                cap = (got[rows] / best[rows].clamp_min(1e-12)).mean().item()
-                top1 = (logp.argmax(-1) == p.argmax(-1))[rows].float().mean().item()
-            rec = dict(it=it, kl=round(loss.item(), 4), captured_vs_oracle_topk=round(cap, 4), top1_agree=round(top1, 4),
-                       s_per_it=round((time.time() - t0) / it, 2))
-            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+    warmup = max(1, a.warmup)
+    with open(os.path.join(a.out, "log.jsonl"), "a") as log:
+        for it in range(1, a.steps + 1):
+            for gp in opt.param_groups:
+                gp["lr"] = a.lr * min(1.0, it / warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
+            x = next(it_data)[:, :-1].to(a.device)
+            mass = m.teacher_chunk_attention(x, layers)          # [B,G,nC]
+            logp, valid = m.router_blocks(x)
+            tgt = mass * valid
+            tot = tgt.sum(-1, keepdim=True)
+            rows = (tot[..., 0] > 1e-6) & valid.any(-1)[None]
+            if not bool(rows.any()):
+                continue
+            p = tgt / tot.clamp_min(1e-12)
+            kl = (p * (torch.log(p.clamp_min(1e-12)) - logp.masked_fill(~valid, 0))).masked_fill(~valid, 0).sum(-1)
+            loss = kl[rows].mean()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+            if it % 10 == 0:
+                with torch.no_grad():
+                    k = c.top_k
+                    got = torch.gather(p, -1, logp.topk(k, -1).indices).sum(-1)
+                    best = p.topk(k, -1).values.sum(-1)
+                    cap = (got[rows] / best[rows].clamp_min(1e-12)).mean().item()
+                    top1 = (logp.argmax(-1) == p.argmax(-1))[rows].float().mean().item()
+                rec = dict(it=it, kl=round(loss.item(), 4), captured_vs_oracle_topk=round(cap, 4), top1_agree=round(top1, 4),
+                           s_per_it=round((time.time() - t0) / it, 2))
+                print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+            if a.save_every and it % a.save_every == 0:
+                m.save_engram(a.out)
     m.save_engram(a.out)
 
 
@@ -235,6 +282,7 @@ def cmd_grpo(a):
     torch.manual_seed(a.seed)
     m = load(a)
     c = m.c
+    assert a.seq > c.window_chunks * c.chunk, f"seq ({a.seq}) must exceed window_chunks*chunk ({c.window_chunks * c.chunk})"
     for p in m.parameters():
         p.requires_grad_(False)
     params = list(m.router.parameters())
@@ -245,9 +293,13 @@ def cmd_grpo(a):
     print(f"router params {sum(p.numel() for p in params)/1e6:.2f}M; group {a.group}; route_every {Rb}; "
           f"retrieval frac {a.pk_frac} {a.pk_tasks}; reread_k {c.reread_k}; no_slots {a.no_slots}", flush=True)
     os.makedirs(a.out, exist_ok=True)
-    src_cfg = json.load(open(os.path.join(a.adapter, "engram_config.json"))) if a.adapter else {}
-    json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "grpo"},
-              open(os.path.join(a.out, "engram_config.json"), "w"), indent=1)
+    if a.adapter:
+        with open(os.path.join(a.adapter, "engram_config.json")) as f:
+            src_cfg = json.load(f)
+    else:
+        src_cfg = {}
+    with open(os.path.join(a.out, "engram_config.json"), "w") as f:
+        json.dump(src_cfg | {k: getattr(c, k) for k in ENGRAM_KEYS} | {"base_model": a.model, "router_from": "grpo"}, f, indent=1)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
     gen = np.random.default_rng(a.seed + 2)
@@ -255,60 +307,60 @@ def cmd_grpo(a):
     m.no_slots = a.no_slots
     from ruler_eval import Builder, task as ruler_task
     ruler_builder = Builder(tok, data, gen)
-    W = m.embed_tokens.weight
-    log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
     acc = {}
-    for it in range(1, a.steps + 1):
-        for gp in opt.param_groups:
-            gp["lr"] = a.lr * min(1, it / a.warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
-        w = torch.ones(a.seq, device=a.device)
-        is_pk = gen.random() < a.pk_frac
-        if is_pk:
-            tname = a.pk_tasks[int(gen.integers(0, len(a.pk_tasks)))]
-            if tname == "passkey":
-                seq, apos = passkey_seq(tok, data, a.seq, gen)
-            else:   # задачи из ruler_eval на обучающих книгах (другой генератор, чем в оценке)
-                sq, a0, spans, _ = ruler_task(tname, ruler_builder, a.seq + 1, gen)
-                seq, apos = torch.tensor(sq), list(range(a0 - 1, a0 - 1 + spans[-1][1]))
-            seq = seq[None]
-            w[apos] += a.pk_weight
-        else:
-            seq = next(it_data)
-        x, y = seq[:, :-1].to(a.device), seq[0, 1:].to(a.device)
-        store = {}
-        hid = m(x, return_hidden=True, route_override=grpo_sampler(m, a.group, a.temp, store))  # [G+2,T,D]
-        with torch.no_grad():
-            nll = torch.empty(hid.shape[0], a.seq, device=a.device)
-            for s0 in range(0, a.seq, a.nll_slice):
-                lg = (hid[:, s0:s0 + a.nll_slice] @ W.T).float()
-                nll[:, s0:s0 + a.nll_slice] = F.cross_entropy(lg.transpose(1, 2), y[None, s0:s0 + a.nll_slice].expand(hid.shape[0], -1), reduction="none")
-            r = -(nll * w).view(hid.shape[0], -1, Rb).sum(-1) / Rb                         # [G+2,Gb]
-            rows = store["rows"]
-            rs = r[2:]
-            adv = rs - rs.mean(0, keepdim=True)
-            adv = adv / adv[:, rows].std().clamp_min(1e-6)
-        if not bool(rows.any()):      # нет блоков, где выбор памяти что-то решает
-            opt.zero_grad(set_to_none=True)
-            continue
-        loss = -(adv * store["lp_set"])[:, rows].mean()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
-        opt.step(); opt.zero_grad(set_to_none=True)
-        with torch.no_grad():
-            st = dict(ent=store["ent"], gain_greedy=(r[0] - r[1])[rows].mean().item(), gain_sample=(rs.mean(0) - r[1])[rows].mean().item(),
-                      gain_best=(rs.max(0).values - r[1])[rows].mean().item())
+    warmup = max(1, a.warmup)
+    with open(os.path.join(a.out, "log.jsonl"), "a") as log:
+        for it in range(1, a.steps + 1):
+            for gp in opt.param_groups:
+                gp["lr"] = a.lr * min(1.0, it / warmup) * 0.5 * (1 + math.cos(math.pi * it / a.steps))
+            w = torch.ones(a.seq, device=a.device)
+            is_pk = gen.random() < a.pk_frac
             if is_pk:
-                st |= dict(pk_ans_nll_greedy=nll[0, apos].mean().item(), pk_ans_nll_nomem=nll[1, apos].mean().item(),
-                           pk_ans_nll_best=nll[2:, apos].mean(1).min().item())
-        for k_, v in st.items():
-            acc.setdefault(k_, []).append(v)
-        if it % a.log_every == 0:
-            rec = dict(it=it, **{k_: round(sum(v) / len(v), 4) for k_, v in acc.items()}, s_per_it=round((time.time() - t0) / it, 2))
-            acc = {}
-            print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
-        if it % a.save_every == 0:
-            m.save_engram(a.out)
+                tname = a.pk_tasks[int(gen.integers(0, len(a.pk_tasks)))]
+                if tname == "passkey":
+                    seq, apos = passkey_seq(tok, data, a.seq, gen)
+                else:   # задачи из ruler_eval на обучающих книгах (другой набор имен/слов, чем в оценке)
+                    sq, a0, spans, _ = ruler_task(tname, ruler_builder, a.seq + 1, gen, split="train")
+                    seq, apos = torch.tensor(sq), list(range(a0 - 1, a0 - 1 + spans[-1][1]))
+                seq = seq[None]
+                w[apos] += a.pk_weight
+            else:
+                seq = next(it_data)
+            x, y = seq[:, :-1].to(a.device), seq[0, 1:].to(a.device)
+            store = {}
+            hid = m(x, return_hidden=True, route_override=grpo_sampler(m, a.group, a.temp, store))  # [G+2,T,D]
+            with torch.no_grad():
+                nll = torch.empty(hid.shape[0], a.seq, device=a.device)
+                for s0 in range(0, a.seq, a.nll_slice):
+                    lg = m.project(hid[:, s0:s0 + a.nll_slice]).float()
+                    nll[:, s0:s0 + a.nll_slice] = F.cross_entropy(lg.transpose(1, 2), y[None, s0:s0 + a.nll_slice].expand(hid.shape[0], -1), reduction="none")
+                r = -(nll * w).view(hid.shape[0], -1, Rb).sum(-1) / Rb                         # [G+2,Gb]
+                rows = store["rows"]
+                rs = r[2:]
+                if not bool(rows.any()):      # нет блоков, где выбор памяти что-то решает
+                    opt.zero_grad(set_to_none=True)
+                    continue
+                adv = rs - rs.mean(0, keepdim=True)
+                adv = adv / adv[:, rows].std().clamp_min(1e-6)
+            loss = -(adv * store["lp_set"])[:, rows].mean()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+            with torch.no_grad():
+                st = dict(ent=store["ent"], gain_greedy=(r[0] - r[1])[rows].mean().item(), gain_sample=(rs.mean(0) - r[1])[rows].mean().item(),
+                          gain_best=(rs.max(0).values - r[1])[rows].mean().item())
+                if is_pk:
+                    st |= dict(pk_ans_nll_greedy=nll[0, apos].mean().item(), pk_ans_nll_nomem=nll[1, apos].mean().item(),
+                               pk_ans_nll_best=nll[2:, apos].mean(1).min().item())
+            for k_, v in st.items():
+                acc.setdefault(k_, []).append(v)
+            if it % a.log_every == 0:
+                rec = dict(it=it, **{k_: round(sum(v) / len(v), 4) for k_, v in acc.items()}, s_per_it=round((time.time() - t0) / it, 2))
+                acc = {}
+                print(rec, flush=True); log.write(json.dumps(rec) + "\n"); log.flush()
+            if it % a.save_every == 0:
+                m.save_engram(a.out)
     m.save_engram(a.out)
 
 
@@ -317,10 +369,10 @@ def cmd_grpo(a):
 def nll_by_pos(logits_fn, x, edges):
     """x [1,T+1] -> per-token NLL, суммы по корзинам."""
     hid = logits_fn(x[:, :-1])
-    W_ = logits_fn.W
+    proj = logits_fn.proj
     nll = []
     for s0 in range(0, hid.shape[1], 1024):
-        lg = (hid[:, s0:s0 + 1024] @ W_.T).float()
+        lg = proj(hid[:, s0:s0 + 1024]).float()
         nll.append(F.cross_entropy(lg[0], x[0, 1 + s0:1 + s0 + lg.shape[1]], reduction="none"))
     return torch.cat(nll).cpu().numpy()
 
@@ -330,14 +382,12 @@ def cmd_eval(a):
     m = load(a)
     c = m.c
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
-    W = m.embed_tokens.weight
     res = []
     for ctx in a.ctx:
         ctx = ctx - ctx % c.chunk
         g = np.random.default_rng(0)
         starts = g.integers(0, len(data) - ctx - 1, size=a.n)
         edges = [0, 2 * c.chunk, 2048, 4096, 8192, 16384, 32768, 1 << 30]
-        acc = {}
         for name in (["full"] if not a.skip_full else []) + ["engram"]:
             bs, bc = np.zeros(len(edges) - 1), np.zeros(len(edges) - 1)
             torch.cuda.reset_peak_memory_stats() if a.device == "cuda" else None
@@ -345,7 +395,7 @@ def cmd_eval(a):
             for s0 in starts:
                 x = torch.from_numpy(data[s0:s0 + ctx + 1].astype(np.int64))[None].to(a.device)
                 fn = (lambda t: m.forward_plain(t, return_hidden=True)[0]) if name == "full" else (lambda t: m(t, return_hidden=True))
-                fn.W = W
+                fn.proj = m.project
                 nl = nll_by_pos(fn, x, edges)
                 for i in range(len(edges) - 1):
                     seg = nl[edges[i]:edges[i + 1]]
@@ -389,7 +439,6 @@ def passkey(m, a):
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
-    W = m.embed_tokens.weight
     C = m.c.chunk
     g = np.random.default_rng(1)
     out = []
@@ -418,7 +467,7 @@ def passkey(m, a):
                         hid = m.forward_plain(x, return_hidden=True)[0]
                     else:
                         hid = m(x, return_hidden=True, route_override=oracle_router(m, nchunks) if name == "oracle" else None)
-                    pred = (hid[0, a0 - 1:a0 - 1 + len(ans)] @ W.T).argmax(-1).tolist()
+                    pred = m.project(hid[0, a0 - 1:a0 - 1 + len(ans)]).argmax(-1).tolist()
                     hits[name] += int(pred == ans)
             r = dict(passkey_ctx=ctx, depth=depth, n=a.passkey_n, adapter=a.adapter or "zero-shot",
                      full=None if a.skip_full else hits["full"] / a.passkey_n, engram=hits["engram"] / a.passkey_n,
@@ -434,23 +483,29 @@ def cmd_generate(a):
     from tokenizers import Tokenizer
     m = load(a)
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
-    text = open(a.prompt_file).read() if a.prompt_file else a.prompt
+    if a.prompt_file:
+        with open(a.prompt_file) as f:
+            text = f.read()
+    else:
+        text = a.prompt
     if not a.raw:
         text = f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"
     ids = torch.tensor(tok.encode(text).ids, device=a.device)[None]
     m.c.window_chunks = a.window_chunks
-    st = QwenEngramState(m, 1, a.device, a.backend, a.disk_path, capacity=ids.shape[1] // m.c.chunk + a.max_new // m.c.chunk + 8)
-    st.compact = True                         # позиции sinks и перечитанных чанков — в пределах обучения модели
-    t0 = time.time()
-    out = qwen_generate(m, st, ids, a.max_new, a.temperature, eos=tok.token_to_id("<|im_end|>"))
-    dt = time.time() - t0
-    print(tok.decode(out[0].tolist()))
-    print(f"\n[prompt {ids.shape[1]} tok, generated {out.shape[1]} tok in {dt:.1f}s; "
-          f"VRAM state {st.vram_state_bytes()/2**20:.2f} MB, engram store {st.store.stored_bytes()/2**20:.2f} MB "
-          f"(обычный KV был бы {(ids.shape[1]+out.shape[1]) * m.c.num_hidden_layers * 2 * m.c.num_key_value_heads * m.c.head_dim * 2 / 2**20:.1f} MB)]")
+    cap = ids.shape[1] // m.c.chunk + a.max_new // m.c.chunk + 8
+    with QwenEngramState(m, 1, a.device, a.backend, a.disk_path, capacity=cap) as st:
+        st.compact = True                         # позиции sinks и перечитанных чанков — в пределах обучения модели
+        t0 = time.time()
+        out = qwen_generate(m, st, ids, a.max_new, a.temperature, eos=tok.token_to_id("<|im_end|>"))
+        dt = time.time() - t0
+        print(tok.decode(out[0].tolist()))
+        print(f"\n[prompt {ids.shape[1]} tok, generated {out.shape[1]} tok in {dt:.1f}s; "
+              f"VRAM state {st.vram_state_bytes()/2**20:.2f} MB, engram store {st.store.stored_bytes()/2**20:.2f} MB "
+              f"(обычный KV был бы {(ids.shape[1]+out.shape[1]) * m.c.num_hidden_layers * 2 * m.c.num_key_value_heads * m.c.head_dim * 2 / 2**20:.1f} MB)]")
 
 
 def main():
+    import tempfile
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     p = sp.add_parser("prepare"); p.add_argument("--model", required=True); p.add_argument("--dataset", default="pg19")
@@ -466,6 +521,7 @@ def main():
     p.add_argument("--adapter"); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=400)
     p.add_argument("--seq", type=int, default=4096); p.add_argument("--bs", type=int, default=1); p.add_argument("--lr", type=float, default=3e-3)
     p.add_argument("--warmup", type=int, default=20); p.add_argument("--layer_stride", type=int, default=3)
+    p.add_argument("--save_every", type=int, default=100)
     p.add_argument("--seed", type=int, default=0); add_engram_args(p)
     p = sp.add_parser("grpo"); p.add_argument("--model", required=True); p.add_argument("--data", required=True)
     p.add_argument("--adapter"); p.add_argument("--out", required=True); p.add_argument("--steps", type=int, default=300)
@@ -488,9 +544,9 @@ def main():
     p.add_argument("--prompt", default="Write a Rust function that checks whether a string is a palindrome.")
     p.add_argument("--prompt_file"); p.add_argument("--raw", action="store_true"); p.add_argument("--max_new", type=int, default=256)
     p.add_argument("--temperature", type=float, default=0.0); p.add_argument("--backend", default="device")
-    p.add_argument("--disk_path", default="/tmp/engram_gen")
+    p.add_argument("--disk_path", default=os.path.join(tempfile.gettempdir(), "engram_gen"))
     p.add_argument("--window_chunks", type=int, default=32, help="точное окно: столько последних чанков (32 = ~4k токенов)")
-    add_engram_args(p)
+    add_engram_args(p, with_window=False)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     {"prepare": cmd_prepare, "distill": cmd_distill, "distill-router": cmd_distill_router, "grpo": cmd_grpo,

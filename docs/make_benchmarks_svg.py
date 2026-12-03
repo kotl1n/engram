@@ -124,7 +124,7 @@ t(sx(262144) - 10, sy(10.3) - 10, "Engram 10 МБ", 12.5, INK, "end", 600)
 t(x0, B + 42, "В ~400 раз меньше на 256k (2.3 МБ, если энграммы на SSD); разрыв растёт с длиной.", 11.5, INK2)
 
 # ----------------------------------------------------------------footer
-t(40, H - 18, "Источник: kotl1n/engram, RESULTS.md. Engram: чанк 64, 4 энграммы на чанк, top-8 чанков, 2 перечитываемых; обычный: предвыделенный KV-кэш, SDPA.", 11.5, INK2)
+t(40, H - 18, "Источник: kotl1n/engram, RESULTS.md (разделы 2, 4–6). Engram: чанк 64, 4 энграммы, top-8 (перечитывание 2 — только панель A); обычный: предвыделенный KV-кэш, SDPA.", 11.5, INK2)
 
 svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="{FONT}" role="img" '
        f'aria-label="Engram benchmarks: quality on PG19, long-context loss, generation speed and VRAM versus full attention">'

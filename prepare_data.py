@@ -19,16 +19,19 @@ SOURCES = {
 
 def dump(ds, field, enc, path, max_tokens):
     buf, n = [], 0
-    with open(path, "wb") as f:
-        for ex in ds:
-            ids = enc.encode_ordinary(ex[field]) + [enc.eot_token]
-            buf.extend(ids); n += len(ids)
-            if len(buf) > 1 << 22:
-                np.asarray(buf, dtype=np.uint16).tofile(f); buf = []
-            if n >= max_tokens:
-                break
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        if max_tokens > 0:
+            for ex in ds:
+                ids = enc.encode_ordinary(ex[field]) + [enc.eot_token]
+                buf.extend(ids); n += len(ids)
+                if len(buf) > 1 << 22:
+                    np.asarray(buf, dtype=np.uint16).tofile(f); buf = []
+                if n >= max_tokens:
+                    break
         if buf:
             np.asarray(buf, dtype=np.uint16).tofile(f)
+    os.replace(tmp, path)
     print(f"{path}: {n/1e6:.1f}M tokens")
 
 

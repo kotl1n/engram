@@ -15,23 +15,26 @@ cmake --build build -j --target llama-engram llama-cli llama-bench
 
 ## Этап 1: окно Engram и постоянный KV-кэш (готов)
 
-Новый тип окна `LLAMA_SWA_TYPE_ENGRAM`: токен видит предыдущий и текущий чанк плюс
-первые `LLAMA_ENGRAM_SINKS` токенов (sink-токены, на них опираются предобученные модели).
-Это ровно та маска, с которой обучаются и дистиллируются модели Engram в PyTorch
-(`engram/qwen.py`), так что одни и те же веса и адаптеры подходят обоим движкам.
+Новый тип окна `LLAMA_SWA_TYPE_ENGRAM`: токен видит `(window_chunks - 1)` предыдущих
+и текущий чанк (по умолчанию `window_chunks = 2`) плюс первые `LLAMA_ENGRAM_SINKS`
+токенов (sink-токены, на них опираются предобученные модели). Это та же маска, с
+которой обучаются и дистиллируются модели Engram в PyTorch (`engram/qwen.py`), так
+что при совместимых параметрах одни и те же веса и адаптеры подходят обоим движкам.
 
 Кэш со скользящим окном в llama.cpp сам переиспользует ячейки, вышедшие из окна, поэтому
-KV-кэш имеет постоянный размер: `2·chunk + sinks + n_ubatch`, округлённо до 256 ячеек,
-на любой длине контекста.
+при отключённом `--swa-full` KV-кэш имеет постоянный размер:
+`(window_chunks·chunk + sinks) · (unified ? n_seq_max : 1) + n_ubatch`, округлённо до
+256 ячеек (и ограниченно `n_ctx`), на любой длине контекста.
 
-Включение (пока через переменные окружения, работает с любым GGUF архитектуры Qwen2/Qwen2.5):
+Включение (через переменные окружения, работает с любым GGUF архитектуры Qwen2/Qwen2.5):
 
 ```bash
-LLAMA_ENGRAM_CHUNK=128 LLAMA_ENGRAM_SINKS=4 ./build/bin/llama-cli -m Lin-1.1-Epsilon-Q8_0.gguf
+LLAMA_ENGRAM_CHUNK=128 LLAMA_ENGRAM_SINKS=4 LLAMA_ENGRAM_WINDOW_CHUNKS=2 ./build/bin/llama-cli -m Lin-1.1-Epsilon-Q8_0.gguf
 ```
 
-Что затронуто: `llama-hparams.h` (тип окна и его маска), `llama-kv-cache-iswa.cpp`
-(место под sink-токены), `models/qwen2.cpp` (параметры Engram и граф с окном).
+Что затронуто: `llama-hparams.h` (тип окна, параметры на `llama_hparams` и маска),
+`llama-kv-cache-iswa.cpp` / `llama-kv-cache.cpp` (место под sink-токены и передача
+параметров Engram), `models/qwen2.cpp` (параметры Engram и граф с окном).
 
 Ограничение этапа 1: память о том, что вышло из окна, ещё не подключена. Модель видит только
 sinks и окно. Это нижний слой Engram, на который садятся этапы 2 и 3.
@@ -44,30 +47,44 @@ python engine/llama.cpp/export_engram.py --model models/lin --adapter runs/lin_e
 ```
 
 Устройство:
-- **Ядро** (`src/llama-engram.{h,cpp}`, `include/llama-engram.h`): состояние Engram и вход графа.
-  В `models/qwen2.cpp` слои `>= write_layer` пропускают латенты через адаптер слоя и свои
-  замороженные `attn_norm`/`wk`/`wv`, ставят RoPE на виртуальную позицию и дописывают
-  получившиеся K/V к окну (`build_attn_engram` в `llama-graph.cpp`). Маска получает столбцы
-  с `log p` роутера; один вызов flash attention.
+- **Ядро** (`src/llama-engram.{h,cpp}`, `include/llama-engram.h`): потокобезопасный
+  реестр состояний Engram (поддерживаются как привязка к контексту `llama_engram_ctx_*`,
+  так и глобальный совместимый API) и вход графа. В `models/qwen2.cpp` слои
+  `>= write_layer` пропускают латенты через адаптер слоя и свои замороженные
+  `attn_norm`/`wk`/`wv`, ставят RoPE на виртуальную позицию и дописывают
+  получившиеся K/V к окну (`build_attn_engram` в `llama-graph.cpp`). Маска получает
+  столбцы с `log p` (или `0`) роутера; один вызов flash attention.
 - **Драйвер** (`examples/engram/engram.cpp`, бинарник `llama-engram`): захватывает выход
-  слоя `write_layer-1` через eval-callback, на хосте считает writer (пулинг чанка в M латентов)
-  и роутер (top-k по сигнатурам), ведёт хранилище энграмм и перед каждым блоком подаёт выбранные
-  слоты. Адаптеры лежат в отдельном буфере бэкенда; формат файла — `export_engram.py`.
+  слоя `write_layer-1` через eval-callback (`F32`/`F16`/`BF16`), на хосте считает writer
+  (пулинг чанка в M латентов) и роутер (top-k по сигнатурам), ведёт хранилище энграмм и
+  перед каждым блоком подаёт выбранные слоты. Адаптеры лежат в отдельном буфере бэкенда;
+  формат файла — `export_engram.py` (в заголовке передаются `chunk`, `sinks`, `slots`,
+  `write_layer`, `top_k`, `route_every`, `d_sig`, `hidden_size`, `num_hidden_layers`,
+  `rms_norm_eps`, `mem_offset`, `mem_bias`, `window_chunks`, `reread_k`).
 
 Проверка (`verify_vs_pytorch.py`): один и тот же текст (1536 токенов, 12 чанков) через
-PyTorch-эталон `engram/qwen.py` (fp32) и через llama.cpp (f32 GGUF):
+PyTorch-эталон `engram/qwen.py` (`fp32`, `reread_k=0`) и через llama.cpp (`f32` GGUF,
+zero-shot адаптер `engram_zs.bin`, `top_k=8`, `reread_k=0`):
 
 | режим | NLL PyTorch | NLL llama.cpp | среднее \|Δ\| на токен |
 |---|---|---|---|
 | без памяти | 1.7899 | 1.7899 | 0.0011 |
-| с памятью | 1.7857 | 1.7858 | 0.0012 |
+| с памятью (zero-shot) | 1.7857 | 1.7858 | 0.0012 |
 
-Остаток — точность f16 во flash attention. Адаптеры, обученные `convert_hf.py distill`,
-переносятся в движок без изменений.
+Остаток — квантование flash attention в `f16` (маска приводится к `GGML_TYPE_F16`, а
+KV-кэш по умолчанию хранится в `f16`). Адаптеры, обученные `convert_hf.py distill`,
+переносятся в движок при соблюдении ограничений этапа 2: `reread_k = 0`, `mem_bias` в
+`{"logp", "zero"}`, `chunk % route_every == 0`, `mem_offset >= 0`, `window_chunks >= 2`.
 
-Ограничения прототипа: одно состояние Engram на процесс; адаптеры в CPU-буфере (на GPU
-будут копироваться каждый шаг — для CUDA их надо положить в буфер устройства); префилл идёт
-блоками по `route_every` токенов; перечитывания пока нет.
+Требования и ограничения интеграции:
+- При использовании C API этапа 2 напрямую из стороннего кода (минуя `llama-engram`)
+  необходимы flash attention (`LLAMA_FLASH_ATTN_TYPE_ENABLED`) и отключённый fused KV rows
+  (`LLAMA_KV_ROWS_DISABLE=1`); батчи одного `llama_decode` не должны содержать более одной
+  последовательности (`n_seqs_unq <= 1`) или пересекать границу `route_every`.
+- Адаптеры в `llama-engram` лежат в CPU-буфере (на GPU будут копироваться каждый шаг —
+  для CUDA их нужно разместить в буфере устройства); префилл идёт блоками по `route_every`
+  токенов; перечитывания (`reread_k > 0`) пока нет и `llama-engram` отклоняет такие
+  заголовки при загрузке.
 
 ## Этап 3: перечитывание (план)
 

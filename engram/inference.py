@@ -19,6 +19,8 @@ from .model import EngramLM, rope_cos_sin
 class EngramState:
     def __init__(self, model: EngramLM, B, device, backend="device", path=None, capacity_chunks=1 << 14):
         cfg = model.cfg
+        if cfg.mode == "engram" and cfg.mem_mode in ("sel", "kvsel"):
+            raise NotImplementedError(f"Incremental inference is not implemented for mem_mode={cfg.mem_mode!r}")
         self.model, self.cfg, self.B, self.device = model, cfg, B, device
         self.pos = 0
         self.caches = [dict() for _ in model.blocks]
@@ -29,9 +31,12 @@ class EngramState:
         self.store = None
         if cfg.mode == "engram":
             dt = next(model.parameters()).dtype
-            self.store = EngramStore(B, cfg.slots, cfg.d_latent, cfg.d_sig, device, backend, path,
-                                     capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32,
-                                     chunk=cfg.chunk if cfg.reread_k > 0 else 0)
+            store_dt = dt if dt in (torch.float16, torch.bfloat16, torch.float32) else torch.float16
+            chunk_ids = cfg.chunk if (cfg.reread_k > 0 and cfg.mem_mode == "latent") else 0
+            self.store = EngramStore(
+                B, cfg.slots, cfg.d_latent, cfg.d_sig, device, backend, path,
+                capacity_chunks, dtype=store_dt, chunk=chunk_ids, vocab_size=cfg.vocab_size,
+            )
         self.t_wait = 0.0
         self.kvmem = [[] for _ in model.blocks]   # mem_mode=kv: K (без RoPE) и V закрытых чанков по слоям
 
@@ -39,20 +44,30 @@ class EngramState:
     def vram_state_bytes(self):
         b = 0
         for c in self.caches:
-            for name, t in c.items():
+            for t in c.values():
                 if torch.is_tensor(t):
-                    if name in ("k", "v"):  # full: считаем занятую часть буфера
-                        b += t[:, :, : c["len"]].numel() * t.element_size()
-                    else:
-                        b += t.numel() * t.element_size()
+                    b += t.numel() * t.element_size()
+        for layer_mem in self.kvmem:
+            for km, vm in layer_mem:
+                b += km.numel() * km.element_size() + vm.numel() * vm.element_size()
         if self.cur_mem is not None:
             for m in self.cur_mem:
                 if m is not None:
-                    b += m[0].numel() * m[0].element_size() * 2
+                    b += m[0].numel() * m[0].element_size() + m[1].numel() * m[1].element_size()
         if self.store is not None:
             b += self.store.resident_bytes()
         b += sum(t.numel() * t.element_size() for t in self.wbuf)
         return b
+
+    def close(self):
+        if self.store is not None:
+            self.store.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
 
 
 from .store import EngramStore  # noqa: E402
@@ -68,12 +83,12 @@ def _begin_chunk(st: EngramState, j):
         idx, bias = st.pending.pop(j)
         C = cfg.chunk
         bb = bias.repeat_interleave(C, dim=-1)
-        sel = idx[0].tolist()
+        sel = idx.tolist()
         mem = []
         for li, blk in enumerate(model.blocks):
             if blk.attn.reads_memory:
-                km = torch.cat([st.kvmem[li][i][0] for i in sel], 2)
-                vm = torch.cat([st.kvmem[li][i][1] for i in sel], 2)
+                km = torch.cat([torch.cat([st.kvmem[li][i][0][b:b + 1] for i in sel[b]], 2) for b in range(st.B)], 0)
+                vm = torch.cat([torch.cat([st.kvmem[li][i][1][b:b + 1] for i in sel[b]], 2) for b in range(st.B)], 0)
                 mem.append((km, vm, bb))
             else:
                 mem.append(None)
@@ -129,7 +144,7 @@ def _end_chunk(st: EngramState, c):
         st.wbuf, st.tbuf = [], []
         return
     h = torch.cat(st.wbuf, 1)  # [B,C,D]
-    ids = torch.cat(st.tbuf, 1) if cfg.reread_k > 0 else None
+    ids = torch.cat(st.tbuf, 1) if (cfg.reread_k > 0 and cfg.mem_mode == "latent") else None
     st.wbuf, st.tbuf = [], []
     lat, sig = model.writer(h[:, None])
     st.store.append(lat[:, 0], sig[:, 0], ids)
@@ -145,7 +160,6 @@ def _end_chunk(st: EngramState, c):
     k = min(cfg.top_k, n_cand)
     val, idx = logp.topk(k, -1)
     if cfg.mem_mode == "kv":
-        assert idx.shape[0] == 1, "mem_mode=kv: инференс пока для B=1"
         st.pending[j] = (idx, val)
         return
     st.pending[j] = (st.store.fetch_async(idx, min(cfg.reread_k, k)), val)
@@ -155,10 +169,13 @@ def _end_chunk(st: EngramState, c):
 def step(st: EngramState, tokens):
     """tokens [B,n] -> logits [B,n,V]. Любая длина: префилл или по одному токену."""
     cfg, model = st.cfg, st.model
+    n = tokens.shape[1]
+    if n == 0:
+        dt = next(model.parameters()).dtype
+        return torch.empty((tokens.shape[0], 0, cfg.vocab_size), device=tokens.device, dtype=dt)
     C = cfg.chunk
     outs = []
     i = 0
-    n = tokens.shape[1]
     while i < n:
         icp = st.pos % C
         if icp == 0 and cfg.mode != "full":
@@ -171,7 +188,7 @@ def step(st: EngramState, tokens):
         for li, blk in enumerate(model.blocks):
             if cfg.mode != "full" and li == cfg.write_layer:
                 st.wbuf.append(x)
-                if cfg.reread_k > 0:
+                if cfg.reread_k > 0 and cfg.mem_mode == "latent":
                     st.tbuf.append(seg)
             mem = st.cur_mem[li] if st.cur_mem is not None else None
             x = blk.forward_step(x, cos, sin, st.caches[li], icp, mem)
@@ -185,9 +202,13 @@ def step(st: EngramState, tokens):
 
 @torch.no_grad()
 def generate(model, prompt, max_new, backend="device", path=None, temperature=0.0, state=None):
+    if prompt.shape[1] == 0:
+        raise ValueError("prompt must have at least 1 token")
     dev = prompt.device
     st = state or EngramState(model, prompt.shape[0], dev, backend, path)
     logits = step(st, prompt)[:, -1]
+    if max_new <= 0:
+        return torch.empty((prompt.shape[0], 0), dtype=prompt.dtype, device=dev), st
     out = []
     for _ in range(max_new):
         if temperature <= 0:

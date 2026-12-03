@@ -1,5 +1,5 @@
 diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
-index 39f802d..a1109cb 100644
+index 39f802d..66af4df 100644
 --- a/examples/CMakeLists.txt
 +++ b/examples/CMakeLists.txt
 @@ -28,6 +28,7 @@ else()
@@ -12,7 +12,7 @@ index 39f802d..a1109cb 100644
      add_subdirectory(speculative-simple)
 diff --git a/examples/engram/CMakeLists.txt b/examples/engram/CMakeLists.txt
 new file mode 100644
-index 0000000..b34f7f8
+index 0000000..c45717d
 --- /dev/null
 +++ b/examples/engram/CMakeLists.txt
 @@ -0,0 +1,5 @@
@@ -23,10 +23,10 @@ index 0000000..b34f7f8
 +target_compile_features(${TARGET} PRIVATE cxx_std_17)
 diff --git a/examples/engram/engram.cpp b/examples/engram/engram.cpp
 new file mode 100644
-index 0000000..689df88
+index 0000000..08ef3b4
 --- /dev/null
 +++ b/examples/engram/engram.cpp
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,582 @@
 +// llama-engram: генерация и оценка с памятью Engram (этап 2: окно + sinks + слоты энграмм).
 +//
 +//   llama-engram -m model.gguf -a engram.bin -p "prompt" -n 128
@@ -41,60 +41,204 @@ index 0000000..689df88
 +#include "ggml-cpu.h"
 +
 +#include <algorithm>
++#include <cctype>
 +#include <chrono>
 +#include <cmath>
++#include <cstdint>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
 +#include <fstream>
++#include <limits>
 +#include <numeric>
 +#include <string>
 +#include <vector>
 +
 +struct EngramWeights {
 +    int C = 128, S = 4, M = 8, W = 6, K = 8, Rb = 0, ds = 64, D = 0, L = 0;
++    int window_chunks = 2, mem_offset = 0, reread_k = 0;
 +    float eps = 1e-6f, tau = 20.0f;
++    std::string mem_bias = "logp";
 +    std::vector<float> w_norm, w_q, w_seg, r_norm, r_q, r_s;
 +    std::vector<std::vector<float>> adapters; // слои W..L-1, [D*D]
 +};
 +
++static void set_env_var(const char * name, const char * val) {
++#ifdef _WIN32
++    _putenv_s(name, val);
++#else
++    setenv(name, val, 1);
++#endif
++}
++
++static size_t find_json_val(const std::string & js, const char * key) {
++    const std::string pat = std::string("\"") + key + "\"";
++    size_t p = js.find(pat);
++    if (p == std::string::npos) {
++        return std::string::npos;
++    }
++    p = js.find(':', p + pat.size());
++    if (p == std::string::npos) {
++        return std::string::npos;
++    }
++    ++p;
++    while (p < js.size() && std::isspace((unsigned char) js[p])) {
++        ++p;
++    }
++    return p < js.size() ? p : std::string::npos;
++}
++
 +static int json_int(const std::string & js, const char * key, int def) {
-+    auto p = js.find(std::string("\"") + key + "\"");
-+    if (p == std::string::npos) return def;
-+    p = js.find(':', p);
-+    return atoi(js.c_str() + p + 1);
++    const size_t p = find_json_val(js, key);
++    if (p == std::string::npos) {
++        return def;
++    }
++    const char * start = js.c_str() + p;
++    char * end = nullptr;
++    const long v = std::strtol(start, &end, 10);
++    if (end == start || v < std::numeric_limits<int>::min() || v > std::numeric_limits<int>::max()) {
++        return def;
++    }
++    return (int) v;
++}
++
++static float json_float(const std::string & js, const char * key, float def) {
++    const size_t p = find_json_val(js, key);
++    if (p == std::string::npos) {
++        return def;
++    }
++    const char * start = js.c_str() + p;
++    char * end = nullptr;
++    const float v = std::strtof(start, &end);
++    if (end == start || !std::isfinite(v)) {
++        return def;
++    }
++    return v;
++}
++
++static std::string json_str(const std::string & js, const char * key, const std::string & def) {
++    const size_t p = find_json_val(js, key);
++    if (p == std::string::npos || js[p] != '"') {
++        return def;
++    }
++    const size_t q = js.find('"', p + 1);
++    if (q == std::string::npos) {
++        return def;
++    }
++    return js.substr(p + 1, q - (p + 1));
 +}
 +
 +static bool load_weights(const char * path, EngramWeights & w) {
 +    std::ifstream f(path, std::ios::binary);
-+    if (!f) return false;
-+    char magic[8]; f.read(magic, 8);
-+    if (memcmp(magic, "ENGRAM01", 8) != 0) return false;
-+    uint32_t n; f.read((char *) &n, 4);
-+    std::string js(n, ' '); f.read(js.data(), n);
-+    w.C = json_int(js, "chunk", 128); w.S = json_int(js, "sinks", 4); w.M = json_int(js, "slots", 8);
-+    w.W = json_int(js, "write_layer", 6); w.K = json_int(js, "top_k", 8); w.Rb = json_int(js, "route_every", 0);
-+    w.ds = json_int(js, "d_sig", 64); w.D = json_int(js, "hidden_size", 0); w.L = json_int(js, "num_hidden_layers", 0);
-+    if (w.Rb == 0) w.Rb = w.C;
-+    auto rd = [&](std::vector<float> & v, size_t cnt) { v.resize(cnt); f.read((char *) v.data(), cnt * 4); };
-+    rd(w.w_norm, w.D); rd(w.w_q, (size_t) w.M * w.D); rd(w.w_seg, (size_t) w.M * w.C);
-+    rd(w.r_norm, w.D); rd(w.r_q, (size_t) w.ds * w.D); rd(w.r_s, (size_t) w.ds * w.D);
-+    std::vector<float> t; rd(t, 1); w.tau = std::exp(t[0]);
-+    w.adapters.resize(w.L - w.W);
-+    for (auto & a : w.adapters) rd(a, (size_t) w.D * w.D);
++    if (!f) {
++        return false;
++    }
++    char magic[8] = {};
++    if (!f.read(magic, 8) || memcmp(magic, "ENGRAM01", 8) != 0) {
++        return false;
++    }
++    uint32_t n = 0;
++    if (!f.read((char *) &n, 4) || n == 0 || n > (1u << 20)) {
++        fprintf(stderr, "invalid engram header size: %u\n", n);
++        return false;
++    }
++    std::string js(n, '\0');
++    if (!f.read(js.data(), n)) {
++        return false;
++    }
++
++    w.C             = json_int(js, "chunk", 128);
++    w.S             = json_int(js, "sinks", 4);
++    w.M             = json_int(js, "slots", 8);
++    w.W             = json_int(js, "write_layer", 6);
++    w.K             = json_int(js, "top_k", 8);
++    w.Rb            = json_int(js, "route_every", 0);
++    w.ds            = json_int(js, "d_sig", 64);
++    w.D             = json_int(js, "hidden_size", 0);
++    w.L             = json_int(js, "num_hidden_layers", 0);
++    w.window_chunks = json_int(js, "window_chunks", 2);
++    w.mem_offset    = json_int(js, "mem_offset", 0);
++    w.reread_k      = json_int(js, "reread_k", 0);
++    w.eps           = json_float(js, "rms_norm_eps", 1e-6f);
++    w.mem_bias      = json_str(js, "mem_bias", "logp");
++    if (w.Rb == 0) {
++        w.Rb = w.C;
++    }
++
++    if (w.C <= 0 || w.S < 0 || w.M <= 0 || w.W <= 0 || w.W >= w.L || w.K < 0 ||
++        w.Rb <= 0 || (w.C % w.Rb) != 0 || w.ds <= 0 || w.D <= 0 ||
++        w.window_chunks < 2 || w.mem_offset < 0 || !(w.eps > 0.0f) || !std::isfinite(w.eps)) {
++        fprintf(stderr, "invalid engram dims in header: C=%d S=%d M=%d W=%d L=%d K=%d Rb=%d ds=%d D=%d wc=%d off=%d eps=%g\n",
++                w.C, w.S, w.M, w.W, w.L, w.K, w.Rb, w.ds, w.D, w.window_chunks, w.mem_offset, w.eps);
++        return false;
++    }
++    if (w.reread_k != 0) {
++        fprintf(stderr, "unsupported reread_k=%d: llama-engram (Stage 2) supports reread_k=0 only\n", w.reread_k);
++        return false;
++    }
++    if (w.mem_bias != "logp" && w.mem_bias != "zero") {
++        fprintf(stderr, "unsupported mem_bias='%s': llama-engram supports 'logp' or 'zero'\n", w.mem_bias.c_str());
++        return false;
++    }
++
++    auto rd = [&](std::vector<float> & v, size_t cnt) -> bool {
++        v.resize(cnt);
++        return cnt == 0 || (bool) f.read((char *) v.data(), cnt * sizeof(float));
++    };
++    if (!rd(w.w_norm, (size_t) w.D) ||
++        !rd(w.w_q, (size_t) w.M * (size_t) w.D) ||
++        !rd(w.w_seg, (size_t) w.M * (size_t) w.C) ||
++        !rd(w.r_norm, (size_t) w.D) ||
++        !rd(w.r_q, (size_t) w.ds * (size_t) w.D) ||
++        !rd(w.r_s, (size_t) w.ds * (size_t) w.D)) {
++        return false;
++    }
++    std::vector<float> t;
++    if (!rd(t, 1) || !std::isfinite(t[0])) {
++        return false;
++    }
++    w.tau = std::exp(t[0]);
++    w.adapters.resize((size_t) (w.L - w.W));
++    for (auto & a : w.adapters) {
++        if (!rd(a, (size_t) w.D * (size_t) w.D)) {
++            return false;
++        }
++    }
 +    return (bool) f;
 +}
 +
 +// ---------------------------------------------------------------- хост-математика writer/роутера
 +static void rmsnorm(const float * x, const float * g, int D, float eps, float * out) {
-+    double s = 0; for (int i = 0; i < D; ++i) s += (double) x[i] * x[i];
++    double s = 0;
++    for (int i = 0; i < D; ++i) {
++        s += (double) x[i] * x[i];
++    }
 +    const float r = 1.0f / std::sqrt((float) (s / D) + eps);
-+    for (int i = 0; i < D; ++i) out[i] = x[i] * r * g[i];
++    for (int i = 0; i < D; ++i) {
++        out[i] = x[i] * r * g[i];
++    }
 +}
++
 +static void matvec(const float * A, const float * x, int rows, int cols, float * y) { // A [rows, cols]
-+    for (int r = 0; r < rows; ++r) { double s = 0; for (int c = 0; c < cols; ++c) s += (double) A[(size_t) r * cols + c] * x[c]; y[r] = (float) s; }
++    for (int r = 0; r < rows; ++r) {
++        double s = 0;
++        for (int c = 0; c < cols; ++c) {
++            s += (double) A[(size_t) r * cols + c] * x[c];
++        }
++        y[r] = (float) s;
++    }
 +}
-+static void l2norm(float * x, int n) { double s = 0; for (int i = 0; i < n; ++i) s += (double) x[i] * x[i]; float r = 1.0f / std::max(1e-12f, (float) std::sqrt(s)); for (int i = 0; i < n; ++i) x[i] *= r; }
++
++static void l2norm(float * x, int n) {
++    double s = 0;
++    for (int i = 0; i < n; ++i) {
++        s += (double) x[i] * x[i];
++    }
++    const float r = 1.0f / std::max(1e-12f, (float) std::sqrt(s));
++    for (int i = 0; i < n; ++i) {
++        x[i] *= r;
++    }
++}
 +
 +struct EngramStore {
 +    std::vector<float> z;   // [n, M, D]
@@ -106,19 +250,38 @@ index 0000000..689df88
 +static void write_chunk(const EngramWeights & w, const float * h, float * z, float * sig) {
 +    const int C = w.C, D = w.D, M = w.M;
 +    std::vector<float> hn((size_t) C * D), s((size_t) M * C);
-+    for (int c = 0; c < C; ++c) rmsnorm(h + (size_t) c * D, w.w_norm.data(), D, w.eps, hn.data() + (size_t) c * D);
++    for (int c = 0; c < C; ++c) {
++        rmsnorm(h + (size_t) c * D, w.w_norm.data(), D, w.eps, hn.data() + (size_t) c * D);
++    }
 +    for (int m = 0; m < M; ++m) {
 +        float mx = -INFINITY;
 +        for (int c = 0; c < C; ++c) {
-+            double d = 0; for (int i = 0; i < D; ++i) d += (double) w.w_q[(size_t) m * D + i] * hn[(size_t) c * D + i];
++            double d = 0;
++            for (int i = 0; i < D; ++i) {
++                d += (double) w.w_q[(size_t) m * D + i] * hn[(size_t) c * D + i];
++            }
 +            s[(size_t) m * C + c] = (float) (d / std::sqrt((double) D)) + w.w_seg[(size_t) m * C + c];
 +            mx = std::max(mx, s[(size_t) m * C + c]);
 +        }
-+        double tot = 0; for (int c = 0; c < C; ++c) { s[(size_t) m * C + c] = std::exp(s[(size_t) m * C + c] - mx); tot += s[(size_t) m * C + c]; }
-+        for (int i = 0; i < D; ++i) { double a = 0; for (int c = 0; c < C; ++c) a += s[(size_t) m * C + c] * h[(size_t) c * D + i]; z[(size_t) m * D + i] = (float) (a / tot); }
++        double tot = 0;
++        for (int c = 0; c < C; ++c) {
++            s[(size_t) m * C + c] = std::exp(s[(size_t) m * C + c] - mx);
++            tot += s[(size_t) m * C + c];
++        }
++        for (int i = 0; i < D; ++i) {
++            double a = 0;
++            for (int c = 0; c < C; ++c) {
++                a += s[(size_t) m * C + c] * h[(size_t) c * D + i];
++            }
++            z[(size_t) m * D + i] = (float) (a / tot);
++        }
 +    }
 +    std::vector<float> mean(D, 0.0f), mn(D);
-+    for (int m = 0; m < M; ++m) for (int i = 0; i < D; ++i) mean[i] += z[(size_t) m * D + i] / M;
++    for (int m = 0; m < M; ++m) {
++        for (int i = 0; i < D; ++i) {
++            mean[i] += z[(size_t) m * D + i] / M;
++        }
++    }
 +    rmsnorm(mean.data(), w.r_norm.data(), D, w.eps, mn.data());
 +    matvec(w.r_s.data(), mn.data(), w.ds, D, sig);
 +    l2norm(sig, w.ds);
@@ -127,9 +290,13 @@ index 0000000..689df88
 +// роутинг блока чанка j по скрытому состоянию hlast: выбрать top-k из чанков < n_cand
 +static void route(const EngramWeights & w, const EngramStore & st, const float * hlast, int j,
 +                  std::vector<float> & lat, std::vector<int32_t> & pos, std::vector<float> & bias) {
-+    lat.clear(); pos.clear(); bias.clear();
-+    const int n_cand = j - 1;
-+    if (n_cand <= 0) return;
++    lat.clear();
++    pos.clear();
++    bias.clear();
++    const int n_cand = std::min(st.n, j - (w.window_chunks - 1));
++    if (n_cand <= 0 || w.K <= 0) {
++        return;
++    }
 +    const int D = w.D;
 +    std::vector<float> hn(D), q(w.ds);
 +    rmsnorm(hlast, w.r_norm.data(), D, w.eps, hn.data());
@@ -137,17 +304,35 @@ index 0000000..689df88
 +    l2norm(q.data(), w.ds);
 +    std::vector<double> lg(n_cand);
 +    double mx = -INFINITY;
-+    for (int i = 0; i < n_cand; ++i) { double d = 0; for (int k = 0; k < w.ds; ++k) d += (double) q[k] * st.sig[(size_t) i * w.ds + k]; lg[i] = d * w.tau; mx = std::max(mx, lg[i]); }
-+    double lse = 0; for (double v : lg) lse += std::exp(v - mx); lse = mx + std::log(lse);
-+    std::vector<int> ord(n_cand); std::iota(ord.begin(), ord.end(), 0);
++    for (int i = 0; i < n_cand; ++i) {
++        double d = 0;
++        for (int k = 0; k < w.ds; ++k) {
++            d += (double) q[k] * st.sig[(size_t) i * w.ds + k];
++        }
++        lg[i] = d * w.tau;
++        mx = std::max(mx, lg[i]);
++    }
++    double lse = 0;
++    for (double v : lg) {
++        lse += std::exp(v - mx);
++    }
++    lse = mx + std::log(lse);
++    std::vector<int> ord(n_cand);
++    std::iota(ord.begin(), ord.end(), 0);
 +    const int k = std::min(w.K, n_cand);
 +    std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), [&](int a, int b) { return lg[a] > lg[b]; });
++    const int32_t off  = w.mem_offset > 0 ? w.mem_offset : w.C;
++    const int32_t vpos = (int32_t) ((j - (w.window_chunks - 1)) * w.C - off);
++    const bool zero_bias = (w.mem_bias == "zero");
 +    for (int r = 0; r < k; ++r) {
 +        const int i = ord[r];
++        const float b = zero_bias ? 0.0f : (float) (lg[i] - lse);
 +        for (int m = 0; m < w.M; ++m) {
-+            lat.insert(lat.end(), st.z.begin() + ((size_t) i * w.M + m) * D, st.z.begin() + ((size_t) i * w.M + m + 1) * D);
-+            pos.push_back(j * w.C - w.C);
-+            bias.push_back((float) (lg[i] - lse));
++            lat.insert(lat.end(),
++                       st.z.begin() + ((size_t) i * w.M + m) * D,
++                       st.z.begin() + ((size_t) i * w.M + m + 1) * D);
++            pos.push_back(vpos);
++            bias.push_back(b);
 +        }
 +    }
 +}
@@ -157,12 +342,29 @@ index 0000000..689df88
 +
 +static bool cb_eval(struct ggml_tensor * t, bool ask, void * ud) {
 +    auto * cap = (Capture *) ud;
-+    if (strcmp(t->name, cap->name.c_str()) != 0) return false;
-+    if (ask) return true;
-+    cap->D = (int) t->ne[0]; cap->n_tok = (int) t->ne[1];
-+    cap->data.resize((size_t) cap->D * cap->n_tok);
++    if (strcmp(t->name, cap->name.c_str()) != 0) {
++        return false;
++    }
++    if (ask) {
++        return true;
++    }
++    GGML_ASSERT(ggml_is_contiguous(t));
++    cap->D = (int) t->ne[0];
++    cap->n_tok = (int) t->ne[1];
++    const size_t n_el = (size_t) cap->D * (size_t) cap->n_tok;
++    cap->data.resize(n_el);
 +    if (t->type == GGML_TYPE_F32) {
-+        ggml_backend_tensor_get(t, cap->data.data(), 0, cap->data.size() * 4);
++        ggml_backend_tensor_get(t, cap->data.data(), 0, n_el * sizeof(float));
++    } else if (t->type == GGML_TYPE_F16) {
++        std::vector<ggml_fp16_t> tmp(n_el);
++        ggml_backend_tensor_get(t, tmp.data(), 0, n_el * sizeof(ggml_fp16_t));
++        ggml_fp16_to_fp32_row(tmp.data(), cap->data.data(), (int64_t) n_el);
++    } else if (t->type == GGML_TYPE_BF16) {
++        std::vector<ggml_bf16_t> tmp(n_el);
++        ggml_backend_tensor_get(t, tmp.data(), 0, n_el * sizeof(ggml_bf16_t));
++        ggml_bf16_to_fp32_row(tmp.data(), cap->data.data(), (int64_t) n_el);
++    } else {
++        GGML_ASSERT(false && "cb_eval: unsupported tensor type for Engram capture");
 +    }
 +    return true;
 +}
@@ -173,65 +375,133 @@ index 0000000..689df88
 +    bool no_mem = false;
 +    for (int i = 1; i < argc; ++i) {
 +        std::string a = argv[i];
-+        auto nx = [&]() { return std::string(argv[++i]); };
-+        if (a == "-m") mpath = nx(); else if (a == "-a") apath = nx(); else if (a == "-p") prompt = nx();
-+        else if (a == "-f") { std::ifstream f(nx()); prompt.assign(std::istreambuf_iterator<char>(f), {}); }
-+        else if (a == "-n") n_predict = std::stoi(nx()); else if (a == "-ngl") ngl = std::stoi(nx());
-+        else if (a == "-t") threads = std::stoi(nx()); else if (a == "--eval-tokens") eval_toks = nx();
-+        else if (a == "--dump") dump = nx(); else if (a == "--no-memory") no_mem = true;
++        auto nx = [&](const char * flag) -> std::string {
++            if (i + 1 >= argc) {
++                fprintf(stderr, "missing argument for %s\n", flag);
++                std::exit(1);
++            }
++            return std::string(argv[++i]);
++        };
++        if (a == "-m") mpath = nx("-m");
++        else if (a == "-a") apath = nx("-a");
++        else if (a == "-p") prompt = nx("-p");
++        else if (a == "-f") {
++            const std::string fp = nx("-f");
++            std::ifstream f(fp);
++            if (!f) { fprintf(stderr, "failed to open prompt file %s\n", fp.c_str()); return 1; }
++            prompt.assign(std::istreambuf_iterator<char>(f), {});
++        }
++        else if (a == "-n") n_predict = std::stoi(nx("-n"));
++        else if (a == "-ngl") ngl = std::stoi(nx("-ngl"));
++        else if (a == "-t") threads = std::stoi(nx("-t"));
++        else if (a == "--eval-tokens") eval_toks = nx("--eval-tokens");
++        else if (a == "--dump") dump = nx("--dump");
++        else if (a == "--no-memory") no_mem = true;
 +    }
++    if (mpath.empty() || apath.empty()) {
++        fprintf(stderr, "usage: llama-engram -m <model.gguf> -a <engram.bin> [-p prompt] [-n n_predict]\n");
++        return 1;
++    }
++    if (n_predict < 0 || threads <= 0) {
++        fprintf(stderr, "invalid -n (%d) or -t (%d)\n", n_predict, threads);
++        return 1;
++    }
++
 +    EngramWeights w;
-+    if (!load_weights(apath.c_str(), w)) { fprintf(stderr, "failed to load %s\n", apath.c_str()); return 1; }
-+    setenv("LLAMA_ENGRAM_CHUNK", std::to_string(w.C).c_str(), 1);
-+    setenv("LLAMA_ENGRAM_SINKS", std::to_string(w.S).c_str(), 1);
-+    setenv("LLAMA_KV_ROWS_DISABLE", "1", 1);
++    if (!load_weights(apath.c_str(), w)) {
++        fprintf(stderr, "failed to load %s\n", apath.c_str());
++        return 1;
++    }
++    set_env_var("LLAMA_ENGRAM_CHUNK", std::to_string(w.C).c_str());
++    set_env_var("LLAMA_ENGRAM_SINKS", std::to_string(w.S).c_str());
++    set_env_var("LLAMA_ENGRAM_WINDOW_CHUNKS", std::to_string(w.window_chunks).c_str());
++    set_env_var("LLAMA_KV_ROWS_DISABLE", "1");
 +
 +    llama_backend_init();
-+    auto mp = llama_model_default_params(); mp.n_gpu_layers = ngl;
++    auto mp = llama_model_default_params();
++    mp.n_gpu_layers = ngl;
 +    llama_model * model = llama_model_load_from_file(mpath.c_str(), mp);
-+    if (!model) return 1;
++    if (!model) {
++        return 1;
++    }
 +    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int nv = llama_vocab_n_tokens(vocab);
 +    GGML_ASSERT(llama_model_n_embd(model) == w.D && llama_model_n_layer(model) == w.L);
 +
 +    // адаптеры в буфере CPU-бэкенда
 +    ggml_init_params ip = { (size_t) (w.L + 1) * ggml_tensor_overhead(), nullptr, true };
 +    ggml_context * actx = ggml_init(ip);
 +    std::vector<ggml_tensor *> ad(w.L, nullptr);
-+    for (int l = w.W; l < w.L; ++l) ad[l] = ggml_new_tensor_2d(actx, GGML_TYPE_F32, w.D, w.D);
-+    ggml_backend_buffer_t abuf = ggml_backend_alloc_ctx_tensors_from_buft(actx, ggml_backend_cpu_buffer_type());
 +    for (int l = w.W; l < w.L; ++l) {
-+        ggml_backend_tensor_set(ad[l], w.adapters[l - w.W].data(), 0, (size_t) w.D * w.D * 4);
-+        llama_engram_set_adapter(l, ad[l]);
++        ad[l] = ggml_new_tensor_2d(actx, GGML_TYPE_F32, w.D, w.D);
 +    }
-+    const int S_pad = 256;
-+    if (!no_mem) llama_engram_configure(w.W, S_pad, w.D);
++    ggml_backend_buffer_t abuf = ggml_backend_alloc_ctx_tensors_from_buft(actx, ggml_backend_cpu_buffer_type());
 +
 +    std::vector<llama_token> toks;
 +    if (!eval_toks.empty()) {
 +        std::ifstream f(eval_toks, std::ios::binary);
-+        int32_t t; while (f.read((char *) &t, 4)) toks.push_back(t);
++        if (!f) {
++            fprintf(stderr, "failed to open %s\n", eval_toks.c_str());
++            return 1;
++        }
++        int32_t t = 0;
++        while (f.read((char *) &t, 4)) {
++            if (t < 0 || t >= nv) {
++                fprintf(stderr, "token id %d out of vocab [0, %d)\n", t, nv);
++                return 1;
++            }
++            toks.push_back(t);
++        }
 +    } else {
 +        toks.resize(prompt.size() + 16);
 +        int n = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
-+        toks.resize(n);
++        if (n < 0) {
++            toks.resize((size_t) (-n));
++            n = llama_tokenize(vocab, prompt.c_str(), (int) prompt.size(), toks.data(), (int) toks.size(), true, true);
++        }
++        if (n < 0) {
++            fprintf(stderr, "failed to tokenize prompt\n");
++            return 1;
++        }
++        toks.resize((size_t) n);
 +    }
 +
-+    Capture cap; cap.name = "l_out-" + std::to_string(w.W - 1);
++    Capture cap;
++    cap.name = "l_out-" + std::to_string(w.W - 1);
 +    auto cp = llama_context_default_params();
 +    // n_ctx ограничивает только позиции: KV-кэш окна постоянного размера
-+    cp.n_ctx = GGML_PAD((uint32_t) toks.size() + n_predict + 256, 256); cp.n_batch = w.Rb; cp.n_ubatch = w.Rb; cp.n_threads = threads; cp.n_threads_batch = threads;
++    cp.n_ctx = GGML_PAD((uint32_t) toks.size() + (uint32_t) n_predict + 256, 256);
++    cp.n_batch = (uint32_t) w.Rb;
++    cp.n_ubatch = (uint32_t) w.Rb;
++    cp.n_threads = threads;
++    cp.n_threads_batch = threads;
 +    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-+    cp.cb_eval = cb_eval; cp.cb_eval_user_data = &cap;
++    cp.cb_eval = cb_eval;
++    cp.cb_eval_user_data = &cap;
 +    cp.no_perf = false;
 +    llama_context * ctx = llama_init_from_model(model, cp);
-+    if (!ctx) return 1;
++    if (!ctx) {
++        return 1;
++    }
++
++    const int S_pad = GGML_PAD(std::max(1, w.K * w.M), 32);
++    for (int l = w.W; l < w.L; ++l) {
++        ggml_backend_tensor_set(ad[l], w.adapters[l - w.W].data(), 0, (size_t) w.D * w.D * sizeof(float));
++        llama_engram_ctx_set_adapter(ctx, l, ad[l]);
++    }
++    if (!no_mem && w.K > 0) {
++        llama_engram_ctx_configure(ctx, w.W, S_pad, w.D);
++    }
 +
 +    const int n_prompt = (int) toks.size();
 +    const bool gen = eval_toks.empty();
 +
 +    EngramStore store;
-+    std::vector<float> hw_chunk; hw_chunk.reserve((size_t) w.C * w.D);
-+    std::vector<float> lat; std::vector<int32_t> mpos; std::vector<float> mbias;
++    std::vector<float> hw_chunk;
++    hw_chunk.reserve((size_t) w.C * w.D);
++    std::vector<float> lat;
++    std::vector<int32_t> mpos;
++    std::vector<float> mbias;
 +    std::vector<float> nll;
 +    llama_batch_ext * batch = llama_batch_ext_init(ctx);
 +    llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -246,64 +516,109 @@ index 0000000..689df88
 +        const bool want_all = !dump.empty();
 +        for (int i = 0; i < take; ++i) {
 +            int idx = llama_batch_ext_add_token(batch, 0, toks[pos + i]);
-+            llama_pos p = pos + i; llama_batch_ext_set_pos(batch, idx, &p);
-+            if (want_all || i == take - 1) llama_batch_ext_set_output_logits(batch, idx, true);
++            llama_pos p = pos + i;
++            llama_batch_ext_set_pos(batch, idx, &p);
++            if (want_all || i == take - 1) {
++                llama_batch_ext_set_output_logits(batch, idx, true);
++            }
 +        }
-+        if (!no_mem) llama_engram_set_memory(lat.data(), mpos.data(), mbias.data(), (int) mbias.size());
-+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) { fprintf(stderr, "decode failed\n"); return 1; }
++        if (!no_mem && w.K > 0) {
++            llama_engram_ctx_set_memory(ctx, lat.data(), mpos.data(), mbias.data(), (int) mbias.size());
++        }
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch)) {
++            fprintf(stderr, "decode failed\n");
++            return 1;
++        }
 +        if (want_all) {
-+            const int nv = llama_vocab_n_tokens(vocab);
 +            for (int i = 0; i < take; ++i) {
-+                if (pos + i + 1 >= (int) toks.size()) break;
++                if (pos + i + 1 >= (int) toks.size()) {
++                    break;
++                }
++                const int32_t next_tok = toks[pos + i + 1];
++                if (next_tok < 0 || next_tok >= nv) {
++                    fprintf(stderr, "token id %d out of vocab [0, %d)\n", next_tok, nv);
++                    return 1;
++                }
 +                const float * lg = llama_get_logits_ith(ctx, i);
-+                float mx = *std::max_element(lg, lg + nv); double s = 0; for (int v = 0; v < nv; ++v) s += std::exp(lg[v] - mx);
-+                nll.push_back((float) (mx + std::log(s) - lg[toks[pos + i + 1]]));
++                float mx = *std::max_element(lg, lg + nv);
++                double s = 0;
++                for (int v = 0; v < nv; ++v) {
++                    s += std::exp(lg[v] - mx);
++                }
++                nll.push_back((float) (mx + std::log(s) - lg[next_tok]));
 +            }
 +        }
 +        // скрытые состояния слоя W для writer/роутера
 +        GGML_ASSERT(cap.n_tok == take);
-+        hw_chunk.insert(hw_chunk.end(), cap.data.begin(), cap.data.end());
-+        std::vector<float> hlast(cap.data.end() - w.D, cap.data.end());
 +        pos += take;
-+        if (pos % w.C == 0) {
-+            store.z.resize((size_t) (store.n + 1) * w.M * w.D); store.sig.resize((size_t) (store.n + 1) * w.ds);
-+            write_chunk(w, hw_chunk.data(), store.z.data() + (size_t) store.n * w.M * w.D, store.sig.data() + (size_t) store.n * w.ds);
-+            store.n++; hw_chunk.clear();
++        if (!no_mem && w.K > 0) {
++            hw_chunk.insert(hw_chunk.end(), cap.data.begin(), cap.data.end());
++            std::vector<float> hlast(cap.data.end() - w.D, cap.data.end());
++            while ((int) hw_chunk.size() >= w.C * w.D) {
++                store.z.resize((size_t) (store.n + 1) * w.M * w.D);
++                store.sig.resize((size_t) (store.n + 1) * w.ds);
++                write_chunk(w, hw_chunk.data(),
++                            store.z.data() + (size_t) store.n * w.M * w.D,
++                            store.sig.data() + (size_t) store.n * w.ds);
++                store.n++;
++                hw_chunk.erase(hw_chunk.begin(), hw_chunk.begin() + (size_t) w.C * w.D);
++            }
++            if (pos % w.Rb == 0) {
++                route(w, store, hlast.data(), (pos / w.Rb) * w.Rb / w.C, lat, mpos, mbias);
++            }
 +        }
-+        if (pos % w.Rb == 0) route(w, store, hlast.data(), (pos / w.Rb) * w.Rb / w.C, lat, mpos, mbias);
 +        if (gen && pos == (int) toks.size() && n_gen < n_predict) {
-+            if (n_gen == 0) t_gen0 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++            if (n_gen == 0) {
++                t_gen0 = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++            }
 +            llama_token t = llama_sampler_sample(smpl, ctx, -1);
-+            if (llama_vocab_is_eog(vocab, t)) break;
-+            char buf[256]; int k = llama_token_to_piece(vocab, t, buf, sizeof(buf), 0, true);
-+            fwrite(buf, 1, std::max(0, k), stdout); fflush(stdout);
-+            toks.push_back(t); n_gen++;
++            if (llama_vocab_is_eog(vocab, t)) {
++                break;
++            }
++            char buf[256];
++            int k = llama_token_to_piece(vocab, t, buf, sizeof(buf), 0, true);
++            fwrite(buf, 1, std::max(0, k), stdout);
++            fflush(stdout);
++            toks.push_back(t);
++            n_gen++;
 +        }
 +    }
 +    const double tt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 +    if (!dump.empty()) {
-+        std::ofstream f(dump, std::ios::binary); f.write((char *) nll.data(), nll.size() * 4);
-+        double s = 0; for (float v : nll) s += v;
++        std::ofstream f(dump, std::ios::binary);
++        if (!f) {
++            fprintf(stderr, "failed to open dump file %s\n", dump.c_str());
++            return 1;
++        }
++        f.write((char *) nll.data(), nll.size() * sizeof(float));
++        double s = 0;
++        for (float v : nll) {
++            s += v;
++        }
 +        fprintf(stderr, "\nNLL mean over %zu tokens: %.4f\n", nll.size(), s / std::max<size_t>(1, nll.size()));
 +    }
 +    fprintf(stderr, "\n[engram] prompt %d tok, generated %d tok; prefill %.2fs, gen %.1f tok/s; engrams: %d chunks = %.2f MB\n",
 +            n_prompt, n_gen, gen ? t_gen0 : tt, n_gen / std::max(1e-9, tt - t_gen0), store.n,
 +            store.n * (double) (w.M * w.D + w.ds) * 4 / (1 << 20));
-+    llama_batch_ext_free(batch); llama_sampler_free(smpl); llama_free(ctx); llama_model_free(model);
-+    ggml_backend_buffer_free(abuf); ggml_free(actx);
++    llama_engram_ctx_disable(ctx);
++    llama_batch_ext_free(batch);
++    llama_sampler_free(smpl);
++    llama_free(ctx);
++    llama_model_free(model);
++    ggml_backend_buffer_free(abuf);
++    ggml_free(actx);
 +    return 0;
 +}
 diff --git a/include/llama-engram.h b/include/llama-engram.h
 new file mode 100644
-index 0000000..f8be359
+index 0000000..5de00f3
 --- /dev/null
 +++ b/include/llama-engram.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,36 @@
 +#pragma once
 +
 +// Engram (этап 2): внешняя память энграмм для llama.cpp.
-+// Прототип: одно состояние на процесс. Writer/роутер/хранилище — у вызывающей программы;
-+// библиотека принимает выбранные латенты и сама разворачивает их в K/V слоёв >= write_layer
++// Библиотека принимает выбранные латенты и сама разворачивает их в K/V слоёв >= write_layer
 +// через адаптер слоя и замороженные attn_norm/wk/wv, с RoPE на заданных позициях.
 +
 +#include "llama.h"
@@ -312,23 +627,32 @@ index 0000000..f8be359
 +extern "C" {
 +#endif
 +
-+// Включить память: слои >= write_layer читают n_slots_pad слотов (лишние маскируются bias = -inf).
++// Включить память (глобальное состояние по умолчанию для обратной совместимости):
++// слои >= write_layer читают n_slots_pad слотов (лишние маскируются bias = -inf).
 +LLAMA_API void llama_engram_configure(int32_t write_layer, int32_t n_slots_pad, int32_t n_embd);
 +
 +// Адаптер слоя il: тензор [n_embd, n_embd] (ggml: ne0 = вход, ne1 = выход) в буфере бэкенда.
 +LLAMA_API void llama_engram_set_adapter(int32_t il, struct ggml_tensor * w);
 +
 +// Слоты для следующего llama_decode: lat [n, n_embd], pos [n], bias [n] (log p роутера; -INFINITY = нет слота).
-+// n <= n_slots_pad; остальные слоты маскируются.
++// 0 <= n <= n_slots_pad; остальные слоты маскируются.
 +LLAMA_API void llama_engram_set_memory(const float * lat, const int32_t * pos, const float * bias, int32_t n);
 +
++LLAMA_API void llama_engram_reset(void);
 +LLAMA_API void llama_engram_disable(void);
++
++// Варианты API с привязкой к конкретному llama_context (потокобезопасный реестр по контекстам).
++LLAMA_API void llama_engram_ctx_configure(struct llama_context * ctx, int32_t write_layer, int32_t n_slots_pad, int32_t n_embd);
++LLAMA_API void llama_engram_ctx_set_adapter(struct llama_context * ctx, int32_t il, struct ggml_tensor * w);
++LLAMA_API void llama_engram_ctx_set_memory(struct llama_context * ctx, const float * lat, const int32_t * pos, const float * bias, int32_t n);
++LLAMA_API void llama_engram_ctx_reset(struct llama_context * ctx);
++LLAMA_API void llama_engram_ctx_disable(struct llama_context * ctx);
 +
 +#ifdef __cplusplus
 +}
 +#endif
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 426c487..74ed320 100644
+index 426c487..9339469 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -15,6 +15,7 @@ set(LLAMA_CORE_SOURCES
@@ -339,117 +663,337 @@ index 426c487..74ed320 100644
      llama-cparams.cpp
      llama-grammar.cpp
      llama-graph.cpp
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 35308bf..2ad6a43 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,5 @@
+ #include "llama-context.h"
++#include "llama-engram.h"
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -647,6 +648,8 @@ llama_context::llama_context(
+ }
+ 
+ llama_context::~llama_context() {
++    llama_engram_ctx_unregister(this);
++
+     // wait for any pending asynchronous copies into the output buffers before they are freed
+     synchronize();
+ 
+@@ -3077,6 +3080,8 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+         /*.w_scales    =*/ &model.w_scales,
++        /*.ctx         =*/ this,
++        /*.engram_version =*/ llama_engram_get_version(this),
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+         /*.cb          =*/ graph_get_cb(),
 diff --git a/src/llama-engram.cpp b/src/llama-engram.cpp
 new file mode 100644
-index 0000000..c5749f2
+index 0000000..41be12a
 --- /dev/null
 +++ b/src/llama-engram.cpp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,212 @@
 +#include "llama-engram.h"
 +#include "../include/llama-engram.h"
 +
 +#include "ggml-backend.h"
 +
-+llama_engram_state & llama_engram_get() {
-+    static llama_engram_state st;
-+    return st;
++#include <algorithm>
++#include <limits>
++#include <mutex>
++#include <unordered_map>
++
++namespace {
++
++struct llama_engram_registry {
++    std::mutex mtx;
++    uint64_t next_version = 1;
++    llama_engram_state global_state;
++    std::unordered_map<const struct llama_context *, llama_engram_state> ctx_states;
++};
++
++llama_engram_registry & engram_reg() {
++    static llama_engram_registry reg;
++    return reg;
 +}
 +
-+void llama_engram_configure(int32_t write_layer, int32_t n_slots_pad, int32_t n_embd) {
-+    auto & st = llama_engram_get();
++llama_engram_state & get_or_create_locked(llama_engram_registry & reg, const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return reg.global_state;
++    }
++    return reg.ctx_states[ctx];
++}
++
++const llama_engram_state & resolve_locked(const llama_engram_registry & reg, const struct llama_context * ctx) {
++    if (ctx != nullptr) {
++        auto it = reg.ctx_states.find(ctx);
++        if (it != reg.ctx_states.end()) {
++            return it->second;
++        }
++    }
++    return reg.global_state;
++}
++
++void configure_state(llama_engram_registry & reg, llama_engram_state & st, int32_t write_layer, int32_t n_slots_pad, int32_t n_embd) {
++    GGML_ASSERT(write_layer >= 0 && n_slots_pad > 0 && n_embd > 0);
++    GGML_ASSERT((uint64_t) n_slots_pad <= std::numeric_limits<size_t>::max() / (size_t) n_embd);
 +    st.write_layer = write_layer;
 +    st.n_slots_pad = n_slots_pad;
 +    st.n_embd      = n_embd;
-+    st.lat.assign((size_t) n_slots_pad * n_embd, 0.0f);
-+    st.pos.assign(n_slots_pad, 0);
-+    st.bias.assign(n_slots_pad, -INFINITY);
++    st.lat.assign((size_t) n_slots_pad * (size_t) n_embd, 0.0f);
++    st.pos.assign((size_t) n_slots_pad, 0);
++    st.bias.assign((size_t) n_slots_pad, -INFINITY);
++    st.version = reg.next_version++;
 +}
 +
-+void llama_engram_set_adapter(int32_t il, ggml_tensor * w) {
-+    auto & st = llama_engram_get();
++void set_adapter_state(llama_engram_registry & reg, llama_engram_state & st, int32_t il, ggml_tensor * w) {
++    GGML_ASSERT(il >= 0);
 +    if ((int32_t) st.adapters.size() <= il) {
-+        st.adapters.resize(il + 1, nullptr);
++        st.adapters.resize((size_t) il + 1, nullptr);
 +    }
 +    st.adapters[il] = w;
++    st.version = reg.next_version++;
 +}
 +
-+void llama_engram_set_memory(const float * lat, const int32_t * pos, const float * bias, int32_t n) {
-+    auto & st = llama_engram_get();
-+    GGML_ASSERT(n <= st.n_slots_pad);
++void set_memory_state(llama_engram_state & st, const float * lat, const int32_t * pos, const float * bias, int32_t n) {
++    GGML_ASSERT(n >= 0 && n <= st.n_slots_pad);
++    if (n > 0) {
++        GGML_ASSERT(lat != nullptr && pos != nullptr && bias != nullptr);
++    }
 +    std::fill(st.bias.begin(), st.bias.end(), -INFINITY);
 +    std::fill(st.lat.begin(), st.lat.end(), 0.0f);
++    std::fill(st.pos.begin(), st.pos.end(), 0);
 +    for (int32_t i = 0; i < n; ++i) {
-+        std::copy(lat + (size_t) i * st.n_embd, lat + (size_t) (i + 1) * st.n_embd, st.lat.begin() + (size_t) i * st.n_embd);
++        std::copy(lat + (size_t) i * (size_t) st.n_embd,
++                  lat + (size_t) (i + 1) * (size_t) st.n_embd,
++                  st.lat.begin() + (size_t) i * (size_t) st.n_embd);
 +        st.pos[i]  = pos[i];
 +        st.bias[i] = bias[i];
 +    }
 +}
 +
-+void llama_engram_disable(void) {
-+    auto & st = llama_engram_get();
++void reset_state(llama_engram_state & st) {
++    std::fill(st.bias.begin(), st.bias.end(), -INFINITY);
++    std::fill(st.lat.begin(), st.lat.end(), 0.0f);
++    std::fill(st.pos.begin(), st.pos.end(), 0);
++}
++
++void disable_state(llama_engram_registry & reg, llama_engram_state & st) {
 +    st.write_layer = -1;
 +    st.n_slots_pad = 0;
++    st.n_embd      = 0;
 +    st.adapters.clear();
++    st.lat.clear();
++    st.pos.clear();
++    st.bias.clear();
++    st.version = reg.next_version++;
++}
++
++} // namespace
++
++llama_engram_state llama_engram_snapshot(const struct llama_context * ctx) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    return resolve_locked(reg, ctx);
++}
++
++uint64_t llama_engram_get_version(const struct llama_context * ctx) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    return resolve_locked(reg, ctx).version;
++}
++
++void llama_engram_ctx_unregister(const struct llama_context * ctx) {
++    if (ctx == nullptr) {
++        return;
++    }
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    reg.ctx_states.erase(ctx);
++}
++
++void llama_engram_configure(int32_t write_layer, int32_t n_slots_pad, int32_t n_embd) {
++    llama_engram_ctx_configure(nullptr, write_layer, n_slots_pad, n_embd);
++}
++
++void llama_engram_set_adapter(int32_t il, ggml_tensor * w) {
++    llama_engram_ctx_set_adapter(nullptr, il, w);
++}
++
++void llama_engram_set_memory(const float * lat, const int32_t * pos, const float * bias, int32_t n) {
++    llama_engram_ctx_set_memory(nullptr, lat, pos, bias, n);
++}
++
++void llama_engram_reset(void) {
++    llama_engram_ctx_reset(nullptr);
++}
++
++void llama_engram_disable(void) {
++    llama_engram_ctx_disable(nullptr);
++}
++
++void llama_engram_ctx_configure(struct llama_context * ctx, int32_t write_layer, int32_t n_slots_pad, int32_t n_embd) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    configure_state(reg, get_or_create_locked(reg, ctx), write_layer, n_slots_pad, n_embd);
++}
++
++void llama_engram_ctx_set_adapter(struct llama_context * ctx, int32_t il, ggml_tensor * w) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    set_adapter_state(reg, get_or_create_locked(reg, ctx), il, w);
++}
++
++void llama_engram_ctx_set_memory(struct llama_context * ctx, const float * lat, const int32_t * pos, const float * bias, int32_t n) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    set_memory_state(get_or_create_locked(reg, ctx), lat, pos, bias, n);
++}
++
++void llama_engram_ctx_reset(struct llama_context * ctx) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    if (ctx != nullptr) {
++        auto it = reg.ctx_states.find(ctx);
++        if (it != reg.ctx_states.end()) {
++            reset_state(it->second);
++        }
++        return;
++    }
++    reset_state(reg.global_state);
++}
++
++void llama_engram_ctx_disable(struct llama_context * ctx) {
++    auto & reg = engram_reg();
++    std::lock_guard<std::mutex> lock(reg.mtx);
++    disable_state(reg, get_or_create_locked(reg, ctx));
 +}
 +
 +void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
-+    GGML_UNUSED(ubatch);
-+    const auto & st = llama_engram_get();
++    GGML_ASSERT(ubatch != nullptr && ubatch->n_seqs_unq <= 1 && "Engram does not support multi-sequence ubatches");
++    GGML_ASSERT(mask != nullptr && mask->ne[3] == 1 && "Engram requires a single-stream mask");
++
++    const auto st = llama_engram_snapshot(ctx);
++    GGML_ASSERT(st.n_slots_pad == n_slots_pad && st.n_embd == n_embd);
++    GGML_ASSERT(lat != nullptr && lat->ne[0] == st.n_embd && lat->ne[1] == st.n_slots_pad);
++    GGML_ASSERT(pos != nullptr && pos->ne[0] == st.n_slots_pad);
++    GGML_ASSERT(mask->ne[0] == st.n_slots_pad);
++
 +    ggml_backend_tensor_set(lat, st.lat.data(), 0, ggml_nbytes(lat));
 +    ggml_backend_tensor_set(pos, st.pos.data(), 0, ggml_nbytes(pos));
-+    const int64_t n_rows = mask->ne[1];
-+    std::vector<float> m((size_t) st.n_slots_pad * n_rows);
-+    for (int64_t r = 0; r < n_rows; ++r) {
-+        std::copy(st.bias.begin(), st.bias.end(), m.begin() + r * st.n_slots_pad);
++
++    const int64_t rows = mask->ne[1];
++    std::vector<float> m((size_t) st.n_slots_pad * (size_t) rows);
++    for (int64_t r = 0; r < rows; ++r) {
++        std::copy(st.bias.begin(), st.bias.end(), m.begin() + (size_t) r * (size_t) st.n_slots_pad);
 +    }
 +    ggml_backend_tensor_set(mask, m.data(), 0, ggml_nbytes(mask));
 +}
++
++bool llm_graph_input_engram::can_reuse(const llm_graph_params & params) {
++    if (params.ubatch.n_seqs_unq > 1) {
++        return false;
++    }
++    const auto st = llama_engram_snapshot(params.ctx);
++    return ctx == params.ctx
++        && version == st.version
++        && write_layer == st.write_layer
++        && n_slots_pad == st.n_slots_pad
++        && n_embd == st.n_embd
++        && n_rows == (int64_t) params.ubatch.n_tokens
++        && adapters == st.adapters
++        && mask != nullptr
++        && mask->ne[1] == n_rows;
++}
 diff --git a/src/llama-engram.h b/src/llama-engram.h
 new file mode 100644
-index 0000000..51428b0
+index 0000000..5b48825
 --- /dev/null
 +++ b/src/llama-engram.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,64 @@
 +#pragma once
 +
 +#include "llama-graph.h"
 +
 +#include <cmath>
++#include <cstdint>
 +#include <vector>
 +
++struct llama_context;
++
 +struct llama_engram_state {
-+    int32_t write_layer = -1;
-+    int32_t n_slots_pad = 0;
-+    int32_t n_embd      = 0;
++    uint64_t version     = 0;
++    int32_t  write_layer = -1;
++    int32_t  n_slots_pad = 0;
++    int32_t  n_embd      = 0;
 +    std::vector<ggml_tensor *> adapters; // по слоям, nullptr если нет
 +    std::vector<float>   lat;            // [n_slots_pad, n_embd]
 +    std::vector<int32_t> pos;            // [n_slots_pad]
 +    std::vector<float>   bias;           // [n_slots_pad]
 +
 +    bool active(int32_t n_layer) const {
-+        return write_layer >= 0 && write_layer < n_layer && n_slots_pad > 0 && (int32_t) adapters.size() >= n_layer;
++        return write_layer >= 0 && write_layer < n_layer && n_slots_pad > 0 && n_embd > 0 &&
++               (int32_t) adapters.size() >= n_layer;
 +    }
 +};
 +
-+llama_engram_state & llama_engram_get();
++llama_engram_state llama_engram_snapshot(const struct llama_context * ctx);
++uint64_t llama_engram_get_version(const struct llama_context * ctx);
++void llama_engram_ctx_unregister(const struct llama_context * ctx);
 +
 +// вход графа: латенты, позиции и столбцы маски слотов памяти
 +class llm_graph_input_engram : public llm_graph_input_i {
 +public:
-+    llm_graph_input_engram(bool f16_mask) : f16_mask(f16_mask) {}
++    llm_graph_input_engram(
++            const struct llama_context * ctx,
++            uint64_t version,
++            int32_t write_layer,
++            int32_t n_slots_pad,
++            int32_t n_embd,
++            int64_t n_rows,
++            std::vector<ggml_tensor *> adapters)
++        : ctx(ctx),
++          version(version),
++          write_layer(write_layer),
++          n_slots_pad(n_slots_pad),
++          n_embd(n_embd),
++          n_rows(n_rows),
++          adapters(std::move(adapters)) {}
++
 +    void set_input(const llama_ubatch * ubatch) override;
-+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
++    bool can_reuse(const llm_graph_params & params) override;
 +
 +    ggml_tensor * lat  = nullptr; // F32 [n_embd, n_slots_pad]
 +    ggml_tensor * pos  = nullptr; // I32 [n_slots_pad]
 +    ggml_tensor * mask = nullptr; // F32 [n_slots_pad, n_rows] — bias по столбцам
-+    bool f16_mask;
++
++    const struct llama_context * ctx = nullptr;
++    uint64_t version     = 0;
++    int32_t  write_layer = -1;
++    int32_t  n_slots_pad = 0;
++    int32_t  n_embd      = 0;
++    int64_t  n_rows      = 0;
++    std::vector<ggml_tensor *> adapters;
 +};
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 31200d0..44b1c51 100644
+index 31200d0..f7cf26b 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3936,6 +3936,63 @@ ggml_tensor * llm_graph_context::build_attn(
+@@ -668,7 +668,8 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
+                 }
+ 
+                 // apply SWA if any
+-                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
++                if (llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1,
++                            hparams.n_engram_sink, hparams.n_engram_window_chunks)) {
+                     continue;
+                 }
+ 
+@@ -3936,6 +3937,63 @@ ggml_tensor * llm_graph_context::build_attn(
      return cur;
  }
  
@@ -498,7 +1042,7 @@ index 31200d0..44b1c51 100644
 +    cb(mask, "engram_kq_mask", il);
 +
 +    ggml_tensor * cur = build_attn_mha(q_cur, k, v, nullptr, mask, nullptr, nullptr, nullptr, 0, kq_scale, il,
-+            nullptr, nullptr, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++            nullptr, nullptr, nullptr, nullptr);
 +    cb(cur, "kqv_out", il);
 +
 +    if (wo) {
@@ -514,10 +1058,30 @@ index 31200d0..44b1c51 100644
      auto inp = std::make_unique<llm_graph_input_attn_cross>(cross);
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 4a1d497..ee32ab5 100644
+index 4a1d497..4b5cb7c 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -1393,6 +1393,20 @@ struct llm_graph_context {
+@@ -885,6 +885,8 @@ struct llm_graph_params {
+     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+     const llama_weight_scales * w_scales = nullptr;
++    const struct llama_context * ctx = nullptr;
++    uint64_t engram_version = 0;
+ 
+     std::map<llama_seq_id, llama_sampler *> samplers;
+ 
+@@ -986,7 +988,9 @@ struct llm_graph_params {
+             gtype == other.gtype &&
+             cvec  == other.cvec  &&
+             loras == other.loras &&
+-            cross == other.cross;
++            cross == other.cross &&
++            ctx   == other.ctx   &&
++            engram_version == other.engram_version;
+     }
+ };
+ 
+@@ -1393,6 +1397,20 @@ struct llm_graph_context {
                    float   kq_scale,
                      int   il) const;
  
@@ -539,34 +1103,52 @@ index 4a1d497..ee32ab5 100644
  
      ggml_tensor * build_attn(
 diff --git a/src/llama-hparams.h b/src/llama-hparams.h
-index 3e846be..0331557 100644
+index 3e846be..6e52e0c 100644
 --- a/src/llama-hparams.h
 +++ b/src/llama-hparams.h
-@@ -21,11 +21,15 @@ enum llama_expert_gating_func_type {
-     LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS  = 4,
- };
- 
-+// Engram: число sink-токенов (первые позиции, видимые всегда); задаётся моделью при загрузке
-+inline int32_t llama_engram_n_sink = 4;
-+
- enum llama_swa_type {
-     LLAMA_SWA_TYPE_NONE      = 0,
+@@ -26,6 +26,7 @@ enum llama_swa_type {
      LLAMA_SWA_TYPE_STANDARD  = 1,
      LLAMA_SWA_TYPE_CHUNKED   = 2,
      LLAMA_SWA_TYPE_SYMMETRIC = 3,
-+    LLAMA_SWA_TYPE_ENGRAM    = 4, // Engram: предыдущий + текущий чанк (chunk = n_swa/2) + sink-токены
++    LLAMA_SWA_TYPE_ENGRAM    = 4, // Engram: (window_chunks-1) предыдущих + текущий чанк + sink-токены
  };
  
  // how the non-causal mask should be constructed with llama_set_causal_attn(ctx, false)
-@@ -584,6 +588,14 @@ struct llama_hparams {
+@@ -193,6 +194,9 @@ struct llama_hparams {
+     llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+     // the size of the sliding window (0 - no SWA)
+     uint32_t n_swa = 0;
++    // Engram: sink tokens and window chunks (>= 2)
++    uint32_t n_engram_sink = 4;
++    uint32_t n_engram_window_chunks = 2;
+ 
+     // see llama_non_causal_type
+     // note: for SWA_FULL, older tokens (outside the current ubatch) are still window-clipped
+@@ -563,7 +567,13 @@ struct llama_hparams {
+     // note: inlined on purpose for performance reasons
+     // TODO: think of a better place for this function
+     // TODO: pack the SWA params in a struct?
+-    static bool is_masked_swa(uint32_t n_swa, llama_swa_type swa_type, llama_pos p0, llama_pos p1) {
++    static bool is_masked_swa(
++            uint32_t n_swa,
++            llama_swa_type swa_type,
++            llama_pos p0,
++            llama_pos p1,
++            uint32_t n_engram_sink = 4,
++            uint32_t n_engram_window_chunks = 2) {
+         assert(p0 >= 0 && p1 >= 0);
+ 
+         switch (swa_type) {
+@@ -584,6 +594,15 @@ struct llama_hparams {
                          return true;
                      }
                  } break;
 +            case LLAMA_SWA_TYPE_ENGRAM:
 +                {
-+                    // окно = [начало предыдущего чанка, p1]; первые llama_engram_n_sink позиций видны всегда
-+                    const llama_pos chunk = (llama_pos) n_swa / 2;
-+                    if (p0 >= llama_engram_n_sink && p0 < (p1 / chunk - 1) * chunk) {
++                    // окно = [начало самого раннего чанка окна, p1]; первые n_engram_sink позиций видны всегда
++                    const llama_pos wc = (llama_pos) (n_engram_window_chunks >= 2 ? n_engram_window_chunks : 2);
++                    const llama_pos chunk = (llama_pos) n_swa / wc;
++                    if (chunk > 0 && p0 >= (llama_pos) n_engram_sink && p0 < (p1 / chunk - (wc - 1)) * chunk) {
 +                        return true;
 +                    }
 +                } break;
@@ -574,7 +1156,7 @@ index 3e846be..0331557 100644
                  {
                      const int32_t half_n_swa = (int32_t) n_swa / 2;
 diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
-index 8ce8e01..8ab4597 100644
+index 8ce8e01..e9d271e 100644
 --- a/src/llama-kv-cache-iswa.cpp
 +++ b/src/llama-kv-cache-iswa.cpp
 @@ -70,7 +70,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -582,13 +1164,47 @@ index 8ce8e01..8ab4597 100644
      // note: the SWA cache is always padded to 256 for performance
      //       https://github.com/ggml-org/llama.cpp/issues/17037
 -    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
-+    const uint32_t n_sink = hparams.swa_type == LLAMA_SWA_TYPE_ENGRAM ? (uint32_t) llama_engram_n_sink : 0;
++    const uint32_t n_sink = hparams.swa_type == LLAMA_SWA_TYPE_ENGRAM ? hparams.n_engram_sink : 0;
 +    uint32_t size_swa = GGML_PAD(std::min(size_base, (hparams.n_swa + n_sink)*(unified ? n_seq_max : 1) + n_ubatch), 256);
  
      // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
      if (swa_full) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index c0166d3..d85ac27 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1091,7 +1091,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
+ 
+                         // SWA mask
+-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
++                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1,
++                                    hparams.n_engram_sink, hparams.n_engram_window_chunks)) {
+                             can_use = true;
+                         }
+                     }
+@@ -1842,7 +1843,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T *
+                 if (swa) {
+                     // see llama_non_causal_type
+                     const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
+-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
++                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1,
++                                args.hparams.n_engram_sink, args.hparams.n_engram_window_chunks)) {
+                         goto skip;
+                     }
+                 }
+@@ -2376,7 +2378,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+ 
+             // check the cell is not SWA-masked
+             if (add_cell && seq_id != -1) {
+-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
++                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id),
++                        hparams.n_engram_sink, hparams.n_engram_window_chunks);
+ 
+                 add_cell = !is_masked;
+             }
 diff --git a/src/models/models.h b/src/models/models.h
-index 128722e..efe7871 100644
+index 128722e..b5096eb 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -511,6 +511,7 @@ struct llama_model_qwen2 : public llama_model_base {
@@ -600,37 +1216,45 @@ index 128722e..efe7871 100644
          graph(const llm_graph_params & params);
      };
 diff --git a/src/models/qwen2.cpp b/src/models/qwen2.cpp
-index 7846a59..e4eade2 100644
+index 7846a59..68e2112 100644
 --- a/src/models/qwen2.cpp
 +++ b/src/models/qwen2.cpp
-@@ -1,8 +1,26 @@
+@@ -1,8 +1,34 @@
  #include "models.h"
 +#include "../llama-engram.h"
  
  void llama_model_qwen2::load_arch_hparams(llama_model_loader & ml) {
      ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
  
-+    // Engram (этап 1): локальное окно "предыдущий + текущий чанк" + sink-токены во всех слоях,
++    // Engram (этап 1): локальное окно из window_chunks чанков + sink-токены во всех слоях,
 +    // KV-кэш постоянного размера. Включается LLAMA_ENGRAM_CHUNK=<размер чанка>.
 +    if (const char * ec = getenv("LLAMA_ENGRAM_CHUNK")) {
 +        const int chunk = atoi(ec);
 +        if (chunk > 0) {
 +            if (const char * es = getenv("LLAMA_ENGRAM_SINKS")) {
-+                llama_engram_n_sink = atoi(es);
++                const int sinks = atoi(es);
++                hparams.n_engram_sink = (uint32_t) std::max(0, sinks);
 +            }
-+            hparams.n_swa    = 2 * chunk;
++            if (const char * ew = getenv("LLAMA_ENGRAM_WINDOW_CHUNKS")) {
++                const int wc = atoi(ew);
++                if (wc >= 2) {
++                    hparams.n_engram_window_chunks = (uint32_t) wc;
++                }
++            }
++            hparams.n_swa    = (uint32_t) chunk * hparams.n_engram_window_chunks;
 +            hparams.swa_type = LLAMA_SWA_TYPE_ENGRAM;
 +            hparams.set_swa_pattern(0); // окно во всех слоях
 +            hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
 +            hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
-+            LLAMA_LOG_INFO("%s: Engram: chunk = %d, window = prev+cur chunk, sinks = %d\n", __func__, chunk, llama_engram_n_sink);
++            LLAMA_LOG_INFO("%s: Engram: chunk = %d, window_chunks = %u, sinks = %u\n",
++                           __func__, chunk, hparams.n_engram_window_chunks, hparams.n_engram_sink);
 +        }
 +    }
 +
      switch (hparams.n_layer()) {
          case 24: type = hparams.n_embd == 1024 ? LLM_TYPE_0_5B : LLM_TYPE_1B; break;
          case 28: type = hparams.n_embd == 1536 ? LLM_TYPE_1_5B : LLM_TYPE_7B; break;
-@@ -47,10 +65,14 @@ void llama_model_qwen2::load_arch_tensors(llama_model_loader &) {
+@@ -47,10 +73,14 @@ void llama_model_qwen2::load_arch_tensors(llama_model_loader &) {
  }
  
  std::unique_ptr<llm_graph_context> llama_model_qwen2::build_arch_graph(const llm_graph_params & params) const {
@@ -647,7 +1271,7 @@ index 7846a59..e4eade2 100644
      const int64_t n_embd_head = hparams.n_embd_head_v();
  
      GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
-@@ -64,10 +86,31 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
+@@ -64,10 +94,37 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
      // inp_pos - contains the positions
      ggml_tensor * inp_pos = build_inp_pos();
  
@@ -663,14 +1287,20 @@ index 7846a59..e4eade2 100644
      ggml_tensor * inp_out_ids = build_inp_out_ids();
  
 +    // Engram (этап 2): слоты памяти для слоёв >= write_layer
-+    const auto & eng = llama_engram_get();
++    const auto eng = llama_engram_snapshot(params.ctx);
 +    llm_graph_input_engram * inp_eng = nullptr;
 +    if constexpr (iswa) {
 +        if (hparams.swa_type == LLAMA_SWA_TYPE_ENGRAM && eng.active(n_layer)) {
-+            auto ie = std::make_unique<llm_graph_input_engram>(true);
++            GGML_ASSERT(inp_attn->self_attn_mask_swa.raw != nullptr &&
++                        "Engram requires non-null SWA attention mask (LLAMA_KV_ROWS_DISABLE=1)");
++            GGML_ASSERT(inp_attn->self_attn_mask_swa.raw->ne[3] == 1 &&
++                        "Engram requires single-stream SWA mask");
++            const int64_t n_rows = inp_attn->self_attn_mask_swa.raw->ne[1];
++            auto ie = std::make_unique<llm_graph_input_engram>(
++                    params.ctx, eng.version, eng.write_layer, eng.n_slots_pad, eng.n_embd, n_rows, eng.adapters);
 +            ie->lat  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, eng.n_slots_pad);
 +            ie->pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, eng.n_slots_pad);
-+            ie->mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, eng.n_slots_pad, inp_attn->self_attn_mask_swa.raw->ne[1], 1, 1);
++            ie->mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, eng.n_slots_pad, n_rows, 1, 1);
 +            ggml_set_input(ie->lat); ggml_set_input(ie->pos); ggml_set_input(ie->mask);
 +            ggml_set_name(ie->lat, "engram_lat");
 +            inp_eng = (llm_graph_input_engram *) res->add_input(std::move(ie));
@@ -680,7 +1310,7 @@ index 7846a59..e4eade2 100644
      for (int il = 0; il < n_layer; ++il) {
          ggml_tensor * inpSA = inpL;
  
-@@ -90,9 +133,29 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
+@@ -90,9 +147,53 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
              cb(Kcur, "Kcur", il);
              cb(Vcur, "Vcur", il);
  
@@ -693,10 +1323,34 @@ index 7846a59..e4eade2 100644
 +                    // латент -> адаптер слоя -> свои attn_norm, wk/wv -> RoPE на виртуальной позиции
 +                    ggml_tensor * hm = ggml_mul_mat(ctx0, eng.adapters[il], inp_eng->lat);
 +                    hm = build_norm(hm, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
-+                    auto [Qm, Km, Vm] = build_qkv(model.layers[il], hm, n_embd_head, n_head, n_embd_head, n_head_kv,
-+                                                  n_embd_head, n_head_kv, il, /*reshape =*/ false);
-+                    GGML_UNUSED(Qm);
 +                    const int64_t n_mem = eng.n_slots_pad;
++                    ggml_tensor * Km = nullptr;
++                    ggml_tensor * Vm = nullptr;
++                    if (model.layers[il].wqkv) {
++                        const int64_t n_embd_q = n_embd_head * n_head;
++                        const int64_t n_embd_k = n_embd_head * n_head_kv;
++                        const int64_t n_embd_v = n_embd_head * n_head_kv;
++                        ggml_tensor * qkv = build_lora_mm(model.layers[il].wqkv, hm);
++                        if (model.layers[il].wqkv_b) {
++                            qkv = ggml_add(ctx0, qkv, model.layers[il].wqkv_b);
++                        } else if (model.layers[il].wq_b && model.layers[il].wk_b && model.layers[il].wv_b) {
++                            ggml_tensor * qkv_b = ggml_concat(ctx0,
++                                    ggml_concat(ctx0, model.layers[il].wq_b, model.layers[il].wk_b, 0),
++                                    model.layers[il].wv_b, 0);
++                            qkv = ggml_add(ctx0, qkv, qkv_b);
++                        }
++                        Km = ggml_view_2d(ctx0, qkv, n_embd_k, n_mem, qkv->nb[1], ggml_row_size(qkv->type, n_embd_q));
++                        Vm = ggml_view_2d(ctx0, qkv, n_embd_v, n_mem, qkv->nb[1], ggml_row_size(qkv->type, n_embd_q + n_embd_k));
++                    } else {
++                        Km = build_lora_mm(model.layers[il].wk, hm);
++                        if (model.layers[il].wk_b) {
++                            Km = ggml_add(ctx0, Km, model.layers[il].wk_b);
++                        }
++                        Vm = build_lora_mm(model.layers[il].wv, hm);
++                        if (model.layers[il].wv_b) {
++                            Vm = ggml_add(ctx0, Vm, model.layers[il].wv_b);
++                        }
++                    }
 +                    Km = ggml_reshape_3d(ctx0, ggml_cont(ctx0, Km), n_embd_head, n_head_kv, n_mem);
 +                    Vm = ggml_reshape_3d(ctx0, ggml_cont(ctx0, Vm), n_embd_head, n_head_kv, n_mem);
 +                    Km = build_rope(Km, inp_eng->pos, il);
@@ -713,7 +1367,7 @@ index 7846a59..e4eade2 100644
          }
          if (il == n_layer - 1 && inp_out_ids) {
              cur   = ggml_get_rows(ctx0,   cur, inp_out_ids);
-@@ -141,3 +204,6 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
+@@ -141,3 +242,6 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }

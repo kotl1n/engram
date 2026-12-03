@@ -23,32 +23,72 @@ import torch.nn.functional as F
 
 from convert_hf import load
 from engram.qwen import QwenEngramState, qwen_step
+from ruler_eval import _head_logits
+
+
+def _sync(dev):
+    if dev == "cuda":
+        torch.cuda.synchronize()
+
+
+def _resolve_eos_id(model_dir, tok):
+    for tok_str in ("<|endoftext|>", "<|im_end|>", "</s>", "<eos>"):
+        tid = tok.token_to_id(tok_str)
+        if tid is not None:
+            return tid
+    cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    if os.path.exists(cfg_path):
+        with open(cfg_path, encoding="utf-8") as f:
+            tcfg = json.load(f)
+        eos_tok = tcfg.get("eos_token")
+        if isinstance(eos_tok, dict):
+            eos_tok = eos_tok.get("content")
+        if isinstance(eos_tok, str):
+            return tok.token_to_id(eos_tok)
+    return None
+
+
+def _safe_corr(a, b):
+    a_arr, b_arr = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    fin = np.isfinite(a_arr) & np.isfinite(b_arr)
+    if fin.sum() < 2:
+        return None
+    aa, bb = a_arr[fin], b_arr[fin]
+    if np.std(aa) == 0 or np.std(bb) == 0:
+        return None
+    return round(float(np.corrcoef(aa, bb)[0, 1]), 4)
 
 
 @torch.no_grad()
-def nll_engram(m, x, block, memory=True, route_every=128):
+def nll_engram(m, x, block, memory=True, route_every=None):
     c = m.c
     rk0, re0 = c.reread_k, c.route_every
-    if not memory:
-        c.reread_k = 0
-    c.route_every = route_every
-    L = x.shape[1] - 1
-    st = QwenEngramState(m, 1, x.device, capacity=L // c.chunk + 16, rr_cache=16)
-    st.compact = True
-    out = np.zeros(L, np.float32)
-    for i in range(0, L - L % c.chunk, block):
-        j = min(i + block, L - L % c.chunk)
-        lo = qwen_step(st, x[:, i:j])
-        out[i:j] = F.cross_entropy(lo[0].float(), x[0, i + 1:j + 1], reduction="none").cpu().numpy()
-    c.reread_k, c.route_every = rk0, re0
-    n = L - L % c.chunk
-    return out[:n]
+    try:
+        if not memory:
+            c.reread_k = 0
+        if route_every is not None:
+            c.route_every = route_every
+        L = x.shape[1] - 1
+        st = QwenEngramState(m, 1, x.device, capacity=L // c.chunk + 16, rr_cache=16)
+        st.compact = True
+        out = np.zeros(L, np.float32)
+        try:
+            for i in range(0, L - L % c.chunk, block):
+                j = min(i + block, L - L % c.chunk)
+                lo = qwen_step(st, x[:, i:j])
+                out[i:j] = F.cross_entropy(lo[0].float(), x[0, i + 1:j + 1], reduction="none").cpu().numpy()
+        finally:
+            if hasattr(st.store, "close"):
+                st.store.close()
+        n = L - L % c.chunk
+        return out[:n]
+    finally:
+        c.reread_k, c.route_every = rk0, re0
 
 
 @torch.no_grad()
 def nll_full_sliding(m, x, ctx, n):
     """Каждый токен видит до ctx предыдущих: окна длины ctx с шагом ctx/2, считаем вторую половину."""
-    W = m.embed_tokens.weight
     stride = ctx // 2
     out = np.zeros(n, np.float32)
     for s in range(0, n, stride):
@@ -58,7 +98,7 @@ def nll_full_sliding(m, x, ctx, n):
         k0 = s - a                                   # с какой позиции окна считаем
         for i in range(k0, e - a, 4096):
             i2 = min(i + 4096, e - a)
-            lg = (h[i:i2] @ W.T).float()
+            lg = _head_logits(m, h[i:i2]).float()
             out[a + i:a + i2] = F.cross_entropy(lg, x[0, a + i + 1:a + i2 + 1], reduction="none").cpu().numpy()
         del h
     return out
@@ -80,26 +120,31 @@ def main():
     m.no_slots = True
     m.c.window_chunks = a.window_chunks
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
-    eos = tok.token_to_id("<|endoftext|>")
+    eos = _resolve_eos_id(a.model, tok)
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
+    if len(data) <= a.length + 2:
+        raise ValueError(f"data length {len(data)} too small for length={a.length}")
     s0 = a.start if a.start >= 0 else int(np.random.default_rng(a.seed).integers(0, len(data) - a.length - 2))
     seg = data[s0:s0 + a.length + 1].astype(np.int64)
     x = torch.from_numpy(seg).to(a.device)[None]
     n = a.length - a.length % m.c.chunk
     res = {}
     for meth in a.methods:
-        t0 = time.time()
+        _sync(a.device); t0 = time.perf_counter()
         if meth == "engram":
             res[meth] = nll_engram(m, x, a.block, True)
         elif meth == "local":
             res[meth] = nll_engram(m, x, a.block, False)
         elif meth.startswith("full"):
             res[meth] = nll_full_sliding(m, x, int(meth[4:-1]) * 1024, n)
+        else:
+            raise ValueError(f"Unknown method: {meth}")
+        _sync(a.device)
         res[meth] = res[meth][:n]
-        print(json.dumps(dict(method=meth, nll=round(float(res[meth].mean()), 4), sec=round(time.time() - t0, 1))), flush=True)
+        print(json.dumps(dict(method=meth, nll=round(float(res[meth].mean()), 4), sec=round(time.perf_counter() - t0, 1))), flush=True)
 
     # границы книг (позиция токена eos внутри куска); предсказание eos и токена после него исключаем
-    eos_pos = np.where(seg[:n + 1] == eos)[0]
+    eos_pos = np.where(seg[:n + 1] == eos)[0] if eos is not None else np.array([], dtype=np.int64)
     mask = np.ones(n, bool)
     for p in eos_pos:
         for q in (p - 1, p):
@@ -112,17 +157,28 @@ def main():
     out = dict(start=int(s0), n=int(n), n_books=int(len(eos_pos) + 1), book_bounds=[int(p) for p in eos_pos])
     # 1) по бинам позиции
     nb = n // a.bin
-    bins = {k: [float(v[i * a.bin:(i + 1) * a.bin][mask[i * a.bin:(i + 1) * a.bin]].mean()) for i in range(nb)] for k, v in res.items()}
+    bins = {}
+    for k, v in res.items():
+        row = []
+        for i in range(nb):
+            ms = mask[i * a.bin:(i + 1) * a.bin]
+            row.append(float(v[i * a.bin:(i + 1) * a.bin][ms].mean()) if ms.any() else float("nan"))
+        bins[k] = row
     out["bin"] = a.bin
-    out["bins"] = {k: [round(b, 4) for b in v] for k, v in bins.items()}
+    out["bins"] = {k: [None if not np.isfinite(b) else round(b, 4) for b in v] for k, v in bins.items()}
     ks = list(res)
-    out["bin_std"] = {k: round(float(np.std(bins[k])), 4) for k in ks}
+    out["bin_std"] = {k: (round(float(np.nanstd(bins[k])), 4) if np.isfinite(bins[k]).any() else None) for k in ks}
     if "engram" in bins:
         for ref in ks:
             if ref != "engram":
-                d = np.array(bins["engram"]) - np.array(bins[ref])
-                out[f"engram_minus_{ref}"] = dict(mean=round(float(d.mean()), 4), std=round(float(d.std()), 4),
-                                                  corr=round(float(np.corrcoef(bins["engram"], bins[ref])[0, 1]), 4))
+                eb, rb = np.array(bins["engram"]), np.array(bins[ref])
+                fin = np.isfinite(eb) & np.isfinite(rb)
+                d = eb[fin] - rb[fin]
+                out[f"engram_minus_{ref}"] = dict(
+                    mean=round(float(d.mean()), 4) if d.size else None,
+                    std=round(float(d.std()), 4) if d.size else None,
+                    corr=_safe_corr(eb, rb),
+                )
     # 2) по позиции внутри книги
     edges = [0, 512, 2048, 8192, 32768, 131072, 1 << 30]
     out["in_book_edges"] = edges
@@ -143,10 +199,11 @@ def main():
     if books and "engram" in res:
         for ref in ks:
             if ref != "engram":
-                e = np.array([bk["engram"] for bk in books]); r = np.array([bk[ref] for bk in books])
-                out[f"books_corr_engram_{ref}"] = round(float(np.corrcoef(e, r)[0, 1]), 4)
+                e = [bk["engram"] for bk in books]; r = [bk[ref] for bk in books]
+                out[f"books_corr_engram_{ref}"] = _safe_corr(e, r)
     out["book_nll_spread"] = {k: [round(float(min(bk[k] for bk in books)), 3), round(float(max(bk[k] for bk in books)), 3)] for k in ks} if books else {}
-    json.dump(out, open(a.out, "w"), ensure_ascii=False, indent=1)
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=1)
     np.savez_compressed(os.path.splitext(a.out)[0] + ".npz", **res, mask=mask, pos_in_book=pos_in_book, book_id=book_id)
     print(json.dumps({k: out[k] for k in out if k not in ("bins", "books", "book_bounds")}, ensure_ascii=False), flush=True)
     print("NLLA_DONE", flush=True)

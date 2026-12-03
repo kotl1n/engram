@@ -41,12 +41,29 @@ class EngramConfig:
                              #    перекрывается генерацией целого чанка
 
     def __post_init__(self):
+        assert self.vocab_size > 0
+        assert self.d_model > 0
+        assert self.n_layer > 0
+        assert self.n_head > 0
+        assert self.mlp_mult > 0
+        assert self.dropout >= 0.0
+        assert self.chunk > 0
+        assert self.slots > 0
+        assert self.d_latent > 0
+        assert self.d_sig > 0
+        assert self.top_k > 0
+        assert self.reread_k >= 0
+        assert self.reader_layers > 0
+        assert self.sel_k > 0
         assert self.d_model % self.n_head == 0
         assert self.mode in ("engram", "local", "full")
         assert 1 <= self.write_layer < self.n_layer
         assert self.route_lag in (1, 2)
         assert self.reread_k <= self.top_k
         assert self.window_chunks >= 2
+        if self.reread_k > 0:
+            r_heads = max(1, self.d_latent // 64)
+            assert self.d_latent % r_heads == 0, f"d_latent ({self.d_latent}) must be divisible by {r_heads}"
         assert self.mem_mode in ("latent", "kv", "sel", "kvsel")
         assert self.mem_mode == "latent" or self.attn_impl == "flex", "mem_mode=kv реализован только в attn_impl=flex"
         assert self.window_chunks == 2 or self.attn_impl == "flex" or self.mode == "full", \

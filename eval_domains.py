@@ -32,14 +32,24 @@ def load(path, dev):
     return m
 
 
-def prev_dist(x):
-    """x [T] -> расстояние до прошлого появления того же токена (-1, если не было)."""
+def prev_dist(x, eos_id=None):
+    """x [T] -> расстояние до прошлого появления того же токена (-1, если не было в документе)."""
     last, out = {}, np.full(len(x), -1, np.int64)
     for i, t in enumerate(x.tolist()):
+        if eos_id is not None and eos_id >= 0 and t == eos_id:
+            last.clear()
+            continue
         if t in last:
             out[i] = i - last[t]
         last[t] = i
     return out
+
+
+def doc_mask(s, eos_id):
+    """Маска валидных предсказаний (исключает сам EOS и первый токен после EOS)."""
+    if eos_id is None or eos_id < 0:
+        return np.ones(len(s) - 1, bool)
+    return (s[1:] != eos_id) & (s[:-1] != eos_id)
 
 
 @torch.no_grad()
@@ -63,40 +73,53 @@ def main():
     ap.add_argument("--ckpt", nargs="+", required=True); ap.add_argument("--val", nargs="+", required=True)
     ap.add_argument("--ctx", type=int, nargs="+", default=[4096]); ap.add_argument("--n", type=int, default=4)
     ap.add_argument("--common", type=int, default=1000, help="столько самых частых токенов не считаются редкими")
+    ap.add_argument("--eos_id", type=int, default=50256, help="токен границы документа (-1 чтобы отключить)")
     ap.add_argument("--seed", type=int, default=0); ap.add_argument("--out")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
+    torch._dynamo.config.cache_size_limit = max(64, torch._dynamo.config.cache_size_limit)
     res = []
     for vpath in a.val:
         dom = os.path.splitext(os.path.basename(vpath))[0].replace("mix_val_", "")
         val = np.memmap(vpath, dtype=np.uint16, mode="r")
-        common = set(np.argsort(np.bincount(val, minlength=50304))[::-1][:a.common].tolist())
+        minlen = max(50304, int(val.max()) + 1) if len(val) > 0 else 50304
+        common = set(np.argsort(np.bincount(val, minlength=minlen))[::-1][:a.common].tolist())
+        if a.eos_id >= 0:
+            common.add(a.eos_id)
         for ctx in a.ctx:
             if len(val) < ctx + 2:
                 continue
             g = np.random.default_rng(a.seed + ctx)
             starts = g.integers(0, len(val) - ctx - 1, a.n)
             segs = [val[s:s + ctx + 1].astype(np.int64) for s in starts]
-            dists = [prev_dist(s[1:]) for s in segs]
+            dists = [prev_dist(s, a.eos_id)[1:] for s in segs]
+            masks = [doc_mask(s, a.eos_id) for s in segs]
             rare = [np.array([t not in common for t in s[1:].tolist()]) for s in segs]
             for ck in a.ckpt:
+                torch._dynamo.reset()
                 m = load(ck, a.device)
-                N, A = [], []
-                for s in segs:
-                    nl, ac = nll_tokens(m, s, a.device); N.append(nl); A.append(ac)
-                N, A, D, R = map(np.concatenate, (N, A, dists, rare))
-                rep = {}
-                for name, lo, hi in BUCKETS:
-                    sel = R & ((D == -1) if lo < 0 else ((D >= lo) & (D < hi)))
-                    if sel.sum() >= 50:
-                        rep[name] = [round(float(N[sel].mean()), 3), int(sel.sum())]
-                r = dict(domain=dom, ctx=ctx, ckpt=ck, mode=m.cfg.mode, n_layer=m.cfg.n_layer,
-                         window_chunks=m.cfg.window_chunks, params_M=round(m.num_params() / 1e6, 1),
-                         nll=round(float(N.mean()), 4), acc=round(float(A.mean()), 4), rep=rep)
-                print(json.dumps(r), flush=True); res.append(r)
-                del m; torch.cuda.empty_cache()
+                try:
+                    N, A = [], []
+                    for s in segs:
+                        nl, ac = nll_tokens(m, s, a.device); N.append(nl); A.append(ac)
+                    N, A, D, M, R = map(np.concatenate, (N, A, dists, masks, rare))
+                    rep = {}
+                    for name, lo, hi in BUCKETS:
+                        sel = M & R & ((D == -1) if lo < 0 else ((D >= lo) & (D < hi)))
+                        if sel.sum() >= 50:
+                            rep[name] = [round(float(N[sel].mean()), 3), int(sel.sum())]
+                    r = dict(domain=dom, ctx=ctx, ckpt=ck, mode=m.cfg.mode, n_layer=m.cfg.n_layer,
+                             window_chunks=m.cfg.window_chunks, params_M=round(m.num_params() / 1e6, 1),
+                             nll=round(float(N[M].mean()), 4), acc=round(float(A[M].mean()), 4), rep=rep)
+                    print(json.dumps(r), flush=True); res.append(r)
+                finally:
+                    del m
+                    torch._dynamo.reset()
+                    if a.device == "cuda":
+                        torch.cuda.empty_cache()
     if a.out:
-        json.dump(res, open(a.out, "w"), indent=1)
+        with open(a.out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=1)
 
 
 if __name__ == "__main__":

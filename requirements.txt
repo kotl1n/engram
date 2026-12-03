@@ -1,5 +1,8 @@
-torch>=2.3
+torch>=2.5
 numpy
-# для текстовых данных:
-# datasets
-# tiktoken
+safetensors
+tokenizers
+huggingface_hub
+datasets
+tiktoken
+pytest

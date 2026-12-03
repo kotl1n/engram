@@ -22,7 +22,7 @@
 
 Обучаемые части: writer (запросы пулинга), router, U_l. Учатся дистилляцией (KL к исходной модели).
 """
-import json, math, os, time
+import json, math, os, threading, time, warnings
 from dataclasses import dataclass, asdict, field
 import numpy as np
 from collections import OrderedDict
@@ -45,6 +45,10 @@ class QwenEngramConfig:
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1e6
     tie_word_embeddings: bool = True
+    head_dim: int = 0
+    attention_bias: bool = True
+    qk_norm: bool = False
+    rope_scaling: dict | None = None
     # engram
     chunk: int = 128
     sinks: int = 4
@@ -58,35 +62,83 @@ class QwenEngramConfig:
     window_chunks: int = 2   # точное окно при пошаговом инференсе: текущий + (window_chunks-1) предыдущих чанков
     mem_bias: str = "logp"   # смещение внимания на память: logp | renorm (log p среди выбранных k) | zero
 
-    @property
-    def head_dim(self):
-        return self.hidden_size // self.num_attention_heads
+    def __post_init__(self):
+        assert self.window_chunks >= 2, f"window_chunks must be >= 2, got {self.window_chunks}"
+        assert self.route_every == 0 or self.chunk % self.route_every == 0, (
+            f"chunk ({self.chunk}) must be divisible by route_every ({self.route_every})"
+        )
+        assert self.sinks <= self.chunk, f"sinks ({self.sinks}) must be <= chunk ({self.chunk})"
+        if self.head_dim <= 0:
+            assert self.hidden_size % self.num_attention_heads == 0
+            self.head_dim = self.hidden_size // self.num_attention_heads
 
     @classmethod
     def from_hf(cls, hf: dict, **kw):
         rope = hf.get("rope_parameters") or {}
         theta = rope.get("rope_theta", hf.get("rope_theta", 10000.0))
+        rope_scaling = hf.get("rope_scaling") or (rope if ("rope_type" in rope or "type" in rope) else None)
+        is_qwen3 = hf.get("model_type") == "qwen3"
+        attn_bias = hf.get("attention_bias", not is_qwen3)
+        qk_norm = hf.get("qk_norm", is_qwen3)
+        if hf.get("use_sliding_window") and hf.get("sliding_window"):
+            warnings.warn(f"sliding_window={hf.get('sliding_window')} in config.json is not enforced; using Engram window")
         return cls(vocab_size=hf["vocab_size"], hidden_size=hf["hidden_size"],
                    intermediate_size=hf["intermediate_size"], num_hidden_layers=hf["num_hidden_layers"],
                    num_attention_heads=hf["num_attention_heads"], num_key_value_heads=hf["num_key_value_heads"],
                    rms_norm_eps=hf["rms_norm_eps"], rope_theta=theta,
-                   tie_word_embeddings=hf.get("tie_word_embeddings", True), **kw)
+                   tie_word_embeddings=hf.get("tie_word_embeddings", True),
+                   head_dim=hf.get("head_dim") or 0,
+                   attention_bias=attn_bias, qk_norm=qk_norm, rope_scaling=rope_scaling, **kw)
 
 
 # ----------------------------------------------------------------------------
-ROPE_FP32 = os.environ.get("ENGRAM_ROPE_FP32", "0") == "1"   # проверить на 1M, потом включить
+ROPE_FP32 = os.environ.get("ENGRAM_ROPE_FP32", "1") == "1"
 
 
-def rope_cs(pos, dh, theta, dtype):
+def _rope_inv_and_scale(dh, theta, device, pos, rope_scaling=None):
+    inv = 1.0 / (theta ** (torch.arange(0, dh, 2, device=device, dtype=torch.float64) / dh))
+    mscale = 1.0
+    if rope_scaling:
+        rtype = rope_scaling.get("rope_type") or rope_scaling.get("type")
+        factor = float(rope_scaling.get("factor", 1.0))
+        if rtype == "linear":
+            inv = inv / factor
+        elif rtype == "dynamic":
+            orig = float(rope_scaling.get("original_max_position_embeddings", 32768))
+            seq_len = float(pos.max().item() + 1) if pos.numel() else orig
+            if seq_len > orig:
+                base = theta * ((factor * seq_len / orig) - (factor - 1.0)) ** (dh / (dh - 2))
+                inv = 1.0 / (base ** (torch.arange(0, dh, 2, device=device, dtype=torch.float64) / dh))
+        elif rtype == "yarn":
+            orig = float(rope_scaling.get("original_max_position_embeddings", 32768))
+            beta_fast = float(rope_scaling.get("beta_fast", 32.0))
+            beta_slow = float(rope_scaling.get("beta_slow", 1.0))
+            def _find_dim(num_rot):
+                return (dh * math.log(orig / (num_rot * 2 * math.pi))) / (2 * math.log(theta))
+            low = max(math.floor(_find_dim(beta_fast)), 0)
+            high = min(math.ceil(_find_dim(beta_slow)), dh // 2 - 1)
+            if low == high:
+                high += 0.001
+            dim_idx = torch.arange(0, dh // 2, device=device, dtype=torch.float64)
+            smooth = 1.0 - torch.clamp((dim_idx - low) / (high - low), 0.0, 1.0)
+            inv = (inv / factor) * (1.0 - smooth) + inv * smooth
+            if "attention_factor" in rope_scaling and rope_scaling["attention_factor"] is not None:
+                mscale = float(rope_scaling["attention_factor"])
+            elif factor > 1.0:
+                mscale = 0.1 * math.log(factor) + 1.0
+        elif rtype and rtype != "default":
+            warnings.warn(f"Unsupported rope_scaling type {rtype!r}; using unscaled RoPE")
+    return inv, mscale
+
+
+def rope_cs(pos, dh, theta, dtype, rope_scaling=None):
     # углы в float64: на позициях ~10^6 у float32 ошибка фазы быстрых частот ~0.05 рад.
-    # cos/sin и сам поворот — в float32 (ROPE_FP32): в bf16 на больших позициях ошибка ~0.4% во всех
-    # измерениях q и k, ~±1 в логитах внимания.
     if ROPE_FP32:
         dtype = torch.float32
-    inv = 1.0 / (theta ** (torch.arange(0, dh, 2, device=pos.device, dtype=torch.float64) / dh))
+    inv, mscale = _rope_inv_and_scale(dh, theta, pos.device, pos, rope_scaling)
     f = pos.double()[..., None] * inv
     f = torch.cat([f, f], -1)
-    return f.cos().to(dtype), f.sin().to(dtype)
+    return (f.cos() * mscale).to(dtype), (f.sin() * mscale).to(dtype)
 
 
 def rot(x, cos, sin):  # HF rotate_half; x [..., L, dh], cos/sin broadcastable [..., L, dh]
@@ -115,10 +167,12 @@ class Layer(nn.Module):
         self.H, self.KV, self.dh = H, KV, dh
         self.input_layernorm = RMSNorm(D, c.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(D, c.rms_norm_eps)
-        self.q_proj = nn.Linear(D, H * dh, bias=True)
-        self.k_proj = nn.Linear(D, KV * dh, bias=True)
-        self.v_proj = nn.Linear(D, KV * dh, bias=True)
+        self.q_proj = nn.Linear(D, H * dh, bias=c.attention_bias)
+        self.k_proj = nn.Linear(D, KV * dh, bias=c.attention_bias)
+        self.v_proj = nn.Linear(D, KV * dh, bias=c.attention_bias)
         self.o_proj = nn.Linear(H * dh, D, bias=False)
+        self.q_norm = RMSNorm(dh, c.rms_norm_eps) if c.qk_norm else None
+        self.k_norm = RMSNorm(dh, c.rms_norm_eps) if c.qk_norm else None
         self.gate_proj = nn.Linear(D, c.intermediate_size, bias=False)
         self.up_proj = nn.Linear(D, c.intermediate_size, bias=False)
         self.down_proj = nn.Linear(c.intermediate_size, D, bias=False)
@@ -129,6 +183,9 @@ class Layer(nn.Module):
         q = self.q_proj(x).view(*sh, self.H, self.dh).transpose(-2, -3)
         k = self.k_proj(x).view(*sh, self.KV, self.dh).transpose(-2, -3)
         v = self.v_proj(x).view(*sh, self.KV, self.dh).transpose(-2, -3)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
         return q, k, v
 
     def kv_of(self, h):
@@ -183,14 +240,21 @@ class Router(nn.Module):
 
 # ----------------------------------------------------------------------------
 class QwenEngram(nn.Module):
-    def __init__(self, c: QwenEngramConfig):
+    def __init__(self, c: QwenEngramConfig, meta_base: bool = False):
         super().__init__()
         self.c = c
         D = c.hidden_size
-        self.embed_tokens = nn.Embedding(c.vocab_size, D)
-        self.layers = nn.ModuleList([Layer(c) for _ in range(c.num_hidden_layers)])
-        self.norm = RMSNorm(D, c.rms_norm_eps)
-        self.lm_head = None if c.tie_word_embeddings else nn.Linear(D, c.vocab_size, bias=False)
+        if meta_base:
+            with torch.device("meta"):
+                self.embed_tokens = nn.Embedding(c.vocab_size, D)
+                self.layers = nn.ModuleList([Layer(c) for _ in range(c.num_hidden_layers)])
+                self.norm = RMSNorm(D, c.rms_norm_eps)
+                self.lm_head = None if c.tie_word_embeddings else nn.Linear(D, c.vocab_size, bias=False)
+        else:
+            self.embed_tokens = nn.Embedding(c.vocab_size, D)
+            self.layers = nn.ModuleList([Layer(c) for _ in range(c.num_hidden_layers)])
+            self.norm = RMSNorm(D, c.rms_norm_eps)
+            self.lm_head = None if c.tie_word_embeddings else nn.Linear(D, c.vocab_size, bias=False)
         # --- новые обучаемые модули ---
         self.writer = Writer(c)
         self.router = Router(c)
@@ -211,30 +275,49 @@ class QwenEngram(nn.Module):
     @classmethod
     def from_pretrained(cls, path, dtype=torch.bfloat16, **kw):
         from safetensors.torch import load_file
-        hf = json.load(open(os.path.join(path, "config.json")))
+        with open(os.path.join(path, "config.json")) as f:
+            hf = json.load(f)
         c = QwenEngramConfig.from_hf(hf, **kw)
-        m = cls(c)
-        sd = {}
-        for fn in sorted(os.listdir(path)):
-            if fn.endswith(".safetensors"):
-                sd.update(load_file(os.path.join(path, fn)))
-        ren = {}
-        for k, v in sd.items():
-            k2 = k.replace("model.", "", 1) if k.startswith("model.") else k
-            k2 = k2.replace("self_attn.", "").replace("mlp.", "")
-            ren[k2] = v
-        missing, unexpected = m.load_state_dict(ren, strict=False)
-        missing = [k for k in missing if not k.startswith(("writer", "router", "adapters"))]
+        index_path = os.path.join(path, "model.safetensors.index.json")
+        if os.path.exists(index_path):
+            with open(index_path) as f:
+                idx = json.load(f)
+            files = sorted(set(idx["weight_map"].values()))
+        elif os.path.exists(os.path.join(path, "model.safetensors")):
+            files = ["model.safetensors"]
+        else:
+            files = [fn for fn in sorted(os.listdir(path)) if fn.endswith(".safetensors")]
+        if not files:
+            raise FileNotFoundError(f"No .safetensors weight files found in {path}")
+        m = cls(c, meta_base=True)
+        loaded = set()
+        unexpected = []
+        for fn in files:
+            shard = load_file(os.path.join(path, fn), device="cpu")
+            ren = {}
+            for k, v in shard.items():
+                k2 = k.replace("model.", "", 1) if k.startswith("model.") else k
+                k2 = k2.replace("self_attn.", "").replace("mlp.", "")
+                if k2 == "lm_head.weight" and c.tie_word_embeddings:
+                    continue
+                ren[k2] = v.to(dtype) if v.dtype != dtype else v
+            _, unexp = m.load_state_dict(ren, strict=False, assign=True)
+            unexpected.extend(unexp)
+            loaded.update(ren.keys())
+            del shard, ren
+        base_keys = {k for k, _ in m.named_parameters() if not k.startswith(("writer.", "router.", "adapters."))}
+        missing = sorted(base_keys - loaded)
         assert not missing and not unexpected, (missing, unexpected)
-        m = m.to(dtype)
         m.writer.float(); m.router.float(); m.adapters.float()  # новые модули учатся в fp32
         for p in m.base_parameters():
             p.requires_grad_(False)
         return m
 
+    def project(self, h):
+        return h @ self.embed_tokens.weight.T if self.lm_head is None else self.lm_head(h)
+
     def logits(self, x):
-        x = self.norm(x)
-        return x @ self.embed_tokens.weight.T if self.lm_head is None else self.lm_head(x)
+        return self.project(self.norm(x))
 
     # ------------------------------------------------- исходная модель (учитель)
     def forward_plain(self, ids, pos=None, key_mask=None, keep_last=0, return_logits=True, return_hidden=False,
@@ -251,7 +334,7 @@ class QwenEngram(nn.Module):
         if pos is None:
             pos = torch.arange(L, device=ids.device)[None].expand(N, L)
         x = self.embed_tokens(ids)
-        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)  # [N,L,dh]
+        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype, c.rope_scaling)  # [N,L,dh]
         cos, sin = cos[:, None], sin[:, None]
         mask = None
         if key_mask is not None:
@@ -263,7 +346,7 @@ class QwenEngram(nn.Module):
             assert key_mask is None
             i = torch.arange(L, device=ids.device)
             ci = i // c.chunk
-            lmask = (i[None, :] <= i[:, None]) & ((i[None, :] < c.sinks) | (ci[None, :] >= ci[:, None] - 1))
+            lmask = (i[None, :] <= i[:, None]) & ((i[None, :] < c.sinks) | (ci[None, :] >= ci[:, None] - (c.window_chunks - 1)))
             lmask = lmask[None, None]
         kvs = []
         rep = c.num_attention_heads // c.num_key_value_heads
@@ -337,8 +420,9 @@ class QwenEngram(nn.Module):
         fin = torch.isfinite(logp)
         if mode == "zero":
             return torch.where(fin, torch.zeros_like(logp), logp)
-        lse = torch.logsumexp(logp, -1, keepdim=True)
-        return torch.where(fin, logp - torch.where(torch.isfinite(lse), lse, torch.zeros_like(lse)), logp)
+        safe_lp = torch.where(fin, logp, torch.zeros_like(logp)).masked_fill(~fin, -1e30)
+        lse = torch.logsumexp(safe_lp, -1, keepdim=True)
+        return torch.where(fin, logp - lse, logp)
 
     # ------------------------------------------------------- engram-внимание
     def _attend(self, layer, q, parts, rep):
@@ -354,7 +438,7 @@ class QwenEngram(nn.Module):
         layer = self.layers[l]
         a = self.adapters[str(l)]
         k, v = layer.kv_of(a(z.to(a.weight.dtype)).to(z.dtype))
-        cos, sin = rope_cs(vpos[:, None].expand(-1, k.shape[-2]), self.c.head_dim, self.c.rope_theta, k.dtype)
+        cos, sin = rope_cs(vpos[:, None].expand(-1, k.shape[-2]), self.c.head_dim, self.c.rope_theta, k.dtype, self.c.rope_scaling)
         return rot(k, cos[:, None], sin[:, None]), v
 
     @torch.no_grad()
@@ -419,6 +503,23 @@ class QwenEngram(nn.Module):
         kvs = self.reread_kv(seq, pp, km)
         return [(k.view(B, nC, *k.shape[1:]), v.view(B, nC, *v.shape[1:])) for k, v in kvs]
 
+    @staticmethod
+    def _local_masks(nC, C, Rb, S, W_win, dev):
+        nb = C // Rb
+        G = nC * nb
+        i = torch.arange(C, device=dev)[:, None]
+        j = torch.arange(W_win * C, device=dev)[None, :]
+        base_prev = (W_win - 1) * C
+        lm = torch.zeros(nC, C, W_win * C, device=dev)
+        lm.masked_fill_(~((j < base_prev) | ((j - base_prev) <= i))[None], NEG)
+        for ch in range(min(nC, W_win - 1)):
+            lm[ch, :, :(W_win - 1 - ch) * C] = NEG
+        lmb = lm.view(nC, nb, Rb, W_win * C).reshape(G, Rb, W_win * C)
+        sink_b = torch.zeros(nC, 1, S, device=dev)
+        sink_b[:W_win] = NEG  # для чанков < W_win sinks уже в окне
+        sink_b = sink_b.repeat_interleave(nb, 0)  # [G,1,S]
+        return lmb, sink_b
+
     def forward(self, ids, return_aux=False, return_hidden=False, checkpoint=False, route_override=None):
         """
         route_override(qr [B,G,ds], sig [B,nC,ds], n_valid [G]) -> (idx, logp) [B',G,k]: свой выбор
@@ -426,86 +527,83 @@ class QwenEngram(nn.Module):
         с разной памятью считаются одним батчем (нижние слои и перечитывание — один раз).
         Параллельный engram-forward (обучение/оценка). ids [B,T], T кратно chunk.
         Роутинг на уровне блоков из route_every токенов: блок g выбирает память по скрытому
-        состоянию последнего токена блока g-1; кандидаты — чанки <= (чанк блока) - 2.
+        состоянию последнего токена блока g-1; кандидаты — чанки <= (чанк блока) - window_chunks.
         """
         c = self.c
         B, T = ids.shape
-        C, S, W, M = c.chunk, c.sinks, c.write_layer, c.slots
+        C, S, W, M, W_win = c.chunk, c.sinks, c.write_layer, c.slots, c.window_chunks
         Rb = c.route_every or C
         assert T % C == 0 and C % Rb == 0
         nC, nb = T // C, C // Rb
         G = nC * nb
         dev = ids.device
         pos = torch.arange(T, device=dev)
-        x = self.embed_tokens(ids)
-        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)
-        cosc, sinc = cos.view(nC, C, -1)[None, None], sin.view(nC, C, -1)[None, None]
+        need_layer_grad = torch.is_grad_enabled() and any(
+            p.requires_grad for m in (self.embed_tokens, self.layers, self.norm, self.writer, self.adapters) for p in m.parameters()
+        )
+        with torch.set_grad_enabled(need_layer_grad):
+            x = self.embed_tokens(ids)
+            cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype, c.rope_scaling)
+            cosc, sinc = cos.view(nC, C, -1)[None, None], sin.view(nC, C, -1)[None, None]
+            lmb, sink_b = self._local_masks(nC, C, Rb, S, W_win, dev)
 
-        i = torch.arange(C, device=dev)[:, None]
-        j = torch.arange(2 * C, device=dev)[None, :]
-        lm = torch.zeros(nC, C, 2 * C, device=dev)
-        lm.masked_fill_(~((j < C) | ((j - C) <= i))[None], NEG)
-        lm[0, :, :C] = NEG
-        lmb = lm.view(nC, nb, Rb, 2 * C).reshape(G, Rb, 2 * C)
-        sink_b = torch.zeros(nC, 1, S, device=dev)
-        sink_b[:2] = NEG  # для чанков 0,1 sinks уже в окне
-        sink_b = sink_b.repeat_interleave(nb, 0)  # [G,1,S]
-
-        mem = None
-        aux = {}
-        for l in range(len(self.layers)):
-            if l == W and c.top_k > 0:
-                hc = x.view(B, nC, C, -1)
-                z = self.writer(hc)                               # [B,nC,M,D]
-                sig = self.router.sig(z)                          # [B,nC,ds]
-                hb = x.view(B, G, Rb, -1)[:, :, -1]               # последний токен каждого блока
-                qr = self.router.query(torch.cat([hb[:, :1] * 0, hb[:, :-1]], 1))
-                blk_chunk = torch.arange(G, device=dev) // nb
-                n_valid = (blk_chunk - 1).clamp_min(0)
-                if route_override is None:
-                    idx, logp = self.route(qr, sig, n_valid)      # [B,G,k]
+            mem = None
+            aux = {}
+            for l in range(len(self.layers)):
+                if l == W and c.top_k > 0:
+                    hc = x.view(B, nC, C, -1)
+                    z = self.writer(hc)                               # [B,nC,M,D]
+                    hb = x.view(B, G, Rb, -1)[:, :, -1]               # последний токен каждого блока
+                    q_src = torch.cat([hb[:, :1] * 0, hb[:, :-1]], 1)
+                    with torch.enable_grad() if torch.is_grad_enabled() else torch.no_grad():
+                        sig = self.router.sig(z)                      # [B,nC,ds]
+                        qr = self.router.query(q_src)
+                        blk_chunk = torch.arange(G, device=dev) // nb
+                        n_valid = (blk_chunk - (W_win - 1)).clamp_min(0)
+                        if route_override is None:
+                            idx, logp = self.route(qr, sig, n_valid)  # [B,G,k]
+                        else:
+                            idx, logp = route_override(qr, sig, n_valid)
+                        logp = self.mem_bias(logp)
+                    k_ = idx.shape[-1]
+                    R = min(c.reread_k, k_)
+                    joint = getattr(self, "joint_reread", False) and R > 0
+                    if joint:   # совместное перечитывание: первые R чанков блока — по возрастанию номера
+                        assert B == 1 and idx.shape[0] == 1
+                        srt, order = idx[..., :R].sort(-1)
+                        idx = torch.cat([srt, idx[..., R:]], -1)
+                        logp = torch.cat([torch.gather(logp[..., :R], -1, order), logp[..., R:]], -1)
+                        rows = [tuple(r) for r in srt[0].tolist()]
+                        uniq = list(dict.fromkeys(rows))
+                        inv = torch.tensor([uniq.index(r) for r in rows], device=dev)
+                        kvj = self.reread_joint(ids, uniq)
+                        rr = ("joint", [(k[inv], v[inv]) for k, v in kvj])         # по слоям [G,KV,R*C,dh]
+                    else:
+                        rr = self.reread_all(ids) if R > 0 else None
+                    if idx.shape[0] != B:                             # копии с разной памятью
+                        r_ = idx.shape[0] // B
+                        x, z = x.repeat_interleave(r_, 0), z.repeat_interleave(r_, 0)
+                        if rr is not None:
+                            assert not joint
+                            rr = [(k.repeat_interleave(r_, 0), v.repeat_interleave(r_, 0)) for k, v in rr]
+                        B = idx.shape[0]
+                    g = idx.clamp_min(0)
+                    bidx = torch.arange(B, device=dev)[:, None, None]
+                    z_sel = z[bidx, g]                                # [B,G,k,M,D]
+                    mem = (z_sel, logp, rr, R, g)
+                    aux = dict(idx=idx, logp=logp)
+                if checkpoint and self.training and need_layer_grad:
+                    x = torch.utils.checkpoint.checkpoint(self._layer_fwd, l, x, mem, cosc, sinc, lmb, sink_b, use_reentrant=False)
                 else:
-                    idx, logp = route_override(qr, sig, n_valid)
-                logp = self.mem_bias(logp)
-                k_ = idx.shape[-1]
-                R = min(c.reread_k, k_)
-                joint = getattr(self, "joint_reread", False) and R > 0
-                if joint:   # совместное перечитывание: первые R чанков блока — по возрастанию номера
-                    assert B == 1 and idx.shape[0] == 1
-                    srt, order = idx[..., :R].sort(-1)
-                    idx = torch.cat([srt, idx[..., R:]], -1)
-                    logp = torch.cat([torch.gather(logp[..., :R], -1, order), logp[..., R:]], -1)
-                    rows = [tuple(r) for r in srt[0].tolist()]
-                    uniq = list(dict.fromkeys(rows))
-                    inv = torch.tensor([uniq.index(r) for r in rows], device=dev)
-                    kvj = self.reread_joint(ids, uniq)
-                    rr = ("joint", [(k[inv], v[inv]) for k, v in kvj])         # по слоям [G,KV,R*C,dh]
-                else:
-                    rr = self.reread_all(ids) if R > 0 else None
-                if idx.shape[0] != B:                             # копии с разной памятью
-                    r_ = idx.shape[0] // B
-                    x, z = x.repeat_interleave(r_, 0), z.repeat_interleave(r_, 0)
-                    if rr is not None:
-                        assert not joint
-                        rr = [(k.repeat_interleave(r_, 0), v.repeat_interleave(r_, 0)) for k, v in rr]
-                    B = idx.shape[0]
-                g = idx.clamp_min(0)
-                bidx = torch.arange(B, device=dev)[:, None, None]
-                z_sel = z[bidx, g]                                # [B,G,k,M,D]
-                mem = (z_sel, logp, rr, R, g)
-                aux = dict(idx=idx, logp=logp)
-            if checkpoint and self.training:
-                x = torch.utils.checkpoint.checkpoint(self._layer_fwd, l, x, mem, cosc, sinc, lmb, sink_b, use_reentrant=False)
-            else:
-                x = self._layer_fwd(l, x, mem, cosc, sinc, lmb, sink_b)
-        out = self.norm(x) if return_hidden else self.logits(x)
+                    x = self._layer_fwd(l, x, mem, cosc, sinc, lmb, sink_b)
+            out = self.norm(x) if return_hidden else self.logits(x)
         return (out, aux) if return_aux else out
 
     def _layer_fwd(self, l, x, mem, cosc, sinc, lmb, sink_b):
         c = self.c
         layer = self.layers[l]
         B, T, _ = x.shape
-        C, S, W, M = c.chunk, c.sinks, c.write_layer, c.slots
+        C, S, W, M, W_win = c.chunk, c.sinks, c.write_layer, c.slots, c.window_chunks
         Rb = c.route_every or C
         nC, nb = T // C, C // Rb
         G = nC * nb
@@ -517,8 +615,10 @@ class QwenEngram(nn.Module):
         q, k, v = layer.qkv(h.view(B, nC, C, -1))                 # [B,nC,H|KV,C,dh]
         ct, st_ = cosc.transpose(1, 2), sinc.transpose(1, 2)
         q, k = rot(q, ct, st_), rot(k, ct, st_)
-        kp = torch.cat([torch.zeros_like(k[:, :1]), k[:, :-1]], 1)
-        vp = torch.cat([torch.zeros_like(v[:, :1]), v[:, :-1]], 1)
+        k_pad = torch.cat([k.new_zeros(B, W_win - 1, KV, C, c.head_dim), k], 1)
+        v_pad = torch.cat([v.new_zeros(B, W_win - 1, KV, C, c.head_dim), v], 1)
+        kw = torch.cat([k_pad[:, s:s + nC] for s in range(W_win)], 3)
+        vw = torch.cat([v_pad[:, s:s + nC] for s in range(W_win)], 3)
 
         def per_block(t):  # [B,nC,...] -> [B*G,...] (повтор для каждого блока чанка)
             return t[:, :, None].expand(B, nC, nb, *t.shape[2:]).reshape(N, *t.shape[2:])
@@ -531,7 +631,7 @@ class QwenEngram(nn.Module):
             z_sel, logp, rr, R, g = mem
             kk = z_sel.shape[2]
             blk_chunk = torch.arange(G, device=dev) // nb
-            vpos = blk_chunk * C - (c.mem_offset or C)
+            vpos = (blk_chunk - (W_win - 1)) * C - (c.mem_offset or C)
             if not getattr(self, "no_slots", False):            # диагностика: только перечитывание
                 km_, vm_ = self.mem_kv(l, z_sel.reshape(N, kk * M, -1), vpos[None].expand(B, G).reshape(N))
                 parts.append((km_, vm_, logp.repeat_interleave(M, -1).reshape(N, 1, kk * M)))
@@ -545,8 +645,8 @@ class QwenEngram(nn.Module):
                 rk = rk[bidx, gr].transpose(2, 3).reshape(N, KV, R * C, -1)  # [B,G,R,KV,C,dh] -> [N,KV,R*C,dh]
                 rv = rv[bidx, gr].transpose(2, 3).reshape(N, KV, R * C, -1)
                 parts.append((rk, rv, logp[..., :R].repeat_interleave(C, -1).reshape(N, 1, R * C)))
-        parts.append((per_block(torch.cat([kp, k], 3)), per_block(torch.cat([vp, v], 3)),
-                      lmb[None].expand(B, -1, -1, -1).reshape(N, Rb, 2 * C)))
+        parts.append((per_block(kw), per_block(vw),
+                      lmb[None].expand(B, -1, -1, -1).reshape(N, Rb, W_win * C)))
         y = self._attend(layer, qb, parts, rep)                   # [N,H,Rb,dh]
         y = y.view(B, nC, nb, H, Rb, -1).permute(0, 1, 2, 4, 3, 5).reshape(B, T, -1)
         x = x + layer.o_proj(y)
@@ -564,12 +664,14 @@ class QwenEngram(nn.Module):
         B, T = ids.shape
         C, S = c.chunk, c.sinks
         Rb = c.route_every or C
+        assert T % C == 0 and C % Rb == 0
+        q_slice = max(Rb, (q_slice // Rb) * Rb)
         nC, G = T // C, T // Rb
         H, KV, dh = c.num_attention_heads, c.num_key_value_heads, c.head_dim
         rep = H // KV
         pos = torch.arange(T, device=ids.device)
         x = self.embed_tokens(ids)
-        cos, sin = rope_cs(pos, dh, c.rope_theta, x.dtype)
+        cos, sin = rope_cs(pos, dh, c.rope_theta, x.dtype, c.rope_scaling)
         mass = torch.zeros(B, G, nC, device=ids.device)
         for l, layer in enumerate(self.layers):
             q, k, v = layer.qkv(layer.input_layernorm(x))
@@ -600,24 +702,17 @@ class QwenEngram(nn.Module):
         """log p роутера по чанкам-кандидатам для каждого блока: [B, G, nC] (-inf вне кандидатов)."""
         c = self.c
         B, T = ids.shape
-        C, W = c.chunk, c.write_layer
+        C, W, W_win = c.chunk, c.write_layer, c.window_chunks
         Rb = c.route_every or C
+        assert T % C == 0 and C % Rb == 0
         nC, nb = T // C, C // Rb
         G = nC * nb
         dev = ids.device
         pos = torch.arange(T, device=dev)
         x = self.embed_tokens(ids)
-        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)
+        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype, c.rope_scaling)
         cosc, sinc = cos.view(nC, C, -1)[None, None], sin.view(nC, C, -1)[None, None]
-        i = torch.arange(C, device=dev)[:, None]
-        j = torch.arange(2 * C, device=dev)[None, :]
-        lm = torch.zeros(nC, C, 2 * C, device=dev)
-        lm.masked_fill_(~((j < C) | ((j - C) <= i))[None], NEG)
-        lm[0, :, :C] = NEG
-        lmb = lm.view(nC, nb, Rb, 2 * C).reshape(G, Rb, 2 * C)
-        sink_b = torch.zeros(nC, 1, c.sinks, device=dev)
-        sink_b[:2] = NEG
-        sink_b = sink_b.repeat_interleave(nb, 0)
+        lmb, sink_b = self._local_masks(nC, C, Rb, c.sinks, W_win, dev)
         with torch.no_grad():
             for l in range(W):
                 x = self._layer_fwd(l, x, None, cosc, sinc, lmb, sink_b)
@@ -627,7 +722,7 @@ class QwenEngram(nn.Module):
         sig = self.router.sig(z)
         qr = self.router.query(q_src)
         logit = torch.einsum("bgd,bid->bgi", qr, sig) * self.router.log_tau.exp().float()
-        n_valid = ((torch.arange(G, device=dev) // nb) - 1).clamp_min(0)
+        n_valid = ((torch.arange(G, device=dev) // nb) - (W_win - 1)).clamp_min(0)
         valid = torch.arange(nC, device=dev)[None, :] < n_valid[:, None]
         logit = logit.masked_fill(~valid, NEG)
         has = valid.any(-1)
@@ -640,16 +735,27 @@ class QwenEngram(nn.Module):
         torch.save(dict(state=sd, cfg=asdict(self.c)), os.path.join(path, "engram_adapter.pt"))
 
     def load_engram(self, path):
-        ck = torch.load(os.path.join(path, "engram_adapter.pt"), map_location="cpu")
+        ckpt_path = os.path.join(path, "engram_adapter.pt")
+        try:
+            ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        except Exception:
+            ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if "cfg" in ck and isinstance(ck["cfg"], dict):
+            saved = ck["cfg"]
+            for k in ("hidden_size", "num_hidden_layers", "write_layer", "chunk", "slots", "d_sig", "sinks", "mem_offset"):
+                if k in saved and saved[k] != getattr(self.c, k):
+                    raise ValueError(f"Incompatible engram_adapter.pt config for {k}: saved={saved[k]!r}, model={getattr(self.c, k)!r}")
         missing, unexpected = self.load_state_dict(ck["state"], strict=False)
-        assert not unexpected, unexpected
+        assert not unexpected, f"Unexpected keys in adapter: {unexpected}"
+        missing_new = [k for k in missing if k.startswith(("writer.", "router.", "adapters."))]
+        assert not missing_new, f"Missing trainable adapter keys: {missing_new}"
 
 
 # ============================================================================
 # Пошаговый инференс сконвертированной модели: состояние в VRAM не растёт с контекстом.
 # ============================================================================
 class QwenEngramStore:
-    """Энграммы (M x D, fp16), сигнатуры (VRAM), id токенов чанков (int32) — device или disk."""
+    """Энграммы (M x D, bf16), сигнатуры (VRAM), id токенов чанков (int32) — device или disk."""
 
     def __init__(self, B, c: QwenEngramConfig, device, backend="device", path=None, capacity=4096):
         self.B, self.c, self.device, self.backend, self.n = B, c, device, backend, 0
@@ -657,27 +763,27 @@ class QwenEngramStore:
         self.sig = torch.zeros(B, capacity, c.d_sig, device=device)
         if backend == "disk":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            self.z = np.lib.format.open_memmap(path + ".z.npy", "w+", np.float16, (B, capacity, M, D))
+            self.z = np.lib.format.open_memmap(path + ".z.npy", "w+", np.int16, (B, capacity, M, D))
             self.ids = np.lib.format.open_memmap(path + ".ids.npy", "w+", np.int32, (B, capacity, C))
         else:
-            self.z = torch.zeros(B, capacity, M, D, device=device, dtype=torch.float16)
+            self.z = torch.zeros(B, capacity, M, D, device=device, dtype=torch.bfloat16)
             self.ids = torch.zeros(B, capacity, C, device=device, dtype=torch.int32)
 
     def append(self, z, sig, ids):
         i = self.n
         self.sig[:, i] = sig
         if self.backend == "disk":
-            self.z[:, i] = z.detach().to("cpu", torch.float16).numpy()
+            self.z[:, i] = z.detach().to("cpu", torch.bfloat16).view(torch.int16).numpy()
             self.ids[:, i] = ids.to("cpu", torch.int32).numpy()
         else:
-            self.z[:, i] = z.detach().half()
+            self.z[:, i] = z.detach().to(torch.bfloat16)
             self.ids[:, i] = ids.int()
         self.n += 1
 
     def get_z(self, idx):  # idx [B,k] -> [B,k,M,D]
         if self.backend == "disk":
             ii = idx.cpu().numpy()
-            return torch.from_numpy(np.stack([self.z[b, ii[b]] for b in range(self.B)])).to(self.device)
+            return torch.from_numpy(np.stack([self.z[b, ii[b]] for b in range(self.B)])).to(self.device).view(torch.bfloat16)
         return torch.gather(self.z, 1, idx[..., None, None].expand(-1, -1, *self.z.shape[2:]))
 
     def get_ids(self, idx):  # idx [B,r] -> [B,r,C] int64
@@ -685,6 +791,15 @@ class QwenEngramStore:
             ii = idx.cpu().numpy()
             return torch.from_numpy(np.stack([self.ids[b, ii[b]] for b in range(self.B)]).astype(np.int64)).to(self.device)
         return torch.gather(self.ids, 1, idx[..., None].expand(-1, -1, self.ids.shape[2])).long()
+
+    def close(self):
+        if self.backend == "disk":
+            for arr in (getattr(self, "z", None), getattr(self, "ids", None)):
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    mm.close()
+            self.z = None
+            self.ids = None
 
     def vram_bytes(self):
         b = self.sig[:, : self.n].numel() * 4
@@ -700,13 +815,13 @@ class QwenEngramStore:
 class KVChunkStore:
     """
     K/V чанков (слои >= write_layer) после префилла: при выборе роутером читаются, а не пересчитываются.
-    where="ram" — в памяти хоста; "disk" — файл на SSD (pread/pwrite). cold=True: после записи
-    сбросить страницы из кэша ОС, чтобы чтение действительно шло с диска (для честного замера).
+    where="ram" — в памяти хоста; "disk" — файл на SSD (pread/pwrite или seek+read/write на Windows). cold=True:
+    после записи сбросить страницы из кэша ОС, чтобы чтение действительно шло с диска (для честного замера).
     Хранится bf16 как int16 (без потерь). Размер чанка: (L-W) * 2 * KV * C * dh * 2 байт.
     """
 
-    def __init__(self, c: QwenEngramConfig, where="disk", path=None, cold=False):
-        self.c, self.where, self.cold = c, where, cold
+    def __init__(self, c: QwenEngramConfig, where="disk", path=None, cold=False, direct_io: bool = False):
+        self.c, self.where, self.cold, self.direct_io = c, where, cold, direct_io
         self.Lu = c.num_hidden_layers - c.write_layer
         self.shape = (self.Lu, 2, c.num_key_value_heads, c.chunk, c.head_dim)
         self.nel = int(np.prod(self.shape))
@@ -714,21 +829,78 @@ class KVChunkStore:
         self.n = 0
         self.t_read = 0.0
         self.bytes_read = 0
+        self.fd = None
+        self._lock = threading.Lock()
+        self._has_p = hasattr(os, "pwrite") and hasattr(os, "pread")
+        self._use_direct = False
         if where == "disk":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+            flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            if direct_io and hasattr(os, "O_DIRECT") and hasattr(os, "preadv") and self.nbytes % 4096 == 0:
+                try:
+                    self.fd = os.open(path, flags | os.O_DIRECT)
+                    self._use_direct = True
+                except OSError as e:
+                    warnings.warn(f"O_DIRECT unavailable for {path} ({e}); falling back to buffered I/O")
+            elif direct_io:
+                warnings.warn("direct_io requested but O_DIRECT/preadv or 4096-byte alignment unavailable; using buffered I/O")
+            if self.fd is None:
+                self.fd = os.open(path, flags)
         else:
             self.mem = []
+
+    def _pwrite(self, data: bytes, offset: int):
+        if self._use_direct:
+            import mmap
+            with mmap.mmap(-1, self.nbytes) as mm:
+                mm.write(data)
+                os.pwrite(self.fd, mm, offset)
+        elif self._has_p:
+            os.pwrite(self.fd, data, offset)
+        else:
+            with self._lock:
+                os.lseek(self.fd, offset, os.SEEK_SET)
+                mv = memoryview(data)
+                written = 0
+                while written < len(mv):
+                    written += os.write(self.fd, mv[written:])
+
+    def _pread(self, offset: int) -> np.ndarray:
+        if self._use_direct:
+            import mmap
+            with mmap.mmap(-1, self.nbytes) as mm:
+                os.preadv(self.fd, [mm], offset)
+                return np.frombuffer(mm, dtype=np.int16).reshape(self.shape).copy()
+        if self._has_p:
+            raw = bytearray(os.pread(self.fd, self.nbytes, offset))
+        else:
+            with self._lock:
+                os.lseek(self.fd, offset, os.SEEK_SET)
+                chunks = []
+                rem = self.nbytes
+                while rem > 0:
+                    b = os.read(self.fd, rem)
+                    if not b:
+                        raise EOFError(f"Unexpected EOF reading {self.nbytes} bytes at offset {offset}")
+                    chunks.append(b)
+                    rem -= len(b)
+                raw = bytearray(b"".join(chunks))
+        return np.frombuffer(raw, dtype=np.int16).reshape(self.shape)
 
     def append(self, kvs):
         """kvs: по слоям W..L-1 (K [1,KV,C,dh], V) bf16."""
         t = torch.stack([torch.stack([k[0], v[0]]) for k, v in kvs])          # [Lu,2,KV,C,dh]
         a = t.to(torch.bfloat16).view(torch.int16).cpu().numpy()
         if self.where == "disk":
-            os.pwrite(self.fd, a.tobytes(), self.n * self.nbytes)
-            if self.cold:
-                os.fdatasync(self.fd)
-                os.posix_fadvise(self.fd, self.n * self.nbytes, self.nbytes, os.POSIX_FADV_DONTNEED)
+            off = self.n * self.nbytes
+            self._pwrite(a.tobytes(), off)
+            if self.cold and not self._use_direct:
+                if hasattr(os, "fdatasync"):
+                    os.fdatasync(self.fd)
+                elif hasattr(os, "fsync"):
+                    os.fsync(self.fd)
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    os.posix_fadvise(self.fd, off, self.nbytes, os.POSIX_FADV_DONTNEED)
         else:
             self.mem.append(a.copy())
         self.n += 1
@@ -736,9 +908,10 @@ class KVChunkStore:
     def get(self, i, device):
         t0 = time.perf_counter()
         if self.where == "disk":
-            a = np.frombuffer(bytearray(os.pread(self.fd, self.nbytes, i * self.nbytes)), dtype=np.int16).reshape(self.shape)
-            if self.cold:
-                os.posix_fadvise(self.fd, i * self.nbytes, self.nbytes, os.POSIX_FADV_DONTNEED)
+            off = i * self.nbytes
+            a = self._pread(off)
+            if self.cold and not self._use_direct and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                os.posix_fadvise(self.fd, off, self.nbytes, os.POSIX_FADV_DONTNEED)
         else:
             a = self.mem[i]
         t = torch.from_numpy(np.ascontiguousarray(a)).to(device, non_blocking=False).view(torch.bfloat16)
@@ -749,10 +922,26 @@ class KVChunkStore:
     def stored_bytes(self):
         return self.n * self.nbytes
 
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            finally:
+                self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
 
 class QwenEngramState:
     def __init__(self, model: QwenEngram, B, device, backend="device", path=None, capacity=4096, rr_cache=8,
-                 kv_store=None, kv_path=None, kv_cold=False):
+                 kv_store=None, kv_path=None, kv_cold=False, kv_direct_io=False):
         self.m, self.c, self.B = model, model.c, B
         self.pos = 0
         L = model.c.num_hidden_layers
@@ -762,6 +951,8 @@ class QwenEngramState:
         self.cur_mem = None
         self.pending = None
         self.last_hw = None
+        self.mem_chunks = []
+        self.mem_bases = []
         self.store = QwenEngramStore(B, model.c, device, backend, path, capacity)
         from collections import OrderedDict
         self.rr = OrderedDict()        # LRU перечитанных чанков (B == 1): chunk -> [(k, v)] по слоям
@@ -769,7 +960,7 @@ class QwenEngramState:
         self.n_reread = 0              # сколько чанков реально пересчитано (или загружено)
         self.t_reread = 0.0            # время на пересчёт/загрузку
         # kv_store: None — перечитывание пересчётом; "ram"/"disk" — K/V чанков из префилла
-        self.kv = KVChunkStore(model.c, kv_store, kv_path, kv_cold) if kv_store else None
+        self.kv = KVChunkStore(model.c, kv_store, kv_path, kv_cold, direct_io=kv_direct_io) if kv_store else None
         assert self.kv is None or B == 1
         # выбор памяти при генерации (по одному токену):
         #   lag   — роутер по последнему токену предыдущего блока (как в обучении)
@@ -781,6 +972,18 @@ class QwenEngramState:
         self.forced = []
         self.ksum = []                 # по чанкам: [Lu, KV, 2, dh] (max, min ключей чанка)
         self._ksum_t = None
+
+    def close(self):
+        if getattr(self, "store", None) is not None:
+            self.store.close()
+        if getattr(self, "kv", None) is not None:
+            self.kv.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def vram_state_bytes(self):
         b = 0
@@ -844,7 +1047,7 @@ def _q_reread(st: QwenEngramState, src):
             (torch.cat([st.rr[i][l][0] for i in ids], 2), torch.cat([st.rr[i][l][1] for i in ids], 2)) for l in range(L)]
 
 
-def _q_compact(st: QwenEngramState, l, kind, k, j):
+def _q_compact(st: QwenEngramState, l, kind, k, j, R_override=None):
     """
     Уплотнение позиций (st.compact): ключи sink-токенов и перечитанных чанков поворачиваются RoPE
     на виртуальные позиции прямо перед окном: [sinks][чанки памяти][окно]. Расстояния до запроса
@@ -853,9 +1056,9 @@ def _q_compact(st: QwenEngramState, l, kind, k, j):
     """
     c = st.c
     C, S = c.chunk, c.sinks
-    R = len(st.mem_chunks)
+    R = len(st.mem_chunks) if R_override is None else R_override
     win = (j - c.window_chunks + 1) * C                 # начало окна (самый ранний чанк окна)
-    key = (l, kind, j, tuple(st.mem_chunks))
+    key = (l, kind, j, R, tuple(st.mem_chunks) if kind == "mem" else ())
     sc = st.__dict__.setdefault("_shift_cache", {})
     if key in sc:
         return sc[key]
@@ -864,7 +1067,7 @@ def _q_compact(st: QwenEngramState, l, kind, k, j):
     else:
         delta = torch.cat([torch.full((C,), win - (R - r) * C - b, device=k.device)
                            for r, b in enumerate(st.mem_bases)])[:k.shape[2]]
-    cos, sin = rope_cs(delta, c.head_dim, c.rope_theta, k.dtype)
+    cos, sin = rope_cs(delta, c.head_dim, c.rope_theta, k.dtype, c.rope_scaling)
     out = rot(k, cos[None, None], sin[None, None])
     if len(sc) > 4 * c.num_hidden_layers:
         sc.clear()
@@ -912,7 +1115,8 @@ def _q_begin_block(st: QwenEngramState, g):
     k_ = idx.shape[1]
     dt = m.embed_tokens.weight.dtype
     z = st.store.get_z(idx).to(dt).reshape(B, k_ * M, -1)
-    vpos = torch.full((B,), (g * Rb // C) * C - (c.mem_offset or C), device=z.device)
+    j = g * Rb // C
+    vpos = torch.full((B,), (j - c.window_chunks + 1) * C - (c.mem_offset or C), device=z.device)
     R = min(c.reread_k, k_)
     if joint:
         rr = _q_reread_joint(st, idx[:, :R])
@@ -1007,12 +1211,15 @@ def _q_token_route(st: QwenEngramState, h):
     _q_begin_block(st, g)
 
 
-def _q_quest(st: QwenEngramState, l, q):
+def _q_quest(st: QwenEngramState, l, q, j=None, comp=False):
     """Режим quest: слой l выбирает reread_k чанков запросами q [1,H,1,dh] текущего токена по сводкам
     ключей (верхняя граница q·k по min/max) и читает их K/V из kv_store. -> (K, V, bias) или None."""
+    assert st.kv is not None, "route_mode='quest' requires kv_store"
     m, c = st.m, st.c
     C = c.chunk
-    n_cand = st.pos // C - c.window_chunks + 1
+    if j is None:
+        j = st.pos // C
+    n_cand = j - c.window_chunks + 1
     if n_cand <= 0 or c.reread_k <= 0:
         return None
     if st._ksum_t is None or st._ksum_t.shape[0] != len(st.ksum):
@@ -1030,6 +1237,12 @@ def _q_quest(st: QwenEngramState, l, q):
     st.quest_sel = sel
     kv = _q_reread(st, torch.tensor([sel], device=q.device))
     k, v = kv[l]
+    if comp:
+        win = (j - c.window_chunks + 1) * C
+        delta = torch.cat([torch.full((C,), win - (R - r) * C - i * C, device=k.device)
+                           for r, i in enumerate(sel)])
+        cos, sin = rope_cs(delta, c.head_dim, c.rope_theta, k.dtype, c.rope_scaling)
+        k = rot(k, cos[None, None], sin[None, None])
     return k, v, torch.zeros(1, 1, k.shape[2], device=q.device)
 
 
@@ -1039,6 +1252,7 @@ def qwen_step(st: QwenEngramState, tokens):
     m, c = st.m, st.c
     C, S, W = c.chunk, c.sinks, c.write_layer
     Rb = c.route_every or C
+    assert C % Rb == 0, f"chunk ({C}) must be divisible by route_every ({Rb})"
     rep = c.num_attention_heads // c.num_key_value_heads
     outs, i, n = [], 0, tokens.shape[1]
     while i < n:
@@ -1052,7 +1266,7 @@ def qwen_step(st: QwenEngramState, tokens):
         B = seg.shape[0]
         pos = torch.arange(st.pos, st.pos + take, device=seg.device)
         x = m.embed_tokens(seg)
-        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype)
+        cos, sin = rope_cs(pos, c.head_dim, c.rope_theta, x.dtype, c.rope_scaling)
         for l, layer in enumerate(m.layers):
             if l == W:
                 st.wbuf.append(x)
@@ -1070,7 +1284,11 @@ def qwen_step(st: QwenEngramState, tokens):
             wch = c.window_chunks
             comp = getattr(st, "compact", False) and B == 1 and j >= wch
             if j >= wch:                     # чанк 0 (с sinks) уже вышел из окна
-                ks_ = _q_compact(st, l, "sinks", cc["ks"], j) if comp else cc["ks"]
+                if st.route_mode == "quest":
+                    r_sink = min(c.reread_k, max(0, j - wch + 1)) if l >= W else 0
+                else:
+                    r_sink = None
+                ks_ = _q_compact(st, l, "sinks", cc["ks"], j, R_override=r_sink) if comp else cc["ks"]
                 parts.append((ks_, cc["vs"], torch.zeros(B, 1, S, device=x.device)))
             mm = st.cur_mem[l] if st.cur_mem is not None else None
             if mm is not None:
@@ -1084,7 +1302,7 @@ def qwen_step(st: QwenEngramState, tokens):
                 else:
                     parts.append((mm[0], mm[1], mm[2]))
             if st.route_mode == "quest" and l >= W:
-                qm = _q_quest(st, l, q)
+                qm = _q_quest(st, l, q, j=j, comp=comp)
                 if qm is not None:
                     parts.append(qm)
             Tc = cc["kc"].shape[2]

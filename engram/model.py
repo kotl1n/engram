@@ -23,6 +23,7 @@ Engram Transformer.
 их выход пишется в энграммы; верхние [write_layer, n_layer) читают память.
 Благодаря этому обучение полностью параллельно по последовательности.
 """
+import functools
 import math
 import torch
 import torch.nn as nn
@@ -30,20 +31,16 @@ import torch.nn.functional as F
 
 from .config import EngramConfig
 
-_flex_cache = {}
 
-
+@functools.lru_cache(maxsize=64)
 def _local_block_mask(T, C, device, W=2):
     """Блочная маска окна для flex_attention: W-1 предыдущих чанков целиком + causal внутри текущего."""
-    key = (T, C, str(device), W)
-    if key not in _flex_cache:
-        from torch.nn.attention.flex_attention import create_block_mask
+    from torch.nn.attention.flex_attention import create_block_mask
 
-        def mask_mod(b, h, q, kv):
-            return (kv <= q) & (kv // C >= q // C - (W - 1))
+    def mask_mod(b, h, q, kv):
+        return (kv <= q) & (kv // C >= q // C - (W - 1))
 
-        _flex_cache[key] = create_block_mask(mask_mod, None, None, T, T, device=device)   # блок 128 (требование ядра); маска точная по токенам
-    return _flex_cache[key]
+    return create_block_mask(mask_mod, None, None, T, T, device=device)   # блок 128 (требование ядра); маска точная по токенам
 
 
 def _mem_block_mask(sel, C, T):
@@ -284,23 +281,25 @@ class Attention(nn.Module):
             sel = torch.zeros(B, T, nC + 1, dtype=torch.bool, device=q.device).scatter(2, gi, ok)[..., :nC].contiguous()
         y2, lse2 = flex_attention(q, k, v, block_mask=_sel_block_mask(sel, C, T), scale=scale, return_lse=True)
         lse1, lse2 = lse1.float(), lse2.float()
+        ok2 = torch.isfinite(lse2)
         neg = torch.full_like(lse1, -1e30)
-        lse2 = torch.where(torch.isfinite(lse2), lse2, neg)
+        lse2 = torch.where(ok2, lse2, neg)
         lse3 = torch.where(ok3, lse3, neg)
+        y2_f = torch.where(ok2[..., None], y2.float(), 0.0)
         if cfg.sel_gate:
             # окно + выбранные чанки — один softmax; сжатая ветка — свой softmax, добавляется с гейтом
             lse = torch.logaddexp(lse1, lse2)
-            y = y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+            y = y1.float() * torch.exp(lse1 - lse)[..., None] + y2_f * torch.exp(lse2 - lse)[..., None]
             gt = torch.sigmoid(self.cmp_gate(x).float()).transpose(1, 2)[..., None]       # [B,H,T,1]
             y = (y + gt * ok3[..., None] * y3.float()).to(y1.dtype)
             return self.out(y.transpose(1, 2).reshape(B, T, D))
         lse = torch.logsumexp(torch.stack([lse1, lse2, lse3]), 0)
-        y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+        y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2_f * torch.exp(lse2 - lse)[..., None]
              + y3.float() * torch.exp(lse3 - lse)[..., None]).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     @torch.no_grad()
-    def _kvsel_mask(self, q, k, selr, B, T, C, nC, scale):
+    def _kvsel_mask(self, q, k, selr, B, T, C, nC):
         """Добор чанков для каждого токена по q·mean(K чанка) (сумма по головам), вне окна и вне выбора роутера."""
         W = self.cfg.window_chunks
         kc = k.view(B, self.H, nC, C, self.dh).mean(3)
@@ -322,13 +321,15 @@ class Attention(nn.Module):
             return self.out(y1.transpose(1, 2).reshape(B, T, D))
         _, bm, biasT = mem
         if self.cfg.mem_mode == "kvsel":
-            bm = self._kvsel_mask(q, k, bm, B, T, C, nC, scale)
+            bm = self._kvsel_mask(q, k, bm, B, T, C, nC)
         y2, lse2 = _flex_mem_kv(q, k, v, C, scale, bm, biasT)
         lse1, lse2 = lse1.float(), lse2.float()
-        lse2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, -1e30))   # строки без памяти
+        ok2 = torch.isfinite(lse2)
+        lse2 = torch.where(ok2, lse2, torch.full_like(lse2, -1e30))   # строки без памяти
         lse = torch.logaddexp(lse1, lse2)
         w1, w2 = torch.exp(lse1 - lse)[..., None], torch.exp(lse2 - lse)[..., None]
-        y = (y1.float() * w1 + y2.float() * w2).to(y1.dtype)
+        y2_f = torch.where(ok2[..., None], y2.float(), 0.0)
+        y = (y1.float() * w1 + y2_f * w2).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     def _forward_flex(self, q, q_r, k_r, v, mem, B, T, D, C, nC, scale):
@@ -425,20 +426,15 @@ class Attention(nn.Module):
         return self.out(y.transpose(1, 2).reshape(B, n, D))
 
 
-_mask_cache = {}
-
-
+@functools.lru_cache(maxsize=64)
 def local_mask(nC, C, device, dtype):
-    key = (nC, C, str(device), dtype)
-    if key not in _mask_cache:
-        i = torch.arange(C, device=device)[:, None]
-        j = torch.arange(2 * C, device=device)[None, :]
-        allowed = (j < C) | ((j - C) <= i)  # prev chunk целиком + causal внутри текущего
-        m = torch.zeros(nC, C, 2 * C, device=device, dtype=dtype)
-        m.masked_fill_(~allowed[None], NEG_INF)
-        m[0, :, :C] = NEG_INF  # у первого чанка нет предыдущего
-        _mask_cache[key] = m
-    return _mask_cache[key]
+    i = torch.arange(C, device=device)[:, None]
+    j = torch.arange(2 * C, device=device)[None, :]
+    allowed = (j < C) | ((j - C) <= i)  # prev chunk целиком + causal внутри текущего
+    m = torch.zeros(nC, C, 2 * C, device=device, dtype=dtype)
+    m.masked_fill_(~allowed[None], NEG_INF)
+    m[0, :, :C] = NEG_INF  # у первого чанка нет предыдущего
+    return m
 
 
 class Block(nn.Module):
@@ -555,7 +551,7 @@ class Router(nn.Module):
         return F.normalize(self.q(self.ln(h_last)), dim=-1)
 
     def logits(self, q, sig):  # q [B,J,ds], sig [B,I,ds] -> [B,J,I]
-        return torch.einsum("bjd,bid->bji", q, sig) * self.log_tau.exp()
+        return torch.einsum("bjd,bid->bji", q.float(), sig.float()) * self.log_tau.float().exp()
 
 
 # ----------------------------------------------------------------------------
@@ -605,7 +601,7 @@ class EngramLM(nn.Module):
         last = h_w.view(B, nC, C, -1)[:, :, -1]  # [B,nC,D] — последний токен каждого чанка
         q_src = torch.cat([last.new_zeros(B, lag, last.shape[-1]), last[:, :-lag]], 1) if nC > lag else last.new_zeros(B, nC, last.shape[-1])
         q = self.router.query(q_src)
-        logit = self.router.logits(q, sig).float()  # [B,nC,nC]
+        logit = self.router.logits(q, sig)  # [B,nC,nC] (float32)
         j = torch.arange(nC, device=sig.device)[:, None]
         i = torch.arange(nC, device=sig.device)[None, :]
         valid = i <= j - cfg.window_chunks          # кандидаты — чанки вне точного окна
@@ -620,30 +616,47 @@ class EngramLM(nn.Module):
 
     # ---------------------------------------------------------- parallel fwd
     @torch.no_grad()
-    def _teacher_chunks(self, blk, x, nC):
+    def _teacher_chunks(self, blk, x, nC, T=None):
         """Учитель для роутера: куда смотрело бы полное внимание первого слоя памяти (q,k без RoPE, как в
         памяти) среди токенов чанков вне окна. -> A [B,nC,nC]: доля массы внимания запросов чанка j на чанк i
         (среднее по токенам и головам), строки без кандидатов — нули."""
         cfg = self.cfg
         C, W = cfg.chunk, cfg.window_chunks
-        B, T, _ = x.shape
+        B, Tp, _ = x.shape
+        T_real = Tp if T is None else T
         a = blk.attn
         q, k, _ = a.qkv(blk.ln1(x)).chunk(3, -1)
-        q, k = a.split(q), a.split(k)                                  # [B,H,T,dh]
-        tq = torch.arange(T, device=x.device) // C
-        cand = tq[None, :] <= tq[:, None] - W                          # [T(q),T(k)]
+        q, k = a.split(q), a.split(k)                                  # [B,H,Tp,dh]
+        tq = torch.arange(Tp, device=x.device) // C
+        cand = tq[None, :] <= tq[:, None] - W                          # [Tp(q),Tp(k)]
+        if T_real < Tp:
+            valid_q = (torch.arange(Tp, device=x.device) < T_real).view(1, nC, C)
+            q_cnt = valid_q[0].sum(-1)
+            denom = (a.H * q_cnt).clamp_min(1)[:, None].float()
+            has_q = (q_cnt > 0)[:, None]
+        else:
+            valid_q = None
         out = []
         for b in range(B):
-            s = (q[b] @ k[b].transpose(-1, -2)).float() / math.sqrt(a.dh)   # [H,T,T]
+            s = (q[b] @ k[b].transpose(-1, -2)).float() / math.sqrt(a.dh)   # [H,Tp,Tp]
             s = s.masked_fill(~cand, NEG_INF)
             p = torch.softmax(s, -1).nan_to_num(0.0)                    # строки без кандидатов -> 0
-            p = p.view(a.H, nC, C, nC, C).sum(-1).mean((0, 2))          # [nC(q), nC(k)]
-            out.append(p)
+            pc = p.view(a.H, nC, C, nC, C).sum(-1)                      # [H, nC(q), C(q), nC(k)]
+            if valid_q is not None:
+                pm = (pc * valid_q[..., None]).sum((0, 2)) / denom      # [nC(q), nC(k)]
+                pm = torch.where(has_q, pm, 0.0)
+            else:
+                pm = pc.mean((0, 2))
+            out.append(pm)
         return torch.stack(out)
 
     def forward(self, tokens, targets=None, return_aux=False):
         cfg = self.cfg
         B, T = tokens.shape
+        if T == 0:
+            logits = self.head.weight.new_empty((B, 0, cfg.vocab_size))
+            loss = logits.sum() * 0.0 if targets is not None else None
+            return (logits, loss, {}) if return_aux else (logits, loss)
         C = cfg.chunk
         pad = (-T) % C if cfg.mode != "full" else 0
         if pad:
@@ -651,7 +664,7 @@ class EngramLM(nn.Module):
         Tp = tokens.shape[1]
         pos = torch.arange(Tp, device=tokens.device)
         cos, sin = rope_cos_sin(pos, cfg.head_dim)
-        x = self.emb(tokens)
+        emb0 = x = self.emb(tokens)
         mem = None
         aux = {}
         for li, blk in enumerate(self.blocks):
@@ -662,9 +675,18 @@ class EngramLM(nn.Module):
                 idx, bias = self.route_parallel(x, lat, sig, k)
                 g = idx.clamp_min(0)
                 if cfg.mem_mode == "kv" and getattr(self, "oracle_sel", None) is not None:
-                    # диагностика: выбор задан снаружи (sel [B,nC,nC]), смещение 0
+                    # диагностика: выбор задан снаружи (sel [B,nC,nC]), смещение 0 или log p роутера
                     sel = self.oracle_sel
-                    mem = ("kv", _mem_block_mask(sel, C, Tp), torch.zeros(sel.shape, device=x.device))
+                    if sel.shape[0] == 1 and B > 1:
+                        sel = sel.expand(B, -1, -1)
+                    if sel.shape[1] < nC or sel.shape[2] < nC:
+                        sel = F.pad(sel, (0, nC - sel.shape[2], 0, nC - sel.shape[1]))
+                    if getattr(self, "oracle_use_router_bias", False):
+                        oracle_bias = torch.where(sel & self._route_valid[None], self._route_logp, 0.0).contiguous()
+                    else:
+                        oracle_bias = torch.zeros(sel.shape, device=x.device, dtype=torch.float32)
+                    self._route_logp = self._route_valid = None
+                    mem = ("kv", _mem_block_mask(sel, C, Tp), oracle_bias)
                     x = blk.forward_parallel(x, cos, sin, mem)
                     continue
                 if cfg.mem_mode in ("kv", "kvsel"):        # таблица выбора [B,nC,nC] и смещения роутера
@@ -672,23 +694,29 @@ class EngramLM(nn.Module):
                     gi = torch.where(ok, g, nC)                # пустые выборы -> лишний столбец, потом отрезаем
                     sel = torch.zeros(B, nC, nC + 1, dtype=torch.bool, device=x.device)
                     sel = sel.scatter(2, gi, ok)[..., :nC].contiguous()
-                    biasT = torch.zeros(B, nC, nC + 1, dtype=torch.float32, device=x.device)
-                    biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
+                    if cfg.mem_mode == "kvsel":
+                        # kvsel: и чанки роутера, и добранные токенами чанки используют log p роутера
+                        biasT = torch.where(self._route_valid[None], self._route_logp.float(), 0.0).contiguous()
+                    else:
+                        biasT = torch.zeros(B, nC, nC + 1, dtype=torch.float32, device=x.device)
+                        biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
                     mem = ("kv", sel if cfg.mem_mode == "kvsel" else _mem_block_mask(sel, C, Tp), biasT)
                     aux = dict(idx=idx, bias=bias)
                     if self.training and cfg.router_distill > 0 and targets is not None:
-                        A = self._teacher_chunks(blk, x, nC)                 # [B,nC,nC]
+                        A = self._teacher_chunks(blk, x, nC, T=T)            # [B,nC,nC]
                         lp = self._route_logp.clamp_min(-1e4)
                         rows = self._route_valid.any(-1)[None].expand(B, -1)   # [B,nC]
                         kl = (A * (torch.log(A.clamp_min(1e-9)) - lp)).masked_fill(A <= 0, 0.0).sum(-1)
                         aux["router_kl"] = kl[rows].mean() if rows.any() else kl.sum() * 0
+                    self._route_logp = self._route_valid = None
                     x = blk.forward_parallel(x, cos, sin, mem)
                     continue
+                self._route_logp = self._route_valid = None
                 mem = (lat, g, bias)                       # выбор — в слоях, после проекции K/V
                 R = min(cfg.reread_k, g.shape[-1])
                 if R > 0:
                     # перечитываем лучшие R чанков (topk отсортирован по убыванию)
-                    te = self.emb(tokens).view(B * nC, C, -1)
+                    te = emb0.view(B * nC, C, -1)
                     tl = self.reader(te, lat.reshape(B * nC, cfg.slots, -1)).view(B, nC, C, -1)
                     gr = g[..., :R]
                     mem = (lat, g, bias, tl, gr, bias[..., :R])

@@ -93,32 +93,53 @@ def main():
         kw["n_layer"] = a.n_layer
     vocab = a.vocab or (256 if a.task == "recall" else 50304)
     cfg = EngramConfig(vocab_size=vocab, mode=a.mode, route_lag=a.route_lag, **kw)
-    init = torch.load(a.init, map_location="cpu") if a.init else None
+    init = torch.load(a.init, map_location="cpu", weights_only=False) if a.init else None
     if init:
-        cfg = EngramConfig(**init["cfg"])
+        init_cfg = EngramConfig(**init["cfg"])
+        diffs = {k: (getattr(cfg, k), getattr(init_cfg, k)) for k in init_cfg.to_dict()
+                 if getattr(cfg, k) != getattr(init_cfg, k)}
+        if diffs:
+            print(f"WARNING: --init uses checkpoint cfg, overriding CLI/preset values: {diffs}", flush=True)
+        cfg = init_cfg
     model = EngramLM(cfg).to(dev)
     if init:
         model.load_state_dict(init["model"])
     print(f"params: {model.num_params()/1e6:.2f}M  cfg={cfg}")
-    os.makedirs(a.out, exist_ok=True)
-    json.dump(dict(cfg=cfg.to_dict(), args=vars(a)), open(os.path.join(a.out, "config.json"), "w"), indent=1)
+    out_dir = a.out.rstrip("/\\") or "."
+    run_name = os.path.basename(os.path.abspath(out_dir))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "config.json"), "w") as f:
+        json.dump(dict(cfg=cfg.to_dict(), args=vars(a)), f, indent=1)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.1)
+    decay, no_decay = [], []
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim < 2 or "norm" in n or "ln" in n or n.endswith(".bias") or "log_tau" in n:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    opt = torch.optim.AdamW([
+        {"params": decay, "weight_decay": 0.1},
+        {"params": no_decay, "weight_decay": 0.0},
+    ], lr=a.lr, betas=(0.9, 0.95))
     torch._dynamo.config.cache_size_limit = 64  # иначе после смен train/eval flex падает в eager (math) и OOM на 16k
     torch._dynamo.config.accumulated_cache_size_limit = 512
     fwd = torch.compile(model) if a.compile else model
     gen = np.random.default_rng(a.seed)
-    egen = np.random.default_rng(12345)
     train_data = TokenFile(a.data) if a.task == "text" else None
     if a.mix_retrieval > 0:
+        assert a.task == "text" and train_data is not None, "--mix_retrieval requires --task text and --data"
         from ruler_eval import Builder, task as ret_task
         from ruler_scratch import Tok
         RET_TASKS = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]
         import ruler_eval
         _tok = Tok()
         ruler_eval.set_simple(_tok.e.encode_ordinary)  # значения из одного токена
-        ret_builder = Builder(_tok, np.memmap(a.data, dtype=np.uint16, mode="r"), gen)
+        ret_builder = Builder(_tok, train_data.data, gen)
     val_data = TokenFile(a.val) if a.task == "text" and a.val else None
+    if a.task == "text" and val_data is None:
+        print("WARNING: --val not provided; evaluate() will report train_eval_loss instead of val_loss", flush=True)
 
     # Локальные окна складываются через слои: эффективная досягаемость local ~ n_layer * 2C.
     far_gap = a.far_gap or cfg.n_layer * 2 * cfg.chunk
@@ -143,7 +164,7 @@ def main():
                 tname = RET_TASKS[int(g.integers(0, len(RET_TASKS)))]
                 near = g.random() < a.retrieval_near
                 ret_builder.depth = (0.985, 0.998) if near else (0.05, 0.85)
-                seq, a0, spans, _ = ret_task(tname, ret_builder, a.seq + 1, g)
+                seq, a0, spans, _ = ret_task(tname, ret_builder, a.seq + 1, g, split="train")
                 t = torch.tensor(seq, device=dev)
                 x[r], y[r] = t[:-1], t[1:]
                 ans += [(r, p) for p in range(a0 - 1, a0 - 1 + spans[-1][1])]
@@ -161,7 +182,7 @@ def main():
         for _ in range(n):
             x, y = get_batch(g, train=False)
             with torch.autocast(dev, dtype=torch.bfloat16, enabled=a.amp):
-                logits, loss = model(x, y)
+                logits, loss = fwd(x, y)
             losses.append(loss.item())
             m = y != -100
             correct += (logits.argmax(-1)[m] == y[m]).sum().item()
@@ -178,74 +199,86 @@ def main():
                    for i in range(len(edges) - 1) if bcnt[i] > 0}
         return float(np.mean(losses)), correct / max(total, 1), buckets
 
-    state_path = os.path.join(a.out, "state.pt")
+    state_path = os.path.join(out_dir, "state.pt")
     start = 1
     if a.resume and a.hf_repo and not os.path.exists(state_path):
         from engram import hf_ckpt
-        got = hf_ckpt.load(a.hf_repo, os.path.basename(a.out), a.out, ("state.pt", "log.jsonl"))
+        got = hf_ckpt.load(a.hf_repo, run_name, out_dir, ("state.pt", "log.jsonl"))
         if got is None:     # старая схема: всё в одном репозитории
             from huggingface_hub import hf_hub_download
             try:
                 for f in ("state.pt", "log.jsonl"):
-                    hf_hub_download(a.hf_repo, f"{os.path.basename(a.out)}/{f}", local_dir=os.path.dirname(a.out) or ".")
+                    hf_hub_download(a.hf_repo, f"{run_name}/{f}", local_dir=os.path.dirname(os.path.abspath(out_dir)))
             except Exception as e:
                 print("resume: в HF нет состояния:", e, flush=True)
     if a.resume and os.path.exists(state_path):
         sd = torch.load(state_path, map_location=dev, weights_only=False)
+        if sd.get("cfg") != cfg.to_dict():
+            raise ValueError(f"Resume config mismatch: checkpoint={sd.get('cfg')} vs current={cfg.to_dict()}")
         model.load_state_dict(sd["model"]); opt.load_state_dict(sd["opt"])
         gen.bit_generator.state = sd["gen"]; torch.set_rng_state(sd["torch_rng"].cpu())
+        if sd.get("cuda_rng") is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all([t.cpu() for t in sd["cuda_rng"]])
         start = sd["it"] + 1
         print(f"resume: шаг {start}", flush=True)
 
     def save_state(it):
         tmp = state_path + ".tmp"
+        cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), it=it, gen=gen.bit_generator.state,
-                        torch_rng=torch.get_rng_state(), cfg=cfg.to_dict()), tmp)
+                        torch_rng=torch.get_rng_state(), cuda_rng=cuda_rng, cfg=cfg.to_dict()), tmp)
         os.replace(tmp, state_path)
         if a.hf_repo:
             try:
                 from engram import hf_ckpt
-                hf_ckpt.save(a.hf_repo, os.path.basename(a.out), a.out, ("state.pt", "log.jsonl", "config.json"), it)
+                hf_ckpt.save(a.hf_repo, run_name, out_dir, ("state.pt", "log.jsonl", "config.json"), it)
             except Exception as e:      # сеть/HF не должны останавливать обучение
                 print("hf upload failed:", e, flush=True)
 
     if a.hf_repo:     # проверить загрузку сразу: молча упавшая загрузка = потерянный прогон при обрыве сессии
         from engram import hf_ckpt
-        hf_ckpt.check(a.hf_repo, os.path.basename(a.out))
+        hf_ckpt.check(a.hf_repo, run_name)
         print("hf upload ok", flush=True)
-    log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
-    for it in range(start, a.steps + 1):
-        lr = a.lr * min(1, it / a.warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1, it / a.steps))))
-        for gp in opt.param_groups:
-            gp["lr"] = lr
-        for _ in range(a.accum):
-            bt = get_batch(gen, it=it)
-            x, y = bt[0], bt[1]
-            ans = bt[2] if len(bt) > 2 else []
-            with torch.autocast(dev, dtype=torch.bfloat16, enabled=a.amp):
-                logits, loss = fwd(x, y)
-            if ans:  # отдельный loss на токенах ответа: иначе их ~10 на 4096 токенов строки
-                bi = torch.tensor([r for r, _ in ans], device=dev)
-                pi = torch.tensor([p for _, p in ans], device=dev)
-                loss = loss + a.retrieval_weight * F.cross_entropy(logits[bi, pi].float(), y[bi, pi])
-            (loss / a.accum).backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step(); opt.zero_grad(set_to_none=True)
-        if it % 50 == 0:
-            print(f"it {it} loss {loss.item():.4f} lr {lr:.2e} {(time.time()-t0)/(it-start+1):.3f}s/it", flush=True)
-        if it % a.eval_every == 0 or it == a.steps:
-            vl, acc, buckets = evaluate()
-            rec = dict(it=it, val_loss=vl, acc=acc, time=time.time() - t0)
-            if buckets:
-                rec["loss_by_pos"] = buckets
-            print("EVAL", rec, flush=True)
-            log.write(json.dumps(rec) + "\n"); log.flush()
-            torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), os.path.join(a.out, "ckpt.pt"))
-            if not a.save_every:
+    warmup = max(1, a.warmup)
+    with open(os.path.join(out_dir, "log.jsonl"), "a") as log:
+        for it in range(start, a.steps + 1):
+            lr = a.lr * min(1.0, it / warmup) * (0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * min(1.0, it / a.steps))))
+            for gp in opt.param_groups:
+                gp["lr"] = lr
+            loss_acc = 0.0
+            for _ in range(a.accum):
+                bt = get_batch(gen, it=it)
+                x, y = bt[0], bt[1]
+                ans = bt[2] if len(bt) > 2 else []
+                with torch.autocast(dev, dtype=torch.bfloat16, enabled=a.amp):
+                    logits, loss = fwd(x, y)
+                if ans:  # отдельный loss на токенах ответа: иначе их ~10 на 4096 токенов строки
+                    bi = torch.tensor([r for r, _ in ans], device=dev)
+                    pi = torch.tensor([p for _, p in ans], device=dev)
+                    n_ret_rows = max(1, len({r for r, _ in ans}))
+                    loss = loss + a.retrieval_weight * (n_ret_rows / a.bs) * F.cross_entropy(logits[bi, pi].float(), y[bi, pi])
+                loss_acc += loss.item() / a.accum
+                (loss / a.accum).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+            if it % 50 == 0:
+                print(f"it {it} loss {loss_acc:.4f} lr {lr:.2e} {(time.time()-t0)/(it-start+1):.3f}s/it", flush=True)
+            if it % a.eval_every == 0 or it == a.steps:
+                vl, acc, buckets = evaluate()
+                loss_key = "train_eval_loss" if (a.task == "text" and val_data is None) else "val_loss"
+                rec = {"it": it, loss_key: vl, "acc": acc, "time": time.time() - t0}
+                if buckets:
+                    rec["loss_by_pos"] = buckets
+                print("EVAL", rec, flush=True)
+                log.write(json.dumps(rec) + "\n"); log.flush()
+                ckpt_tmp = os.path.join(out_dir, "ckpt.pt.tmp")
+                torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), ckpt_tmp)
+                os.replace(ckpt_tmp, os.path.join(out_dir, "ckpt.pt"))
+                if not a.save_every:
+                    save_state(it)
+            if a.save_every and it % a.save_every == 0:     # после eval: в log.jsonl на HF попадает и оценка этого шага
                 save_state(it)
-        if a.save_every and it % a.save_every == 0:     # после eval: в log.jsonl на HF попадает и оценка этого шага
-            save_state(it)
 
 
 if __name__ == "__main__":

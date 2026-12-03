@@ -40,8 +40,14 @@ def tasks(n, seed):
     wgi = []
     for e in wg:   # частичная оценка: контекст с подставленным вариантом, считаем правдоподобие продолжения
         i = e["sentence"].index("_")
-        pre, post = e["sentence"][:i], " " + e["sentence"][i + 1:].strip()
-        wgi.append(([pre + e["option1"], pre + e["option2"]], post, int(e["answer"]) - 1))
+        pre = e["sentence"][:i]
+        rest = e["sentence"][i + 1:].strip()
+        if rest:
+            post = rest if rest[0] in ".,!?;:'\")" else " " + rest
+            wgi.append(([(pre + e["option1"], post), (pre + e["option2"], post)], int(e["answer"]) - 1))
+        else:
+            ctx_pre = pre.rstrip()
+            wgi.append(([(ctx_pre, " " + e["option1"]), (ctx_pre, " " + e["option2"])], int(e["answer"]) - 1))
     out["winogrande"] = wgi
     lb = pick(load_dataset("EleutherAI/lambada_openai", "default", split="test"))
     out["lambada"] = [(e["text"].rsplit(" ", 1)[0], " " + e["text"].rsplit(" ", 1)[1]) for e in lb]
@@ -56,9 +62,14 @@ def score(f, enc, pairs, dev):
         rows, spans = [], []
         for ctx, cont in pairs[b:b + 32]:
             c, x = enc.encode_ordinary(ctx), enc.encode_ordinary(cont)
-            ids = (c + x)[-(L + 1):]
-            s = len(ids) - len(x)
-            rows.append(ids + [0] * (L + 1 - len(ids))); spans.append((max(s, 1), len(ids)))
+            if len(x) > L:
+                raise ValueError(f"Continuation length {len(x)} exceeds max L={L}")
+            if not c:
+                c = [enc.eot_token]
+            c = c[-(L + 1 - len(x)):]
+            ids = c + x
+            s = len(c)
+            rows.append(ids + [0] * (L + 1 - len(ids))); spans.append((s, len(ids)))
         t = torch.tensor(rows, device=dev)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev == "cuda"):
             lo, _ = f(t[:, :-1])
@@ -80,12 +91,13 @@ def run(f, enc, T, dev):
         for c, opts, y in ex:
             s = sc[k:k + len(opts)]; k += len(opts)
             acc += int(np.argmax([v[0] for v in s]) == y)
-            accn += int(np.argmax([v[0] / max(1, len(o.encode())) for v, o in zip(s, opts)]) == y)
+            accn += int(np.argmax([v[0] / max(1, len((o[1:] if o.startswith(" ") else o).encode()))
+                                   for v, o in zip(s, opts)]) == y)
         out[name] = dict(acc=round(acc / len(ex), 3), acc_norm=round(accn / len(ex), 3))
     ex = T["winogrande"]
-    sc = score(f, enc, [(c, post) for cs, post, _ in ex for c in cs], dev)
+    sc = score(f, enc, [pair for pairs, _ in ex for pair in pairs], dev)
     out["winogrande"] = dict(acc=round(np.mean([int(np.argmax([sc[2 * i][0], sc[2 * i + 1][0]]) == y)
-                                                for i, (_, _, y) in enumerate(ex)]), 3))
+                                                for i, (_, y) in enumerate(ex)]), 3))
     sc = score(f, enc, T["lambada"], dev)
     out["lambada"] = dict(acc=round(np.mean([v[2] for v in sc]), 3), ppl=round(float(np.exp(-np.sum([v[0] for v in sc]) / np.sum([v[1] for v in sc]))), 1))
     return out
@@ -107,9 +119,13 @@ def main():
         r["params_M"] = round(m.num_params() / 1e6, 1); r["mode"] = m.cfg.mode
         res[ck] = r
         print(json.dumps({ck: r}), flush=True)
-        del m, f; torch.cuda.empty_cache(); torch._dynamo.reset()
+        del m, f
+        if a.device == "cuda":
+            torch.cuda.empty_cache()
+        torch._dynamo.reset()
     if a.out:
-        json.dump(res, open(a.out, "w"), indent=1)
+        with open(a.out, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=1)
     print("BENCH_DONE", flush=True)
 
 

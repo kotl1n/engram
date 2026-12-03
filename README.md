@@ -22,47 +22,70 @@ Project page: **[lindot.xyz](https://lindot.xyz)**
 
 ## Highlights
 
-All measurements were taken on a single NVIDIA L4 (22 GiB). The model is
-[Lin-1.1-Epsilon](https://huggingface.co/LindotAI/Lin-1.1-Epsilon) (Qwen2.5-0.5B, trained on a 32k
-context) converted to Engram. Full numbers and caveats are in [`RESULTS.md`](RESULTS.md) (in Russian).
+Long-context memory and 2M-token runs (`window_chunks=2`, 256-token window) were measured on a
+single **NVIDIA L4 (22 GiB)**; long-context router runs (`window_chunks=32`, ~4k window) and
+from-scratch ~150M–171M runs used an **NVIDIA RTX PRO 6000 (95 GiB)**. The converted model is
+[Lin-1.1-Epsilon](https://huggingface.co/LindotAI/Lin-1.1-Epsilon) (Qwen2.5-Coder-0.5B fine-tuned on
+Rust, trained on a 32k context). All runs use a single seed; 128k–2M evaluations use `n=1` text per
+length. Full numbers and caveats are in [`RESULTS.md`](RESULTS.md) (in Russian).
 
-| context | Engram context memory | standard KV cache | smaller by | NLL, farthest segment | fact found when the right chunk is given |
+**L4 (22 GiB), `window_chunks=2` (256-token window, separate re-reading):**
+
+| context | Engram context memory | standard KV cache | smaller by | NLL, farthest segment | fact found (oracle / 4k-trained router / transformer) |
 |---|---|---|---|---|---|
-| 128k | 49 MiB | 1.5 GiB | 31× | 3.86 | 9 / 10; learned router 8 / 10 (transformer: 1 / 10) |
-| 1M | 153 MiB | 12 GiB | 80× | 3.79 | 8 / 10 |
-| 2M | 260 MiB | 22.9 GiB (does not fit on an L4) | 90× | 3.72 | 8 / 10 |
+| 128k | 49 MiB | 1.5 GiB | 31× | 3.86 | 5 / 10 (joint: 5–8) / 0 / 10 / 1 / 10 |
+| 1M | 153 MiB | 12 GiB | 80× | 3.79 | 8 / 10 / 0 / 10 / OOM |
+| 2M | 260 MiB | 22.9 GiB (does not fit on L4) | 90× | 3.72 | 8 / 10 / 0 / 10 / OOM |
 
-"Context memory" is the memory that grows with the text. Model weights (~0.92 GiB) are the same for
-both and are excluded. Engram's context memory has two parts:
-- a **constant part**, ~38 MiB: window, sink tokens and the cache of re-read chunks;
-- a **store**, ~118 bytes per token. 112 of those bytes are compressed engrams that the current mode
-  does not use; without them the store would be ~6 bytes per token, or ~11 MiB at 2M.
+**RTX PRO 6000 (95 GiB), `window_chunks=32` (~4k window, joint re-reading, router trained with `router_long.py`):**
 
-Peak total GPU memory (weights, prefill buffers and state) is 2.6–2.8 GiB at any length.
+| context | Engram context memory | standard KV cache | smaller by | oracle (`oracle_joint`) | learned router (`token_joint`) |
+|---|---|---|---|---|---|
+| 128k | 94 MiB | 1.5 GiB | 16× | 9 / 10 | **8 / 10** |
+| 512k | ~139 MiB | 6 GiB | ~44× | 9 / 10 | **4 / 10** |
+| 1M | 198 MiB | 12 GiB | 62× | 9 / 10 (bf16), 10 / 10 (fp32) | **6 / 10** |
 
-- **2M tokens on a single GPU.** This is 61× the model's training context. Context memory is 30–90×
-  smaller than the KV cache, prefill runs at ~1,250–1,380 tokens/s, and text quality does not degrade
-  with length.
-- **Facts stay reachable far beyond the training length.** Given the right chunk, the model finds a
-  fact anywhere in 2M tokens. The full-attention model at 128k only finds what sits near the very end.
+"Context memory" is the memory that grows with the text (model weights ~0.92 GiB are the same for
+both and excluded). For `window_chunks=2`, Engram's context memory has two parts:
+- a **constant part**, ~35–38 MiB: window, sink tokens and the cache of re-read chunks (plus ~45 MiB
+  when using `window_chunks=32`, i.e., ~80–83 MiB constant + signatures);
+- a **store**, ~118 bytes per token (`112` B compressed engrams unused in no-slots mode, `4` B token
+  ids, `2` B router signatures; without engrams: ~6 bytes per token, or ~11 MiB at 2M).
+
+Peak total GPU memory (weights, prefill buffers and state) on L4 (`window_chunks=2`) is 2.6–2.8 GiB
+at any length up to 2M.
+
+- **2M tokens on a single L4 GPU.** This is 61× the model's training context. With `window_chunks=2`,
+  context memory is 31–90× smaller than the KV cache, prefill runs at ~1,250–1,380 tokens/s, and
+  segment NLL does not degrade with length (`n=1` text per length).
+- **Facts stay reachable far beyond the training length.** Given the right chunk, the model finds
+  facts across 2M tokens (`8 / 10` separate on L4; `9–10 / 10` joint up to 1M on RTX PRO 6000). The
+  full-attention model at 128k only finds what sits near the very end (`1 / 10`).
 - **Short context (4k): retrieval on par with the transformer.** On RULER-style tasks in generation
-  mode, the learned router scores 0.80 vs 0.80 on single-key retrieval and 0.55 vs 0.55 on
-  collecting 4 values. With the right chunks re-read jointly, Engram matches or beats full
-  attention on 4 of 5 tasks.
-- **Trained from scratch (~150M, 1B tokens of PG19).** With a 1024-token exact window, Engram
-  matches a same-size transformer at the training length (validation 3.036 vs 3.029; next-token
-  accuracy 41.98% vs 41.95%; the two agree on the top-1 token 76% of the time). At 16× the training
-  length (64k) Engram holds 2.93 while the transformer collapses to 6.73, with ~40 MB of context
-  memory vs 2.3 GB. Training step: +11% at 4k, −18% at 16k. An earlier ~65M prototype showed the
-  same pattern (3.874 vs 3.876; 3.94–3.98 vs 5.5–5.7 at 16–32×).
+  mode (`n=15`, `window_chunks=2`), taking the per-task best across separate and joint re-reading,
+  the learned router scores 0.80 vs 0.80 on single-key retrieval (separate; joint gets 0.73) and
+  0.55 vs 0.55 on collecting 4 values (joint; separate gets 0.53). With the right chunks re-read
+  jointly, Engram matches or beats full attention on 4 of 5 tasks.
+- **Trained from scratch (~150M, 1B tokens of PG19, RTX PRO 6000).** With a 1024-token exact window,
+  Engram (**174M** parameters, +14.5% vs the **152M** transformer) matches the transformer at the
+  training length (validation 3.036 vs 3.029; next-token accuracy 41.98% vs 41.95%; top-1 agreement
+  76%). At 16× the training length (64k) Engram holds 2.93 while the transformer collapses to 6.73,
+  with ~40 MiB of context memory vs 2.3 GiB. Training step: +11% at 4k, −18% at 16k. Caveats: no
+  1024-window `local` control was run on this PG19 setup, and its `Reader`-based memory failed
+  retrieval after fine-tuning (`0.06–0.10` vs `0.71–1.00`, Section 9b). On mixed data (1.5B tokens)
+  with parameter-matched models (**170.6M** vs **170.8M**), exact KV re-reading (`mem_mode=kv`,
+  Section 10) solves retrieval (`0.85–1.00` at 4k–32k). An earlier ~65M prototype (`64.8M–67.6M` vs
+  `59.3M`) showed the same LM pattern (`3.874` vs `3.876`; `3.94–3.98` vs `5.5–5.7` at 16–32×).
 - **Runs in llama.cpp.** The patch with the Engram window and memory slots matches the PyTorch
-  reference to within 0.001 NLL. With the window alone, without memory, CPU decoding at 16k is faster
-  than stock llama.cpp: 65 vs 19 tokens/s. Re-reading is not in the engine yet.
+  reference (`0.0001` sequence-mean NLL difference; `0.0011–0.0012` mean per-token `|Δ|`). With the
+  window alone, without memory, CPU decoding at 16k is faster than stock llama.cpp: 65 vs 19
+  tokens/s. Re-reading is not in the engine yet.
 
-**Routing on long contexts: in progress.** A router trained only on 4k texts (at most 32 candidates)
-found 1 / 10 needles at 128k. After supervised training on 128k–512k texts (`router_long.py`, ~25 min
-on one RTX PRO 6000), it finds **8 / 10 at 128k and 4 / 10 at 512k** among thousands of candidates,
-against 9 / 10 when the right chunks are given. At 1M retrieval still fails (see Limitations).
+**Routing on long contexts: scaled to 1M.** A router trained only on 4k texts (at most 32
+candidates) found `0 / 10` needles at 128k–2M (`1 / 10` at 128k with `window_chunks=32`). After
+supervised training on 128k–512k texts with answer-token queries (`router_long.py` on RTX PRO 6000,
+`window_chunks=32`), it finds **8 / 10 at 128k, 4 / 10 at 512k, and 6 / 10 at 1M** among thousands
+of candidates (vs `9 / 10` oracle in bf16). Scaling to 2M and across multiple seeds remains open.
 
 ## Why
 
@@ -89,7 +112,7 @@ text ─► chunks of 128 tokens
         │
         ├─ re-reading of the selected chunks:
         │     • K/V recomputed by the frozen model from token ids, or
-        │     • precomputed K/V loaded from SSD (1.1 MB per chunk for a 0.5B model)
+        │     • precomputed K/V loaded from SSD (1.125 MiB per chunk for a 0.5B model)
         │     • separately (each chunk with its neighbour) or jointly (chunks attend to each other)
         │
         └─ upper-layer attention: window ∪ re-read chunks
@@ -119,22 +142,26 @@ model, then GRPO for the router.
 
 ## Limitations
 
-- **Routing on long contexts.** See above; this is the main open problem.
+- **Routing on long contexts.** `router_long.py` reaches 8 / 10 at 128k, 4 / 10 at 512k, and 6 / 10
+  at 1M, but scaling reliably to 2M and reducing run-to-run variance remain open.
 - **Distractors.** At 4k the router trails the transformer on the task with 4 similar keys (0.60 vs
   0.87). With the right chunks given, there is no gap.
 - **Cost of conversion: mostly fixed by a wider window.** With a 256-token exact window, the converted
   model's NLL is ~0.28 worse than the full model's (1M-token text). A ~4k-token window (+45 MiB of
   constant memory) cuts the gap to 0.05 (3.54 vs 3.49 for full attention with a 32k window), and
-  retrieval keeps working. Long-range memory barely affects plain-text NLL; its job is fact retrieval.
-- **Joint re-reading degrades past ~700k tokens.** With the right chunks given: 9 / 10 at 512k,
-  7 / 10 at 768k, 0 at 1M. The router also needs joint re-reading, because it brings in chunks with
-  similar distractor facts. The cause is under investigation; the current suspect is bf16 precision
-  of RoPE rotations at positions ~10⁶ (an fp32 switch, `ENGRAM_ROPE_FP32=1`, is being tested).
-- **Scale.** All results are on a 0.5B model and a single L4. Models of 1.5B–7B and from-scratch
-  training at ~1B are the next step.
+  retrieval keeps working. Long-range memory barely affects plain-text NLL; its job is fact retrieval
+  (`RESULTS.md`, section 8b).
+- **Run-to-run variance of joint re-reading at 1M.** Earlier `distill` + `GRPO` adapter runs
+  degraded past ~700k tokens (9 / 10 at 512k, 7 / 10 at 768k, 0 at 1M). An A/B test (`RESULTS.md`,
+  section 8f) ruled out bf16 RoPE precision (`ENGRAM_ROPE_FP32` gives 10 / 10 fp32 vs 9 / 10 bf16);
+  on a fresh `distill` → `GRPO` → `router_long` run, 1M joint retrieval reaches **9–10 / 10**
+  (oracle) and **6 / 10** (router). Multi-seed variance needs systematic measurement.
+- **Scale & single-seed evaluation.** Results are on a 0.5B converted model (L4 and RTX PRO 6000)
+  and ~65M–171M from-scratch models, all with a single training seed (`n=1` text for 128k–2M,
+  `n=15` for 4k RULER). Models of 1.5B–7B and from-scratch training at ~0.5–1B are the next step.
 - **NLL by segment fluctuates because of different books.** The 1M-token test text is 16 PG19 books
   in a row, and their average NLL differs by 1.5–2 nats. Engram and the full model fluctuate in sync
-  (correlation 0.92–0.995).
+  (correlation 0.92–0.995) (`RESULTS.md`, section 8a).
 
 ## Related work
 
@@ -165,9 +192,10 @@ python convert_hf.py grpo     --model models/lin --data data/lin_train.bin --ada
 
 # Evaluation
 python ruler_decode.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
-    --ctx 4096 --n 15 --mem_bias zero --reread_k 8 --variants full lag token lag_joint token_joint oracle
+    --ctx 4096 --window_chunks 2 --n 15 --mem_bias zero --reread_k 8 \
+    --variants full lag token lag_joint token_joint oracle
 python long_ctx.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
-    --lengths 131072 524288 1048576 --variants token_joint oracle oracle_joint
+    --lengths 131072 524288 1048576 --no_slots --variants token_joint oracle oracle_joint
 python kv_ssd_bench.py --model models/lin --adapter runs/lin_engram_grpo --data data/lin_val.bin \
     --ctx 16384 32768 --kv_dir /path/on/ssd
 
@@ -175,13 +203,13 @@ python kv_ssd_bench.py --model models/lin --adapter runs/lin_engram_grpo --data 
 python convert_hf.py generate --model models/lin --adapter runs/lin_engram_grpo --prompt "..."
 ```
 
-llama.cpp engine: [`engine/llama.cpp/README.md`](engine/llama.cpp/README.md).
+llama.cpp engine: [`engine/llama.cpp/README.md`](engine/llama.cpp/README.md) (in Russian).
 
 From-scratch models (prototype on synthetic data and PG19):
 ```bash
 python prepare_data.py --dataset pg19 --max_tokens 300000000
 python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
-    --mode engram --reread_k 2 --preset small --seq 4096 --steps 3000 --amp --out runs/pg19_engram
+    --mode engram --reread_k 2 --preset small --seq 4096 --bs 4 --accum 2 --steps 3000 --amp --out runs/pg19_engram
 ```
 
 ## Repository layout
@@ -190,18 +218,22 @@ python train.py --task text --data data/pg19_train.bin --val data/pg19_val.bin \
 |---|---|
 | `engram/qwen.py` | Engram for pretrained Qwen2 models: window, router, re-reading (separate/joint), position compaction, stores (VRAM/RAM/SSD), step-by-step inference |
 | `convert_hf.py` | model conversion: data prep, distillation, router training (teacher attention, GRPO), evaluation, generation |
-| `ruler_eval.py`, `ruler_decode.py` | RULER-style tasks: parallel and generation-mode evaluation |
+| `router_long.py` | supervised router training on long contexts (16k–512k) with distractor needles |
+| `ruler_eval.py`, `ruler_decode.py`, `ruler_scratch.py` | RULER-style tasks: parallel, generation-mode, and from-scratch evaluation |
 | `long_ctx.py` | long context up to 2M: NLL by position, needle retrieval, memory, speed |
-| `kv_ssd_bench.py` | re-reading from SSD vs recomputation |
+| `kv_ssd_bench.py` | re-reading from SSD/RAM vs recomputation |
 | `nll_analysis.py` | NLL of long texts by book and by position |
-| `engram/model.py`, `train.py` | from-scratch prototype (compressed engrams + Reader) |
+| `engram/model.py`, `train.py` | from-scratch models (`latent` + Reader, exact `kv`, `sel`, `kvsel`) and training loop |
+| `prepare_data.py`, `prepare_mix.py` | dataset download and tokenization (PG19/WikiText/TinyStories and mixed FineWeb/code/chat) |
+| `eval_long.py`, `eval_domains.py`, `oracle_eval.py` | long-context extrapolation, rare-token repetition by domain, and oracle selection diagnostics |
+| `bench.py`, `bench_tasks.py` | memory/speed microbenchmarks and zero-shot LM tasks (HellaSwag, PIQA, ARC, Winogrande, LAMBADA) |
 | `engine/llama.cpp/` | llama.cpp patch: Engram window, memory slots, `llama-engram` driver |
-| `docs/` | figures and [`REPRODUCE.md`](docs/REPRODUCE.md): commands for every result |
+| `docs/` | figures and [`REPRODUCE.md`](docs/REPRODUCE.md): commands for `RESULTS.md` |
 | `RESULTS.md` | all measurements with caveats, including negative results (in Russian) |
 
 ## Roadmap
 
-1. Router on 512k–2M contexts and joint re-reading past ~700k.
+1. Router scaling to 2M contexts and multi-seed variance evaluation.
 2. Scale to 1.5B–7B models.
 3. Engram trained from scratch at ~0.5–1B, on mixed data (FineWeb), with retrieval tasks.
 4. Re-reading and SSD-backed K/V in llama.cpp (engine stage 3).

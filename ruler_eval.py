@@ -22,6 +22,7 @@ RULER-подобные синтетические задачи на длинно
       --ctx 4096 16384 --n 10 --mem_bias zero
 """
 import argparse, json, os, time
+from contextlib import nullcontext
 from types import SimpleNamespace
 import numpy as np
 import torch
@@ -32,6 +33,16 @@ WORDS = ("apple river castle violin tiger garden marble rocket lantern harbor fa
          "silver canyon orchid thunder island copper dragon walnut glacier saddle comet velvet "
          "anchor bamboo cactus dolphin ember fossil granite hammock iris jasmine kettle lagoon "
          "magnet nectar oyster pebble quartz raven sparrow tulip umbrella valley willow zephyr").split()
+
+TRAIN_WORDS = ("amber beacon cedar desert engine forest garnet helmet icicle jungle kayak lemon "
+               "mirror noodle olive palace quiver ribbon summit temple urchin vessel walrus xenon "
+               "yarrow zircon acorn bridge cloud diamond eclipse feather geyser horizon ivory jigsaw "
+               "kernel lotus maple nebula opal prism quail redwood sapphire timber vortex whistle yonder zenith").split()
+
+
+def _head_logits(m, h):
+    """Project already-normalized hidden states h without double-applying m.norm."""
+    return m.lm_head(h) if m.lm_head is not None else h @ m.embed_tokens.weight.T
 
 
 class Builder:
@@ -57,6 +68,10 @@ class Builder:
             spans.append((len(ans), len(ans) + len(t)))
             ans += t
         n_fill = ctx - sum(map(len, nt)) - len(q) - len(ans)
+        if n_fill <= 0:
+            raise ValueError(f"ctx={ctx} too small for prompt+needles ({ctx - n_fill} tokens)")
+        if len(self.data) <= n_fill + 1:
+            raise ValueError(f"data length {len(self.data)} too small for n_fill={n_fill}")
         s0 = int(self.g.integers(0, len(self.data) - n_fill - 1))
         fill = self.data[s0:s0 + n_fill].astype(np.int64).tolist()
         # иголки в порядке следования, на глубинах 5%..85% наполнителя
@@ -80,7 +95,8 @@ def set_simple(encode):
     """encode(str) -> list ids. Числа 100..999 и слова, которые в токенизаторе — один токен."""
     global SIMPLE
     SIMPLE = dict(nums=[str(i) for i in range(100, 1000) if len(encode(f" {i}")) == 1],
-                  words=[w for w in WORDS if len(encode(" " + w)) == 1])
+                  words=[w for w in WORDS if len(encode(" " + w)) == 1],
+                  train_words=[w for w in TRAIN_WORDS if len(encode(" " + w)) == 1])
 
 
 def num(g):
@@ -89,12 +105,18 @@ def num(g):
     return str(int(g.integers(1_000_000, 9_999_999)))
 
 
-def task(name, b: Builder, ctx, g):
+def task(name, b: Builder, ctx, g, split: str = "eval"):
+    if split not in ("eval", "train"):
+        raise ValueError(f"Unknown split: {split}")
+    if SIMPLE:
+        word_pool = SIMPLE["train_words"] if split == "train" else SIMPLE["words"]
+    else:
+        word_pool = TRAIN_WORDS if split == "train" else WORDS
     if name == "passkey":
         key = num(g) if SIMPLE else str(int(g.integers(10000, 99999)))
         return b.build(ctx, [(f"The secret pass key is {key}. Remember it: {key}.", True)],
                        "What is the secret pass key? The secret pass key is", [key])
-    keys = list(g.choice(SIMPLE["words"] if SIMPLE else WORDS, 4, replace=False))
+    keys = list(g.choice(word_pool, 4, replace=False))
     mn = "One of the special magic numbers for {} is: {}."
     if name == "niah_single":
         v = num(g)
@@ -121,8 +143,17 @@ def task(name, b: Builder, ctx, g):
                        f"provided text? The special magic numbers for {keys[0]} and {keys[1]} mentioned in the provided text are",
                        [vs[0], vs[1]])
     if name == "vt":
-        names = (list(g.choice(SIMPLE["words"], 6, replace=False)) if SIMPLE else
-                 ["".join(g.choice(list("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), 5)) for _ in range(6)])
+        if SIMPLE:
+            names = list(g.choice(word_pool, 6, replace=False))
+        else:
+            seen = set()
+            names = []
+            alpha = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            while len(names) < 6:
+                cand = "".join(g.choice(alpha, 5))
+                if cand not in seen:
+                    seen.add(cand)
+                    names.append(cand)
         v, vd = num(g), num(g)
         chain = [(f"VAR {names[0]} = {v}.", True), (f"VAR {names[1]} = VAR {names[0]}.", True),
                  (f"VAR {names[2]} = VAR {names[1]}.", True)]
@@ -143,7 +174,6 @@ def task(name, b: Builder, ctx, g):
 
 @torch.no_grad()
 def score(m, x, a0, spans, variant, forced):
-    W = m.embed_tokens.weight
     if variant == "full":
         hid = m.forward_plain(x, return_hidden=True)[0]
     elif variant == "lowloc":   # нижние W слоёв — только окно, верхние — полный контекст (точные K/V)
@@ -162,12 +192,19 @@ def score(m, x, a0, spans, variant, forced):
             hid = m(x, return_hidden=True, route_override=allc)
         finally:
             c.reread_k, c.route_every = saved
-    else:
+    elif variant in ("engram", "oracle"):
         hid = m(x, return_hidden=True, route_override=oracle_router(m, forced) if variant == "oracle" else None)
+    else:
+        raise ValueError(f"Unknown variant base: {variant}")
     end = a0 + spans[-1][1]
-    pred = (hid[0, a0 - 1:end - 1] @ W.T).argmax(-1).tolist()
+    pred = _head_logits(m, hid[0, a0 - 1:end - 1]).argmax(-1).tolist()
     gold = x[0, a0:end].tolist()
     return sum(pred[s:e] == gold[s:e] for s, e in spans) / len(spans)
+
+
+def _sync(dev):
+    if dev == "cuda":
+        torch.cuda.synchronize()
 
 
 def main():
@@ -187,32 +224,35 @@ def main():
     tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
     data = np.memmap(a.data, dtype=np.uint32, mode="r")
     C = m.c.chunk
-    out = open(a.out, "a") if a.out else None
     table = {}
-    for ctx in a.ctx:
-        for tname in a.tasks:
-            g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
-            b = Builder(tok, data, g)
-            acc = {v: 0.0 for v in a.variants}
-            t0 = time.time()
-            for _ in range(a.n):
-                seq, a0, spans, pos = task(tname, b, ctx, g)
-                seq = seq + [0] * ((-len(seq)) % C)
-                x = torch.tensor(seq, device=a.device)[None]
-                forced = sorted({p // C for s, e, need in pos if need for p in (s, e - 1)})
-                for v in a.variants:
-                    m.c.reread_k = 0 if v.endswith("_norr") else rr0
-                    m.joint_reread = "_joint" in v
-                    m.no_slots = "_noslots" in v
-                    base = v.replace("_joint", "").replace("_norr", "").replace("_noslots", "")
-                    acc[v] += score(m, x, a0, spans, base, forced)
-            m.c.reread_k, m.no_slots, m.joint_reread = rr0, False, False
-            rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias, reread_k=rr0,
-                       **{v: round(acc[v] / a.n, 3) for v in a.variants}, sec=round(time.time() - t0, 1))
-            print(json.dumps(rec), flush=True)
-            if out:
-                out.write(json.dumps(rec) + "\n"); out.flush()
-            table[(tname, ctx)] = rec
+    with (open(a.out, "a", encoding="utf-8") if a.out else nullcontext()) as out:
+        for ctx in a.ctx:
+            for tname in a.tasks:
+                g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
+                b = Builder(tok, data, g)
+                acc = {v: 0.0 for v in a.variants}
+                _sync(a.device); t0 = time.perf_counter()
+                try:
+                    for _ in range(a.n):
+                        seq, a0, spans, pos = task(tname, b, ctx, g, split="eval")
+                        seq = seq + [0] * ((-len(seq)) % C)
+                        x = torch.tensor(seq, device=a.device)[None]
+                        forced = sorted({p // C for s, e, need in pos if need for p in (s, e - 1)})
+                        for v in a.variants:
+                            m.c.reread_k = 0 if "_norr" in v else rr0
+                            m.joint_reread = "_joint" in v
+                            m.no_slots = "_noslots" in v
+                            base = v.replace("_joint", "").replace("_norr", "").replace("_noslots", "")
+                            acc[v] += score(m, x, a0, spans, base, forced)
+                finally:
+                    m.c.reread_k, m.no_slots, m.joint_reread = rr0, False, False
+                _sync(a.device)
+                rec = dict(task=tname, ctx=ctx, n=a.n, adapter=a.adapter, mem_bias=m.c.mem_bias, reread_k=rr0,
+                           **{v: round(acc[v] / a.n, 3) for v in a.variants}, sec=round(time.perf_counter() - t0, 1))
+                print(json.dumps(rec), flush=True)
+                if out:
+                    out.write(json.dumps(rec) + "\n"); out.flush()
+                table[(tname, ctx)] = rec
     print("\n| задача | ctx | " + " | ".join(a.variants) + " |")
     print("|---|---|" + "---|" * len(a.variants))
     for (tname, ctx), r in table.items():
