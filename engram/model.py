@@ -284,18 +284,20 @@ class Attention(nn.Module):
             sel = torch.zeros(B, T, nC + 1, dtype=torch.bool, device=q.device).scatter(2, gi, ok)[..., :nC].contiguous()
         y2, lse2 = flex_attention(q, k, v, block_mask=_sel_block_mask(sel, C, T), scale=scale, return_lse=True)
         lse1, lse2 = lse1.float(), lse2.float()
+        ok2 = torch.isfinite(lse2)
         neg = torch.full_like(lse1, -1e30)
-        lse2 = torch.where(torch.isfinite(lse2), lse2, neg)
+        lse2 = torch.where(ok2, lse2, neg)
         lse3 = torch.where(ok3, lse3, neg)
+        y2_f = torch.where(ok2[..., None], y2.float(), 0.0)      # NaN * 0 -> 0 для строк без выбранных чанков
         if cfg.sel_gate:
             # окно + выбранные чанки — один softmax; сжатая ветка — свой softmax, добавляется с гейтом
             lse = torch.logaddexp(lse1, lse2)
-            y = y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+            y = y1.float() * torch.exp(lse1 - lse)[..., None] + y2_f * torch.exp(lse2 - lse)[..., None]
             gt = torch.sigmoid(self.cmp_gate(x).float()).transpose(1, 2)[..., None]       # [B,H,T,1]
             y = (y + gt * ok3[..., None] * y3.float()).to(y1.dtype)
             return self.out(y.transpose(1, 2).reshape(B, T, D))
         lse = torch.logsumexp(torch.stack([lse1, lse2, lse3]), 0)
-        y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2.float() * torch.exp(lse2 - lse)[..., None]
+        y = (y1.float() * torch.exp(lse1 - lse)[..., None] + y2_f * torch.exp(lse2 - lse)[..., None]
              + y3.float() * torch.exp(lse3 - lse)[..., None]).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
@@ -325,10 +327,11 @@ class Attention(nn.Module):
             bm = self._kvsel_mask(q, k, bm, B, T, C, nC, scale)
         y2, lse2 = _flex_mem_kv(q, k, v, C, scale, bm, biasT)
         lse1, lse2 = lse1.float(), lse2.float()
-        lse2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, -1e30))   # строки без памяти
+        ok2 = torch.isfinite(lse2)
+        lse2 = torch.where(ok2, lse2, torch.full_like(lse2, -1e30))   # строки без памяти
         lse = torch.logaddexp(lse1, lse2)
         w1, w2 = torch.exp(lse1 - lse)[..., None], torch.exp(lse2 - lse)[..., None]
-        y = (y1.float() * w1 + y2.float() * w2).to(y1.dtype)
+        y = (y1.float() * w1 + torch.where(ok2[..., None], y2.float(), 0.0) * w2).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     def _forward_flex(self, q, q_r, k_r, v, mem, B, T, D, C, nC, scale):

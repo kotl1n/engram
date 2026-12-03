@@ -15,6 +15,17 @@ Third-party components and models:
   LindotAI/Lin-1.1-Epsilon (Apache-2.0). Adapters produced by convert_hf.py are
   derivative of the base model and must follow the base model's license.
 
-- Evaluation data: PG19 (Rae et al., 2019) via Hugging Face datasets.
-  The RULER-style tasks in ruler_eval.py are independent implementations inspired
-  by RULER (Hsieh et al., 2024); no RULER code is included.
+- Evaluation and training data (fetched dynamically via Hugging Face datasets, NOT
+  bundled in this repository; governed by their respective licenses):
+  - PG19 (Rae et al., 2019; `emozilla/pg19`)
+  - WikiText-103 (`Salesforce/wikitext`) and TinyStories (`roneneldan/TinyStories`)
+    in prepare_data.py
+  - FineWeb-Edu (`HuggingFaceFW/fineweb-edu`), codeparrot-clean
+    (`codeparrot/codeparrot-clean`), and SmolTalk (`HuggingFaceTB/smoltalk`) in
+    prepare_mix.py
+  - Zero-shot benchmarks in bench_tasks.py (inspired by lm-evaluation-harness):
+    HellaSwag (`Rowan/hellaswag`), PIQA (`baber/piqa`), ARC-Easy (`allenai/ai2_arc`),
+    Winogrande (`allenai/winogrande`), and LAMBADA (`EleutherAI/lambada_openai`).
+  - The RULER-style tasks in ruler_eval.py (used also by ruler_decode.py and
+    ruler_scratch.py) are independent implementations inspired by RULER
+    (Hsieh et al., 2024); no RULER code is included.

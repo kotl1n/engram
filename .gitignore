@@ -1,6 +1,13 @@
 runs/
 data/
+models/
+.venv/
+.pytest_cache/
 __pycache__/
+*.pyc
 *.pt
 *.npy
 *.bin
+*.tmp
+*.safetensors
+*.gguf

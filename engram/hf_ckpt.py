@@ -7,20 +7,34 @@
 затем другой слот удаляется целиком (удаление репозитория освобождает место сразу). В любой момент на
 HF есть хотя бы одна целая контрольная точка.
 """
-import json, os
+import json, os, tempfile
 from huggingface_hub import HfApi, hf_hub_download
+try:
+    from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
+except ImportError:
+    from huggingface_hub.utils import EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError
 
 
 def _slots(base, run):
     return [f"{base}-{run}-a", f"{base}-{run}-b"]
 
 
+def _is_not_found(exc):
+    if isinstance(exc, (RepositoryNotFoundError, EntryNotFoundError, RevisionNotFoundError)):
+        return True
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) == 404
+
+
 def _meta(api, repo):
     try:
         p = hf_hub_download(repo, "meta.json", token=api.token)
-        return json.load(open(p))
-    except Exception:
-        return None
+        with open(p, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        if _is_not_found(e):
+            return None
+        raise
 
 
 def save(base, run, out_dir, files, it):
@@ -31,11 +45,14 @@ def save(base, run, out_dir, files, it):
     tgt = slots[1 - cur] if cur is not None else slots[0]
     if api.repo_exists(tgt):
         api.delete_repo(tgt)
-    api.create_repo(tgt, private=True)
-    meta = os.path.join(out_dir, "meta.json")
-    json.dump({"it": it}, open(meta, "w"))
-    for f in list(files) + ["meta.json"]:
+    api.create_repo(tgt, private=True, exist_ok=True)
+    for f in files:
         api.upload_file(path_or_fileobj=os.path.join(out_dir, f), path_in_repo=f, repo_id=tgt, commit_message=f"step {it}")
+    with tempfile.TemporaryDirectory() as tmp:
+        meta = os.path.join(tmp, "meta.json")
+        with open(meta, "w", encoding="utf-8") as f:
+            json.dump({"it": it}, f)
+        api.upload_file(path_or_fileobj=meta, path_in_repo="meta.json", repo_id=tgt, commit_message=f"step {it}")
     if cur is not None:
         api.delete_repo(slots[cur])
 
@@ -52,10 +69,7 @@ def load(base, run, out_dir, files):
         return None
     os.makedirs(out_dir, exist_ok=True)
     for f in files:
-        try:
-            hf_hub_download(best[0], f, local_dir=out_dir, token=api.token)
-        except Exception:
-            pass
+        hf_hub_download(best[0], f, local_dir=out_dir, token=api.token)
     return best[1]
 
 
