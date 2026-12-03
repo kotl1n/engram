@@ -34,6 +34,7 @@ class EngramConfig:
     attn_impl: str = "sdpa"  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
     sel_gate: bool = False   # sel: сжатая ветка — отдельный softmax с гейтом sigmoid(Wx) по головам (как NSA)
     router_distill: float = 0.0  # вес KL(внимание-учитель || роутер) на обучении (mem_mode=kv)
+    sel_k: int = 4           # kvsel: сколько чанков каждый токен добирает по q·mean(K) сверх выбора роутера
     mem_mode: str = "latent"  # "kv": точные K/V чанков, выбранных роутером; "sel": выбор по q·(средний K чанка)
                               # в каждом слое + сжатая ветка (как NSA); оба только с attn_impl="flex"
                              # 2: в конце j-2 -> загрузка с SSD полностью
@@ -46,7 +47,7 @@ class EngramConfig:
         assert self.route_lag in (1, 2)
         assert self.reread_k <= self.top_k
         assert self.window_chunks >= 2
-        assert self.mem_mode in ("latent", "kv", "sel")
+        assert self.mem_mode in ("latent", "kv", "sel", "kvsel")
         assert self.mem_mode == "latent" or self.attn_impl == "flex", "mem_mode=kv реализован только в attn_impl=flex"
         assert self.window_chunks == 2 or self.attn_impl == "flex" or self.mode == "full", \
             "window_chunks > 2 реализовано только в attn_impl=flex"

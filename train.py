@@ -67,7 +67,8 @@ def main():
     ap.add_argument("--window_chunks", type=int, default=2, help="точное окно в чанках (>2 требует --attn flex)")
     ap.add_argument("--sel_gate", action="store_true", help="sel: сжатая ветка с гейтом (как NSA)")
     ap.add_argument("--router_distill", type=float, default=0.0, help="вес KL(внимание-учитель || роутер), mem_mode=kv")
-    ap.add_argument("--mem_mode", default="latent", choices=["latent", "kv", "sel"], help="kv: точное перечитывание по роутеру; sel: выбор по q·mean(K) в каждом слое + сжатая ветка")
+    ap.add_argument("--sel_k", type=int, default=0, help="kvsel: добор чанков по оценкам внимания на токен")
+    ap.add_argument("--mem_mode", default="latent", choices=["latent", "kv", "sel", "kvsel"], help="kv: точное перечитывание по роутеру; sel: выбор по q·mean(K) в каждом слое + сжатая ветка")
     ap.add_argument("--attn", default="sdpa", choices=["sdpa", "flex"], help="реализация локального внимания")
     ap.add_argument("--resume", action="store_true", help="продолжить с out/state.pt (модель, оптимизатор, шаг, генератор)")
     ap.add_argument("--save_every", type=int, default=0, help="сохранять state.pt каждые N шагов (0 — только на eval)")
@@ -85,6 +86,7 @@ def main():
     kw["attn_impl"] = a.attn
     kw["window_chunks"] = a.window_chunks
     kw["mem_mode"] = a.mem_mode
+    if a.sel_k: kw["sel_k"] = a.sel_k
     kw["router_distill"] = a.router_distill
     kw["sel_gate"] = a.sel_gate
     if a.n_layer:
