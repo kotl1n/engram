@@ -163,7 +163,9 @@ def main():
             correct += (logits.argmax(-1)[m] == y[m]).sum().item()
             total += m.sum().item()
             if a.task == "text":
-                tl = F.cross_entropy(logits.float().transpose(1, 2), y, reduction="none").mean(0).cpu().numpy()
+                # по частям: на 16k целиком логиты в float не помещаются
+                tl = torch.cat([F.cross_entropy(logits[:, i:i + 2048].float().transpose(1, 2), y[:, i:i + 2048], reduction="none")
+                                for i in range(0, logits.shape[1], 2048)], 1).mean(0).cpu().numpy()
                 for i in range(len(edges) - 1):
                     seg = tl[edges[i]:edges[i + 1]]
                     bsum[i] += seg.sum(); bcnt[i] += len(seg)
