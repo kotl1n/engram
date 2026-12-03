@@ -102,6 +102,8 @@ def main():
     json.dump(dict(cfg=cfg.to_dict(), args=vars(a)), open(os.path.join(a.out, "config.json"), "w"), indent=1)
 
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, betas=(0.9, 0.95), weight_decay=0.1)
+    torch._dynamo.config.cache_size_limit = 64  # иначе после смен train/eval flex падает в eager (math) и OOM на 16k
+    torch._dynamo.config.accumulated_cache_size_limit = 512
     fwd = torch.compile(model) if a.compile else model
     gen = np.random.default_rng(a.seed)
     egen = np.random.default_rng(12345)
