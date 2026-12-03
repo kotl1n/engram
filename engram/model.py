@@ -77,6 +77,16 @@ def _sel_block_mask(sel, C, T):
     return create_block_mask(mask_mod, sel.shape[0], None, T, T, device=sel.device)
 
 
+def _kvsel_block_mask(selr, selt, C, T):
+    """kvsel: чанки роутера (selr [B,nC,nC], на чанк-запрос) ИЛИ добор по вниманию (selt [B,T,nC], на токен)."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    def mask_mod(b, h, qi, kv):
+        return selr[b, qi // C, kv // C] | selt[b, qi, kv // C]
+
+    return create_block_mask(mask_mod, selr.shape[0], None, T, T, device=selr.device)
+
+
 def _flex_local(q, k, v, C, scale, W=2):
     from torch.nn.attention.flex_attention import flex_attention
     bm = _local_block_mask(q.shape[2], C, q.device, W)
@@ -177,7 +187,7 @@ class Attention(nn.Module):
         if cfg.attn_impl == "flex":
             if cfg.mem_mode == "sel":
                 return self._forward_sel(q, k, q_r, k_r, v, B, T, D, C, nC, scale, x)
-            if cfg.mem_mode == "kv":
+            if cfg.mem_mode in ("kv", "kvsel"):
                 return self._forward_flex_kv(q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale)
             return self._forward_flex(q, q_r, k_r, v, mem, B, T, D, C, nC, scale)
         lm = local_mask(nC, C, x.device, q.dtype)  # [nC,C,2C]
@@ -289,6 +299,21 @@ class Attention(nn.Module):
              + y3.float() * torch.exp(lse3 - lse)[..., None]).to(y1.dtype)
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
+    @torch.no_grad()
+    def _kvsel_mask(self, q, k, selr, B, T, C, nC, scale):
+        """Добор чанков для каждого токена по q·mean(K чанка) (сумма по головам), вне окна и вне выбора роутера."""
+        W = self.cfg.window_chunks
+        kc = k.view(B, self.H, nC, C, self.dh).mean(3)
+        tq = torch.arange(T, device=q.device) // C
+        cand = torch.arange(nC, device=q.device)[None, :] <= tq[:, None] - W          # [T,nC]
+        g = torch.einsum("bhtd,bhnd->btn", q, kc).float()
+        g = g.masked_fill(~cand, NEG_INF).masked_fill(selr[:, tq], NEG_INF)            # [B,T,nC]
+        val, idx = g.topk(min(self.cfg.sel_k, nC), -1)
+        ok = torch.isfinite(val)
+        gi = torch.where(ok, idx, nC)
+        selt = torch.zeros(B, T, nC + 1, dtype=torch.bool, device=q.device).scatter(2, gi, ok)[..., :nC].contiguous()
+        return _kvsel_block_mask(selr, selt, C, T)
+
     def _forward_flex_kv(self, q, k, q_r, k_r, v, mem, B, T, D, C, nC, scale):
         """mem_mode=kv: окно (RoPE) + точные K/V выбранных чанков того же слоя (без RoPE, не зависит от
         длины), слияние по logsumexp."""
@@ -296,6 +321,8 @@ class Attention(nn.Module):
         if not (self.reads_memory and mem is not None):
             return self.out(y1.transpose(1, 2).reshape(B, T, D))
         _, bm, biasT = mem
+        if self.cfg.mem_mode == "kvsel":
+            bm = self._kvsel_mask(q, k, bm, B, T, C, nC, scale)
         y2, lse2 = _flex_mem_kv(q, k, v, C, scale, bm, biasT)
         lse1, lse2 = lse1.float(), lse2.float()
         lse2 = torch.where(torch.isfinite(lse2), lse2, torch.full_like(lse2, -1e30))   # строки без памяти
@@ -640,14 +667,14 @@ class EngramLM(nn.Module):
                     mem = ("kv", _mem_block_mask(sel, C, Tp), torch.zeros(sel.shape, device=x.device))
                     x = blk.forward_parallel(x, cos, sin, mem)
                     continue
-                if cfg.mem_mode == "kv":                   # таблица выбора [B,nC,nC] и смещения роутера
+                if cfg.mem_mode in ("kv", "kvsel"):        # таблица выбора [B,nC,nC] и смещения роутера
                     ok = torch.isfinite(bias)
                     gi = torch.where(ok, g, nC)                # пустые выборы -> лишний столбец, потом отрезаем
                     sel = torch.zeros(B, nC, nC + 1, dtype=torch.bool, device=x.device)
                     sel = sel.scatter(2, gi, ok)[..., :nC].contiguous()
                     biasT = torch.zeros(B, nC, nC + 1, dtype=torch.float32, device=x.device)
                     biasT = biasT.scatter(2, gi, torch.where(ok, bias.float(), 0.0))[..., :nC].contiguous()
-                    mem = ("kv", _mem_block_mask(sel, C, Tp), biasT)
+                    mem = ("kv", sel if cfg.mem_mode == "kvsel" else _mem_block_mask(sel, C, Tp), biasT)
                     aux = dict(idx=idx, bias=bias)
                     if self.training and cfg.router_distill > 0 and targets is not None:
                         A = self._teacher_chunks(blk, x, nC)                 # [B,nC,nC]
