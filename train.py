@@ -177,12 +177,15 @@ def main():
     state_path = os.path.join(a.out, "state.pt")
     start = 1
     if a.resume and a.hf_repo and not os.path.exists(state_path):
-        from huggingface_hub import hf_hub_download
-        try:
-            for f in ("state.pt", "log.jsonl"):
-                hf_hub_download(a.hf_repo, f"{os.path.basename(a.out)}/{f}", local_dir=os.path.dirname(a.out) or ".")
-        except Exception as e:
-            print("resume: в HF нет состояния:", e, flush=True)
+        from engram import hf_ckpt
+        got = hf_ckpt.load(a.hf_repo, os.path.basename(a.out), a.out, ("state.pt", "log.jsonl"))
+        if got is None:     # старая схема: всё в одном репозитории
+            from huggingface_hub import hf_hub_download
+            try:
+                for f in ("state.pt", "log.jsonl"):
+                    hf_hub_download(a.hf_repo, f"{os.path.basename(a.out)}/{f}", local_dir=os.path.dirname(a.out) or ".")
+            except Exception as e:
+                print("resume: в HF нет состояния:", e, flush=True)
     if a.resume and os.path.exists(state_path):
         sd = torch.load(state_path, map_location=dev, weights_only=False)
         model.load_state_dict(sd["model"]); opt.load_state_dict(sd["opt"])
@@ -196,21 +199,15 @@ def main():
                         torch_rng=torch.get_rng_state(), cfg=cfg.to_dict()), tmp)
         os.replace(tmp, state_path)
         if a.hf_repo:
-            from huggingface_hub import HfApi
             try:
-                api = HfApi()
-                for f in ("state.pt", "log.jsonl", "config.json"):
-                    api.upload_file(path_or_fileobj=os.path.join(a.out, f), path_in_repo=f"{os.path.basename(a.out)}/{f}",
-                                    repo_id=a.hf_repo, commit_message=f"step {it}")
-                # каждая версия state.pt (~2 ГБ) остаётся в истории и съедает лимит приватного хранилища HF
-                api.super_squash_history(a.hf_repo, commit_message=f"{os.path.basename(a.out)} step {it}")
+                from engram import hf_ckpt
+                hf_ckpt.save(a.hf_repo, os.path.basename(a.out), a.out, ("state.pt", "log.jsonl", "config.json"), it)
             except Exception as e:      # сеть/HF не должны останавливать обучение
                 print("hf upload failed:", e, flush=True)
 
     if a.hf_repo:     # проверить загрузку сразу: молча упавшая загрузка = потерянный прогон при обрыве сессии
-        from huggingface_hub import HfApi
-        HfApi().upload_file(path_or_fileobj=os.path.join(a.out, "config.json"),
-                            path_in_repo=f"{os.path.basename(a.out)}/config.json", repo_id=a.hf_repo, commit_message="start")
+        from engram import hf_ckpt
+        hf_ckpt.check(a.hf_repo, os.path.basename(a.out))
         print("hf upload ok", flush=True)
     log = open(os.path.join(a.out, "log.jsonl"), "a")
     t0 = time.time()
