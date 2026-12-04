@@ -77,6 +77,8 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-2); ap.add_argument("--diag_every", type=int, default=50)
     ap.add_argument("--hay", default="/root/w/pg19_hay.u32"); ap.add_argument("--out", default="pool.pt")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--ruler_frac", type=float, default=0.0, help="доля шагов на задачах поиска (запросы — позиции ответа)")
+    ap.add_argument("--init", help="продолжить с файла pool")
     a = ap.parse_args()
     from huggingface_hub import snapshot_download
     from transformers import AutoModelForCausalLM, AttentionInterface
@@ -96,10 +98,20 @@ def main():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
             mod.config._attn_implementation = NAME
     m.config._attn_implementation = NAME
+    if a.init:
+        for k, d in torch.load(a.init).items():
+            for kk, vv in d.items():
+                pool[k][kk].data.copy_(vv)
     params = [v for d in pool.values() for v in d.values()]
     opt = torch.optim.Adam(params, lr=a.lr)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1, (s + 1) / 20) * (0.1 + 0.9 * (1 - s / a.steps)))
     data = np.fromfile(a.hay, dtype=np.uint32)
+    if a.ruler_frac:
+        from tokenizers import Tokenizer
+        import ruler_eval
+        tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+        tasks = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]
+        rb = ruler_eval.Builder(tok, data[:int(len(data) * 0.9)], g_r := np.random.default_rng(a.seed + 2))
     g = np.random.default_rng(a.seed + 1)
     ST.update(args=a, pool=pool)
     lo = a.window * a.chunk + a.chunk
@@ -110,6 +122,15 @@ def main():
         ST["qi"] = torch.from_numpy(np.sort(g.choice(np.arange(lo, a.ctx), a.nq, replace=False))).cuda()
         st = g.integers(0, len(data) - a.ctx)
         x = torch.tensor(data[st:st + a.ctx].astype(np.int64), device="cuda")[None]
+        if not diag and a.ruler_frac and g.random() < a.ruler_frac:      # задача поиска: запросы — токены ответа и перед ним
+            seq, a0, spans, _ = ruler_eval.task(tasks[g.integers(len(tasks))], rb, a.ctx, g_r)
+            seq = seq[:a.ctx]
+            n = len(seq)
+            ans = np.arange(max(a0 - 1, lo), min(a0 + spans[-1][1], n) - 1)       # токены, предсказывающие ответ
+            rest = np.setdiff1d(np.arange(lo, n), ans)
+            qi = np.concatenate([ans[:a.nq], g.choice(rest, max(0, a.nq - len(ans)), replace=False)])
+            ST["qi"] = torch.from_numpy(np.sort(qi)).cuda()
+            x = torch.tensor(np.concatenate([seq, np.zeros(a.ctx - n, np.int64)]).astype(np.int64), device="cuda")[None]
         if diag:      # диагностика — на отложенной части (последние 10% корпуса), без шага оптимизатора
             st = int(len(data) * 0.9) + g.integers(0, int(len(data) * 0.1) - a.ctx)
             x = torch.tensor(data[st:st + a.ctx].astype(np.int64), device="cuda")[None]
