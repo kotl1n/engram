@@ -6,7 +6,7 @@
 
   python hf_kvsel_eval.py --model prism-ml/Ternary-Bonsai-4B-unpacked --ctx 4096 16384 32768 \\
       --variants full w16k8 w16k16 --n 20 --out pilot.jsonl
-Вариант wXkY[q]: окно X чанков по 64, добор Y чанков на токен (sink — 1 чанк); q — выбор по Quest (min/max K); g — свой выбор у каждой KV-группы, h — у каждой головы.
+Вариант wXkY[q|p][g|h][cN]: окно X чанков по N (64), добор Y чанков на токен (sink — 1 чанк); q — выбор по Quest (min/max K), p — обученный (--pool); g — свой выбор у каждой KV-группы, h — у каждой головы.
 """
 import argparse, json, os, re, time
 import numpy as np
@@ -35,9 +35,12 @@ def set_variant(m, v):
     if v == "full":
         disable(m)
         return
-    w, k, qs, gs, c = re.match(r"w(\d+)k(\d+)(q?)([gh]?)(?:c(\d+))?$", v).groups()
-    enable(m, chunk=int(c or 64), window_chunks=int(w), sel_k=int(k), sink_chunks=1, score="quest" if qs else "mean",
-           per_group="head" if gs == "h" else gs == "g")
+    w, k, qs, gs, c = re.match(r"w(\d+)k(\d+)([qp]?)([gh]?)(?:c(\d+))?$", v).groups()
+    enable(m, chunk=int(c or 64), window_chunks=int(w), sel_k=int(k), sink_chunks=1,
+           score={"q": "quest", "p": "pool", "": "mean"}[qs], per_group="head" if gs == "h" else gs == "g", pool=POOL[0])
+
+
+POOL = [None]
 
 
 @torch.no_grad()
@@ -49,7 +52,10 @@ def main():
                                                    "niah_multiquery", "vt"])
     ap.add_argument("--nll_docs", type=int, default=4); ap.add_argument("--seed", type=int, default=21)
     ap.add_argument("--out"); ap.add_argument("--simple", action="store_true")
+    ap.add_argument("--pool", help="файл обученного выбора (hf_selector_train.py) для вариантов с p")
     a = ap.parse_args()
+    if a.pool:
+        POOL[0] = torch.load(a.pool, map_location="cpu")
     from transformers import AutoModelForCausalLM
     from huggingface_hub import snapshot_download
     from tokenizers import Tokenizer

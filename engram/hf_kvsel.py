@@ -45,6 +45,18 @@ def _merge(y1, l1, y2, l2):
     return y
 
 
+def pool_reps(kch, P):
+    """Обучаемые представители чанка: m взвешенных средних ключей (attention-pooling). kch [B,KV,nC,C,dh], P [KV,m,dh]
+    -> [B,KV,nC,m,dh]. При P=0 все представители = mean(K)."""
+    w = torch.einsum("bgncd,gmd->bgncm", kch, P.float()) * kch.shape[-1] ** -0.5
+    return torch.einsum("bgncm,bgncd->bgnmd", w.softmax(3), kch)
+
+
+def pool_score(qq, reps, scale):
+    """Оценка log-массы внимания на чанк: logsumexp_m(q·r_m)·scale. qq [B,KV,rep,t,dh] -> [B,KV,rep,t,nC]."""
+    return torch.logsumexp(torch.einsum("bgrtd,bgnmd->bgrtnm", qq, reps) * scale, -1)
+
+
 def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kw):
     """query [B,H,T,dh], key/value [B,KV,Tk,dh] (с RoPE). -> ([B,T,H,dh], None)."""
     from torch.nn.attention.flex_attention import create_block_mask
@@ -71,9 +83,14 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
 
     with torch.no_grad():     # выбор: сумма по головам q·mean(K) среди чанков вне окна и вне sink
         kch = k.view(B, KV, nC, C, dh).float()
-        quest = cfg.get("score", "mean") == "quest"
+        sc = cfg.get("score", "mean")
+        quest, pool = sc == "quest", sc == "pool"
         if quest:     # верхняя граница q·k по чанку (Quest): q+·max(K) + q-·min(K), покомпонентно
             kmax, kmin = kch.amax(3), kch.amin(3)                                       # [B,KV,nC,dh]
+        elif pool:    # обученные представители (engram/hf_selector.py)
+            P = cfg["pool"][str(module.layer_idx)]
+            reps = pool_reps(kch, P["P"].to(q.device))
+            tmp = P["t"].to(q.device).float().exp()
         else:
             kc = kch.mean(3)                                                            # [B,KV,nC,dh]
         del kch
@@ -83,21 +100,27 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
         grp = cfg.get("per_group", False)            # True: свой выбор у KV-группы; "head": у каждой головы (как Quest)
         G = H if grp == "head" else KV if grp else 1
         sel = torch.zeros(B, G, Tp, nC + 1, dtype=torch.bool, device=q.device)
-        for t0 in range(0, Tp, 4096):                                                    # по кускам: [B,G,4096,nC]
-            qq = q[:, :, t0:t0 + 4096].float().view(B, KV, rep, -1, dh)
-            if quest:
+        st = 1024 if pool else 4096
+        for t0 in range(0, Tp, st):                                                      # по кускам: [B,G,st,nC]
+            qq = q[:, :, t0:t0 + st].float().view(B, KV, rep, -1, dh)
+            if pool:
+                g = pool_score(qq, reps, scale) * tmp                                       # [B,KV,rep,t,nC]
+                g = g.reshape(B, H, -1, nC) if grp == "head" else g.logsumexp(2) if grp else g.logsumexp((1, 2))[:, None]
+            elif quest:
                 g = torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_max(0), kmin)
             else:
                 g = torch.einsum("bgrtd,bgnd->bgtn", qq, kc)
-            if grp == "head":                                                            # [B,KV,rep,t,n] -> [B,H,t,n]
+            if pool:
+                pass
+            elif grp == "head":                                                          # [B,KV,rep,t,n] -> [B,H,t,n]
                 g = (torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
                      if quest else torch.einsum("bgrtd,bgnd->bgrtn", qq, kc)).reshape(B, H, -1, nC)
             elif not grp:
                 g = g.sum(1, keepdim=True)
-            g = g.masked_fill(~cand[t0:t0 + 4096], float("-inf"))
+            g = g.masked_fill(~cand[t0:t0 + st], float("-inf"))
             val, idx = g.topk(min(K, nC), -1)
             ok = torch.isfinite(val)
-            sel[:, :, t0:t0 + 4096].scatter_(3, torch.where(ok, idx, nC), ok)
+            sel[:, :, t0:t0 + st].scatter_(3, torch.where(ok, idx, nC), ok)
         sel = sel[..., :nC].contiguous()
 
     if grp == "head":
@@ -116,11 +139,15 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     return y.transpose(1, 2).contiguous(), None
 
 
-def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False):
-    """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель."""
+def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None):
+    """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель.
+    score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py)."""
+    if isinstance(pool, str):
+        pool = torch.load(pool, map_location="cpu")
     from transformers import AttentionInterface
     AttentionInterface.register(NAME, kvsel_attention)
-    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group)
+    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group,
+               pool=pool)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
