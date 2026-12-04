@@ -34,6 +34,7 @@ class EngramConfig:
     attn_impl: str = "sdpa"  # "flex": окно — flex_attention с блочной маской, память — отдельно, слияние по logsumexp
     sel_gate: bool = False   # sel: сжатая ветка — отдельный softmax с гейтом sigmoid(Wx) по головам (как NSA)
     router_distill: float = 0.0  # вес KL(внимание-учитель || роутер) на обучении (mem_mode=kv)
+    ternary: bool = False    # BitNet b1.58: тернарные веса {-1,0,1}·scale и 8-битные активации в линейных слоях блоков (QAT)
     sel_k: int = 4           # kvsel: сколько чанков каждый токен добирает по q·mean(K) сверх выбора роутера
     mem_mode: str = "latent"  # "kv": точные K/V чанков, выбранных роутером; "sel": выбор по q·(средний K чанка)
                               # в каждом слое + сжатая ветка (как NSA); оба только с attn_impl="flex"

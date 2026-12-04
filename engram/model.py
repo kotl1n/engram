@@ -564,6 +564,19 @@ class Router(nn.Module):
 # ----------------------------------------------------------------------------
 # Модель
 # ----------------------------------------------------------------------------
+class BitLinear(nn.Linear):
+    """BitNet b1.58: веса квантуются в {-1,0,1}·mean|W| (на тензор), активации — в int8 absmax по токену.
+    Прямой проход — квантованный, градиент идёт в fp-веса мимо округления (STE). Параметров не добавляет."""
+
+    def forward(self, x):
+        w = self.weight
+        s = w.abs().mean().clamp_min(1e-5)
+        w = w + ((w / s).round().clamp(-1, 1) * s - w).detach()
+        xs = 127.0 / x.abs().amax(-1, keepdim=True).clamp_min(1e-5)
+        x = x + ((x * xs).round().clamp(-128, 127) / xs - x).detach()
+        return F.linear(x, w, self.bias)
+
+
 class EngramLM(nn.Module):
     def __init__(self, cfg: EngramConfig):
         super().__init__()
@@ -582,6 +595,10 @@ class EngramLM(nn.Module):
             if cfg.reread_k > 0:
                 self.reader = Reader(cfg)
         self.apply(self._init)
+        if cfg.ternary:     # линейные слои блоков (внимание, MLP, гейт) — тернарные; эмбеддинг/голова/роутер — полные
+            for m in self.blocks.modules():
+                if type(m) is nn.Linear:
+                    m.__class__ = BitLinear
 
     @staticmethod
     def _init(m):
