@@ -32,6 +32,10 @@ def _flex(q):
     if not q.is_cuda:
         return flex_attention
     if "f" not in _fx:
+        import torch._dynamo
+        # каждая новая длина/маска — перекомпиляция; при исчерпании лимита flex молча уходит в eager и материализует T×T
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
+        torch._dynamo.config.accumulated_cache_size_limit = max(torch._dynamo.config.accumulated_cache_size_limit, 512)
         _fx["f"] = torch.compile(flex_attention, dynamic=False)
     return _fx["f"]
 
