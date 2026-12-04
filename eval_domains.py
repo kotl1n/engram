@@ -77,7 +77,7 @@ def main():
             g = np.random.default_rng(a.seed + ctx)
             starts = g.integers(0, len(val) - ctx - 1, a.n)
             segs = [val[s:s + ctx + 1].astype(np.int64) for s in starts]
-            dists = [prev_dist(s[1:]) for s in segs]
+            dists = [prev_dist(s)[1:] for s in segs]     # расстояния считаются с учётом s[0], который модель видела
             rare = [np.array([t not in common for t in s[1:].tolist()]) for s in segs]
             for ck in a.ckpt:
                 m = load(ck, a.device)

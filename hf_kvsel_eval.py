@@ -17,12 +17,19 @@ import ruler_eval
 from ruler_eval import Builder, task
 
 
-def haystack(tok, n_tokens, cache):
+TASKS = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]   # seed задачи — индекс здесь
+
+
+def haystack(tok, n_tokens, cache_dir, split="validation"):
+    """Токены книг PG19 подряд. Кэш различает сплит и токенизатор (хеш словаря)."""
+    import hashlib
+    h = hashlib.sha1(tok.to_str().encode()).hexdigest()[:10]
+    cache = os.path.join(cache_dir, f"pg19_{split}_{h}_{n_tokens}.u32")
     if os.path.exists(cache):
         return np.fromfile(cache, dtype=np.uint32)
     from datasets import load_dataset
     ids = []
-    for ex in load_dataset("emozilla/pg19", split="validation", streaming=True):
+    for ex in load_dataset("emozilla/pg19", split=split, streaming=True):
         ids.extend(tok.encode(ex["text"]).ids)
         if len(ids) >= n_tokens:
             break
@@ -62,7 +69,7 @@ def main():
     path = a.model if os.path.isdir(a.model) else snapshot_download(a.model)
     tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
     m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
-    data = haystack(tok, 3_000_000, os.path.join(os.path.dirname(os.path.abspath(a.out or ".")), "pg19_hay.u32"))
+    data = haystack(tok, 3_000_000, os.path.dirname(os.path.abspath(a.out or ".")))
     if a.simple:
         ruler_eval.set_simple(lambda s: tok.encode(s).ids)
     out = open(a.out, "a") if a.out else None
@@ -96,7 +103,7 @@ def main():
             accs = {}
             for v in a.variants:
                 set_variant(m, v)
-                g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
+                g = np.random.default_rng([a.seed, ctx, TASKS.index(tname)])   # не зависит от порядка --tasks
                 b = Builder(tok, data, g)
                 acc = 0.0
                 for _ in range(a.n):

@@ -68,7 +68,8 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     cfg = module.config.engram_kvsel
     C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
     B, H, T, dh = query.shape
-    if T != key.shape[2] or T <= (S + W) * C:     # декодирование с кэшем / короткий вход: штатное внимание
+    # декодирование с кэшем / короткий вход / батч (возможен паддинг: внешняя маска в kvsel не учитывается) — штатное внимание
+    if T != key.shape[2] or T <= (S + W) * C or (B > 1 and attention_mask is not None):
         return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     scale = scaling if scaling is not None else dh ** -0.5
     KV = key.shape[1]
@@ -110,17 +111,12 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
             if pool:
                 g = pool_score(qq, reps, scale) * tmp                                       # [B,KV,rep,t,nC]
                 g = g.reshape(B, H, -1, nC) if grp == "head" else g.logsumexp(2) if grp else g.logsumexp((1, 2))[:, None]
-            elif quest:
-                g = torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_max(0), kmin)
             else:
-                g = torch.einsum("bgrtd,bgnd->bgtn", qq, kc)
-            if pool:
-                pass
-            elif grp == "head":                                                          # [B,KV,rep,t,n] -> [B,H,t,n]
-                g = (torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
-                     if quest else torch.einsum("bgrtd,bgnd->bgrtn", qq, kc)).reshape(B, H, -1, nC)
-            elif not grp:
-                g = g.sum(1, keepdim=True)
+                if quest:
+                    g = torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
+                else:
+                    g = torch.einsum("bgrtd,bgnd->bgrtn", qq, kc)                         # [B,KV,rep,t,nC]
+                g = g.reshape(B, H, -1, nC) if grp == "head" else g.sum(2) if grp else g.sum((1, 2))[:, None]
             g = g.masked_fill(~cand[t0:t0 + st], float("-inf"))
             val, idx = g.topk(min(K, nC), -1)
             ok = torch.isfinite(val)

@@ -75,7 +75,7 @@ def main():
     ap.add_argument("--sel_k", type=int, default=32); ap.add_argument("--m", type=int, default=4)
     ap.add_argument("--nq", type=int, default=256); ap.add_argument("--steps", type=int, default=300)
     ap.add_argument("--lr", type=float, default=3e-2); ap.add_argument("--diag_every", type=int, default=50)
-    ap.add_argument("--hay", default="/root/w/pg19_hay.u32"); ap.add_argument("--out", default="pool.pt")
+    ap.add_argument("--hay_dir", default="/root/w", help="кэш книг PG19 train (оценка — на validation)"); ap.add_argument("--out", default="pool.pt")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--ruler_frac", type=float, default=0.0, help="доля шагов на задачах поиска (запросы — позиции ответа)")
     ap.add_argument("--init", help="продолжить с файла pool")
@@ -105,22 +105,26 @@ def main():
     params = [v for d in pool.values() for v in d.values()]
     opt = torch.optim.Adam(params, lr=a.lr)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1, (s + 1) / 20) * (0.1 + 0.9 * (1 - s / a.steps)))
-    data = np.fromfile(a.hay, dtype=np.uint32)
+    from tokenizers import Tokenizer
+    from hf_kvsel_eval import haystack
+    data = haystack(Tokenizer.from_file(os.path.join(path, "tokenizer.json")), 6_000_000, a.hay_dir, split="train")
+    cut = int(len(data) * 0.9)          # обучение — [0, cut), диагностика — [cut, end); оценка — PG19 validation
     if a.ruler_frac:
-        from tokenizers import Tokenizer
         import ruler_eval
         tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
         tasks = ["passkey", "niah_single", "niah_multikey", "niah_multivalue", "niah_multiquery", "vt"]
-        rb = ruler_eval.Builder(tok, data[:int(len(data) * 0.9)], g_r := np.random.default_rng(a.seed + 2))
+        rb = ruler_eval.Builder(tok, data[:cut], g_r := np.random.default_rng(a.seed + 2))
     g = np.random.default_rng(a.seed + 1)
     ST.update(args=a, pool=pool)
     lo = a.window * a.chunk + a.chunk
     t0 = time.time()
-    for step in range(a.steps + 1):
+    step, upd = 0, 0
+    while upd < a.steps:          # ровно --steps обновлений; диагностика — сверх них
         diag = step % a.diag_every == 0
+        step += 1
         ST.update(loss=[], rec={}, diag=diag)
         ST["qi"] = torch.from_numpy(np.sort(g.choice(np.arange(lo, a.ctx), a.nq, replace=False))).cuda()
-        st = g.integers(0, len(data) - a.ctx)
+        st = g.integers(0, cut - a.ctx)
         x = torch.tensor(data[st:st + a.ctx].astype(np.int64), device="cuda")[None]
         if not diag and a.ruler_frac and g.random() < a.ruler_frac:      # задача поиска: запросы — токены ответа и перед ним
             seq, a0, spans, _ = ruler_eval.task(tasks[g.integers(len(tasks))], rb, a.ctx, g_r)
@@ -132,20 +136,21 @@ def main():
             ST["qi"] = torch.from_numpy(np.sort(qi)).cuda()
             x = torch.tensor(np.concatenate([seq, np.zeros(a.ctx - n, np.int64)]).astype(np.int64), device="cuda")[None]
         if diag:      # диагностика — на отложенной части (последние 10% корпуса), без шага оптимизатора
-            st = int(len(data) * 0.9) + g.integers(0, int(len(data) * 0.1) - a.ctx)
+            st = cut + g.integers(0, len(data) - cut - a.ctx)
             x = torch.tensor(data[st:st + a.ctx].astype(np.int64), device="cuda")[None]
         with torch.no_grad():
             m.model(x)
         loss = torch.stack(ST["loss"]).mean()
         if diag:
             r = {k: round(float(np.mean([np.mean(d[k]) for d in ST["rec"].values()])), 4) for k in ("mean", "quest", "pool", "oracle")}
-            print(json.dumps(dict(step=step, loss=round(loss.item(), 4), recall=r, sec=round(time.time() - t0))), flush=True)
+            print(json.dumps(dict(step=upd, loss=round(loss.item(), 4), recall=r, sec=round(time.time() - t0))), flush=True)
             continue
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step(); sched.step()
-        if step % 10 == 1:
-            print(json.dumps(dict(step=step, loss=round(loss.item(), 4), sec=round(time.time() - t0))), flush=True)
+        upd += 1
+        if upd % 10 == 1:
+            print(json.dumps(dict(step=upd, loss=round(loss.item(), 4), sec=round(time.time() - t0))), flush=True)
     torch.save({k: {kk: vv.detach().cpu() for kk, vv in d.items()} for k, d in pool.items()}, a.out)
     print("SAVED", a.out, flush=True)
 
