@@ -6,7 +6,7 @@
 
   python hf_kvsel_eval.py --model prism-ml/Ternary-Bonsai-4B-unpacked --ctx 4096 16384 32768 \\
       --variants full w16k8 w16k16 --n 20 --out pilot.jsonl
-Вариант wXkY[q]: окно X чанков по 64, добор Y чанков на токен (sink — 1 чанк); q — выбор по Quest (min/max K).
+Вариант wXkY[q]: окно X чанков по 64, добор Y чанков на токен (sink — 1 чанк); q — выбор по Quest (min/max K); g — свой выбор у каждой KV-группы.
 """
 import argparse, json, os, re, time
 import numpy as np
@@ -35,8 +35,8 @@ def set_variant(m, v):
     if v == "full":
         disable(m)
         return
-    w, k, qs = re.match(r"w(\d+)k(\d+)(q?)", v).groups()
-    enable(m, chunk=64, window_chunks=int(w), sel_k=int(k), sink_chunks=1, score="quest" if qs else "mean")
+    w, k, qs, gs = re.match(r"w(\d+)k(\d+)(q?)(g?)", v).groups()
+    enable(m, chunk=64, window_chunks=int(w), sel_k=int(k), sink_chunks=1, score="quest" if qs else "mean", per_group=bool(gs))
 
 
 @torch.no_grad()

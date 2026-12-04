@@ -80,33 +80,41 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
         tq = torch.arange(Tp, device=q.device) // C
         n = torch.arange(nC, device=q.device)
         cand = (n[None, :] <= tq[:, None] - W) & (n[None, :] >= S)                        # [Tp,nC]
-        sel = torch.zeros(B, Tp, nC + 1, dtype=torch.bool, device=q.device)
-        for t0 in range(0, Tp, 4096):                                                    # по кускам: [B,4096,nC]
+        grp = cfg.get("per_group", False)            # свой выбор у каждой KV-группы (как в Quest — по головам)
+        G = KV if grp else 1
+        sel = torch.zeros(B, G, Tp, nC + 1, dtype=torch.bool, device=q.device)
+        for t0 in range(0, Tp, 4096):                                                    # по кускам: [B,G,4096,nC]
             qq = q[:, :, t0:t0 + 4096].float().view(B, KV, rep, -1, dh)
             if quest:
-                g = torch.einsum("bgrtd,bgnd->btn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->btn", qq.clamp_max(0), kmin)
+                g = torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_max(0), kmin)
             else:
-                g = torch.einsum("bgrtd,bgnd->btn", qq, kc)
+                g = torch.einsum("bgrtd,bgnd->bgtn", qq, kc)
+            if not grp:
+                g = g.sum(1, keepdim=True)
             g = g.masked_fill(~cand[t0:t0 + 4096], float("-inf"))
             val, idx = g.topk(min(K, nC), -1)
             ok = torch.isfinite(val)
-            sel[:, t0:t0 + 4096].scatter_(2, torch.where(ok, idx, nC), ok)
+            sel[:, :, t0:t0 + 4096].scatter_(3, torch.where(ok, idx, nC), ok)
         sel = sel[..., :nC].contiguous()
 
-    def mem(b, h, qi, kv):
-        return sel[b, qi, kv // C]
+    if grp:
+        def mem(b, h, qi, kv):
+            return sel[b, h // rep, qi, kv // C]
+    else:
+        def mem(b, h, qi, kv):
+            return sel[b, 0, qi, kv // C]
 
-    bm2 = create_block_mask(mem, B, None, Tp, Tp, device=q.device, _compile=q.is_cuda)
+    bm2 = create_block_mask(mem, B, H if grp else None, Tp, Tp, device=q.device, _compile=q.is_cuda)
     y2, l2 = fa(q, k, v, block_mask=bm2, scale=scale, return_lse=True, enable_gqa=rep > 1)
     y = _merge(y1, l1, y2, l2).to(query.dtype)[:, :, :T]
     return y.transpose(1, 2).contiguous(), None
 
 
-def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean"):
+def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель."""
     from transformers import AttentionInterface
     AttentionInterface.register(NAME, kvsel_attention)
-    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score)
+    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
