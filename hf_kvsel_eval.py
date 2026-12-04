@@ -76,8 +76,9 @@ def main():
             t0 = time.time()
             for st in starts:
                 x = torch.tensor(data[st:st + ctx + 1].astype(np.int64), device="cuda")[None]
-                lo = m(x[:, :-1]).logits[0].float()
-                nll = torch.nn.functional.cross_entropy(lo, x[0, 1:], reduction="none").cpu().numpy()
+                h = m.model(x[:, :-1]).last_hidden_state[0]           # логиты по кускам: 32k × словарь не влезают
+                nll = torch.cat([torch.nn.functional.cross_entropy(m.lm_head(h[i:i + 2048]).float(), x[0, 1 + i:1 + i + 2048],
+                                                                   reduction="none") for i in range(0, ctx, 2048)]).cpu().numpy()
                 for i in range(len(edges) - 1):
                     seg = nll[edges[i]:edges[i + 1]]
                     s[i] += seg.sum(); c[i] += len(seg)
@@ -96,7 +97,7 @@ def main():
                     x = torch.tensor(seq, device="cuda")[None]
                     end = a0 + spans[-1][1]
                     gold = seq[a0:end]
-                    pred = m(x[:, :end]).logits[0, a0 - 1:end - 1].argmax(-1).tolist()
+                    pred = m(x[:, :end], logits_to_keep=end - a0 + 1).logits[0, :-1].argmax(-1).tolist()
                     acc += sum(pred[s_:e_] == gold[s_:e_] for s_, e_ in spans) / len(spans)
                 accs[v] = round(acc / a.n, 3)
             emit(dict(kind="ruler", task=tname, ctx=ctx, n=a.n, **accs))
