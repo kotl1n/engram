@@ -65,7 +65,7 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     def win(b, h, qi, kv):
         return (kv <= qi) & ((kv // C >= qi // C - (W - 1)) | (kv // C < S))
 
-    bm1 = create_block_mask(win, None, None, Tp, Tp, device=q.device)
+    bm1 = create_block_mask(win, None, None, Tp, Tp, device=q.device, _compile=q.is_cuda)
     fa = _flex(q)
     y1, l1 = fa(q, k, v, block_mask=bm1, scale=scale, return_lse=True, enable_gqa=rep > 1)
 
@@ -96,7 +96,7 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     def mem(b, h, qi, kv):
         return sel[b, qi, kv // C]
 
-    bm2 = create_block_mask(mem, B, None, Tp, Tp, device=q.device)
+    bm2 = create_block_mask(mem, B, None, Tp, Tp, device=q.device, _compile=q.is_cuda)
     y2, l2 = fa(q, k, v, block_mask=bm2, scale=scale, return_lse=True, enable_gqa=rep > 1)
     y = _merge(y1, l1, y2, l2).to(query.dtype)[:, :, :T]
     return y.transpose(1, 2).contiguous(), None
