@@ -33,7 +33,8 @@ class EngramState:
                                      capacity_chunks, dtype=torch.float16 if dt != torch.float32 else torch.float32,
                                      chunk=cfg.chunk if cfg.reread_k > 0 else 0)
         self.t_wait = 0.0
-        self.kvmem = [[] for _ in model.blocks]   # mem_mode=kv: K (без RoPE) и V закрытых чанков по слоям
+        self.kvmem = [[] for _ in model.blocks]   # mem_mode=kv/kvsel: K (без RoPE) и V закрытых чанков по слоям
+        self.kmean = [[] for _ in model.blocks]   # mem_mode=kvsel: средний K каждого закрытого чанка [B,H,dh]
 
     # ---------------------------------------------------------------- memory
     def vram_state_bytes(self):
@@ -64,8 +65,8 @@ def _begin_chunk(st: EngramState, j):
     st.cur_mem = None
     if cfg.mode != "engram" or j not in st.pending:
         return
-    if cfg.mem_mode == "kv":     # точные K/V выбранных чанков из хранилища по слоям
-        idx, bias = st.pending.pop(j)
+    if cfg.mem_mode in ("kv", "kvsel"):     # точные K/V выбранных чанков из хранилища по слоям
+        idx, bias, n_cand = st.pending.pop(j)
         C = cfg.chunk
         bb = bias.repeat_interleave(C, dim=-1)
         sel = idx[0].tolist()
@@ -74,7 +75,12 @@ def _begin_chunk(st: EngramState, j):
             if blk.attn.reads_memory:
                 km = torch.cat([st.kvmem[li][i][0] for i in sel], 2)
                 vm = torch.cat([st.kvmem[li][i][1] for i in sel], 2)
-                mem.append((km, vm, bb))
+                ex = None
+                if cfg.mem_mode == "kvsel":
+                    excl = torch.zeros(n_cand, dtype=torch.bool, device=km.device)
+                    excl[idx[0]] = True
+                    ex = dict(kmean=torch.stack(st.kmean[li][:n_cand], 2), excl=excl, kv=st.kvmem[li])
+                mem.append((km, vm, bb, ex))
             else:
                 mem.append(None)
         st.cur_mem = mem
@@ -119,7 +125,10 @@ def _end_chunk(st: EngramState, c):
             continue
         kc, vc = cache.pop("k_cur"), cache.pop("v_cur")
         if "kraw_cur" in cache:
-            st.kvmem[li].append((cache.pop("kraw_cur"), vc))
+            kr = cache.pop("kraw_cur")
+            st.kvmem[li].append((kr, vc))
+            if cfg.mem_mode == "kvsel":
+                st.kmean[li].append(kr.mean(2))
         keep = (cfg.window_chunks - 1) * cfg.chunk          # предыдущие чанки окна
         if cache.get("k_prev") is not None and keep > cfg.chunk:
             kc = torch.cat([cache["k_prev"], kc], 2)[:, :, -keep:]
@@ -144,9 +153,9 @@ def _end_chunk(st: EngramState, c):
     logp = torch.log_softmax(logit, -1)
     k = min(cfg.top_k, n_cand)
     val, idx = logp.topk(k, -1)
-    if cfg.mem_mode == "kv":
-        assert idx.shape[0] == 1, "mem_mode=kv: инференс пока для B=1"
-        st.pending[j] = (idx, val)
+    if cfg.mem_mode in ("kv", "kvsel"):
+        assert idx.shape[0] == 1, "mem_mode=kv/kvsel: инференс пока для B=1"
+        st.pending[j] = (idx, val, n_cand)
         return
     st.pending[j] = (st.store.fetch_async(idx, min(cfg.reread_k, k)), val)
 

@@ -54,3 +54,22 @@ def test_memory_is_used():
 
 if __name__ == "__main__":
     test_all(); test_memory_is_used(); print("OK")
+
+
+def test_kvsel_step_matches_parallel():
+    """kvsel: пошаговый инференс (роутер + добор чанков на токен по q·mean(K)) == параллельный проход."""
+    import torch
+    from engram import EngramConfig, EngramLM
+    from engram.inference import EngramState, step
+    torch.manual_seed(0)
+    for W in (2, 4):
+        c = EngramConfig(vocab_size=200, d_model=64, n_layer=4, n_head=4, mode="engram", chunk=8, write_layer=2,
+                         slots=2, d_latent=32, d_sig=16, top_k=2, sel_k=3, window_chunks=W, attn_impl="flex",
+                         mem_mode="kvsel")
+        m = EngramLM(c).eval()
+        t = torch.randint(0, 200, (1, 256))
+        with torch.no_grad():
+            lp, _ = m(t)
+            st = EngramState(m, 1, "cpu")
+            ls = torch.cat([step(st, t[:, :100]), step(st, t[:, 100:101]), step(st, t[:, 101:])], 1)
+        assert (lp - ls).abs().max().item() < 1e-4

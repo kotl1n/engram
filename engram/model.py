@@ -302,6 +302,24 @@ class Attention(nn.Module):
         return self.out(y.transpose(1, 2).reshape(B, T, D))
 
     @torch.no_grad()
+    def _kvsel_step(self, q, ex):
+        """Пошаговый добор kvsel (B=1). ex: kmean [1,H,nc,dh] средние K кандидатов (чанки 0..j-W), excl [nc]
+        (выбраны роутером), kv — список (K,V) закрытых чанков слоя. -> (K [1,H,S,dh], V, маска [n,S]) или None."""
+        kmean, excl, kv = ex["kmean"], ex["excl"], ex["kv"]
+        C = self.cfg.chunk
+        free = int((~excl).sum())
+        k2 = min(self.cfg.sel_k, free)
+        if k2 <= 0:
+            return None
+        g = torch.einsum("bhcd,bhnd->bcn", q.float(), kmean.float()).masked_fill(excl, NEG_INF)   # [1,n,nc]
+        idx = g.topk(k2, -1).indices[0]                                                         # [n,k2]
+        U = torch.unique(idx)                                                                   # отсортированы
+        ke = torch.cat([kv[i][0] for i in U.tolist()], 2)
+        ve = torch.cat([kv[i][1] for i in U.tolist()], 2)
+        me = (idx[:, :, None] == U[None, None, :]).any(1).repeat_interleave(C, -1)            # [n,|U|*C]
+        return ke, ve, me
+
+    @torch.no_grad()
     def _kvsel_mask(self, q, k, selr, B, T, C, nC, scale):
         """Добор чанков для каждого токена по q·mean(K чанка) (сумма по головам), вне окна и вне выбора роутера."""
         W = self.cfg.window_chunks
@@ -372,7 +390,7 @@ class Attention(nn.Module):
         q, k, v = self.split(q), self.split(k), self.split(v)
         q_r, k_r = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
         scale = 1.0 / math.sqrt(self.dh)
-        if cfg.mem_mode == "kv" and self.reads_memory:   # K без RoPE текущего чанка -> в память при закрытии
+        if cfg.mem_mode in ("kv", "kvsel") and self.reads_memory:   # K без RoPE текущего чанка -> в память при закрытии
             cache["kraw_cur"] = k if cache.get("kraw_cur") is None else torch.cat([cache["kraw_cur"], k], 2)
 
         if cfg.mode == "full":
@@ -416,8 +434,13 @@ class Attention(nn.Module):
         s_loc = s_loc.masked_fill(~m, NEG_INF)
 
         if self.reads_memory and mem is not None:
-            km, vm, bias = mem  # [B,H,S,dh], [B,H,S,dh], [B,S]
+            km, vm, bias = mem[:3]  # [B,H,S,dh], [B,H,S,dh], [B,S]
             s_mem = torch.einsum("bhcd,bhsd->bhcs", q, km) * scale + bias[:, None, None, :].to(q.dtype)
+            extra = self._kvsel_step(q, mem[3]) if len(mem) > 3 and mem[3] is not None else None
+            if extra is not None:    # kvsel: чанки, добранные каждым токеном по q·mean(K), без смещения роутера
+                ke, ve, me = extra
+                s2 = (torch.einsum("bhcd,bhsd->bhcs", q, ke) * scale).masked_fill(~me, NEG_INF)
+                s_mem, vm = torch.cat([s_mem, s2], -1), torch.cat([vm, ve], 2)
             s = torch.cat([s_loc, s_mem], -1)
             p = F.softmax(s.float(), -1).to(q.dtype)
             L = kl.shape[2]
