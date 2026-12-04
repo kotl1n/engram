@@ -1,0 +1,107 @@
+"""
+Пилот kvsel на готовой модели HF (без обучения): полное внимание против kvsel на одинаковых задачах.
+
+  - NLL по позициям на длинных книгах PG19 (токенизатор модели);
+  - RULER-подобные задачи (ruler_eval.task): passkey, ключи/значения, цепочка переменных; жадная точность ответа.
+
+  python hf_kvsel_eval.py --model prism-ml/Ternary-Bonsai-4B-unpacked --ctx 4096 16384 32768 \\
+      --variants full w16k8 w16k16 --n 20 --out pilot.jsonl
+Вариант wXkY: окно X чанков по 64, добор Y чанков на токен (sink — 1 чанк).
+"""
+import argparse, json, os, re, time
+import numpy as np
+import torch
+
+from engram.hf_kvsel import enable, disable
+import ruler_eval
+from ruler_eval import Builder, task
+
+
+def haystack(tok, n_tokens, cache):
+    if os.path.exists(cache):
+        return np.fromfile(cache, dtype=np.uint32)
+    from datasets import load_dataset
+    ids = []
+    for ex in load_dataset("emozilla/pg19", split="validation", streaming=True):
+        ids.extend(tok.encode(ex["text"]).ids)
+        if len(ids) >= n_tokens:
+            break
+    a = np.array(ids[:n_tokens], dtype=np.uint32)
+    a.tofile(cache)
+    return a
+
+
+def set_variant(m, v):
+    if v == "full":
+        disable(m)
+        return
+    w, k = map(int, re.match(r"w(\d+)k(\d+)", v).groups())
+    enable(m, chunk=64, window_chunks=w, sel_k=k, sink_chunks=1)
+
+
+@torch.no_grad()
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True); ap.add_argument("--ctx", type=int, nargs="+", default=[4096, 16384])
+    ap.add_argument("--variants", nargs="+", default=["full", "w16k8"]); ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--tasks", nargs="+", default=["passkey", "niah_single", "niah_multikey", "niah_multivalue",
+                                                   "niah_multiquery", "vt"])
+    ap.add_argument("--nll_docs", type=int, default=4); ap.add_argument("--seed", type=int, default=21)
+    ap.add_argument("--out"); ap.add_argument("--simple", action="store_true")
+    a = ap.parse_args()
+    from transformers import AutoModelForCausalLM
+    from huggingface_hub import snapshot_download
+    from tokenizers import Tokenizer
+    path = a.model if os.path.isdir(a.model) else snapshot_download(a.model)
+    tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+    m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
+    data = haystack(tok, 3_000_000, os.path.join(os.path.dirname(os.path.abspath(a.out or ".")), "pg19_hay.u32"))
+    if a.simple:
+        ruler_eval.set_simple(lambda s: tok.encode(s).ids)
+    out = open(a.out, "a") if a.out else None
+
+    def emit(rec):
+        print(json.dumps(rec), flush=True)
+        if out:
+            out.write(json.dumps(rec) + "\n"); out.flush()
+
+    edges = [0, 1024, 4096, 16384, 65536, 1 << 30]
+    for ctx in a.ctx:
+        # NLL по позициям
+        g = np.random.default_rng([a.seed, ctx])
+        starts = g.integers(0, len(data) - ctx - 1, a.nll_docs)
+        for v in a.variants:
+            set_variant(m, v)
+            s = np.zeros(len(edges) - 1); c = np.zeros(len(edges) - 1)
+            t0 = time.time()
+            for st in starts:
+                x = torch.tensor(data[st:st + ctx + 1].astype(np.int64), device="cuda")[None]
+                lo = m(x[:, :-1]).logits[0].float()
+                nll = torch.nn.functional.cross_entropy(lo, x[0, 1:], reduction="none").cpu().numpy()
+                for i in range(len(edges) - 1):
+                    seg = nll[edges[i]:edges[i + 1]]
+                    s[i] += seg.sum(); c[i] += len(seg)
+            emit(dict(kind="nll", ctx=ctx, variant=v, sec=round(time.time() - t0, 1),
+                      **{f"{edges[i]}-{edges[i+1]}": round(s[i] / c[i], 4) for i in range(len(edges) - 1) if c[i]}))
+        # поиск
+        for tname in a.tasks:
+            accs = {}
+            for v in a.variants:
+                set_variant(m, v)
+                g = np.random.default_rng([a.seed, ctx, a.tasks.index(tname)])
+                b = Builder(tok, data, g)
+                acc = 0.0
+                for _ in range(a.n):
+                    seq, a0, spans, _ = task(tname, b, ctx, g)
+                    x = torch.tensor(seq, device="cuda")[None]
+                    end = a0 + spans[-1][1]
+                    gold = seq[a0:end]
+                    pred = m(x[:, :end]).logits[0, a0 - 1:end - 1].argmax(-1).tolist()
+                    acc += sum(pred[s_:e_] == gold[s_:e_] for s_, e_ in spans) / len(spans)
+                accs[v] = round(acc / a.n, 3)
+            emit(dict(kind="ruler", task=tname, ctx=ctx, n=a.n, **accs))
+    print("PILOT_DONE", flush=True)
+
+
+if __name__ == "__main__":
+    main()
