@@ -80,8 +80,8 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
         tq = torch.arange(Tp, device=q.device) // C
         n = torch.arange(nC, device=q.device)
         cand = (n[None, :] <= tq[:, None] - W) & (n[None, :] >= S)                        # [Tp,nC]
-        grp = cfg.get("per_group", False)            # свой выбор у каждой KV-группы (как в Quest — по головам)
-        G = KV if grp else 1
+        grp = cfg.get("per_group", False)            # True: свой выбор у KV-группы; "head": у каждой головы (как Quest)
+        G = H if grp == "head" else KV if grp else 1
         sel = torch.zeros(B, G, Tp, nC + 1, dtype=torch.bool, device=q.device)
         for t0 in range(0, Tp, 4096):                                                    # по кускам: [B,G,4096,nC]
             qq = q[:, :, t0:t0 + 4096].float().view(B, KV, rep, -1, dh)
@@ -89,7 +89,10 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
                 g = torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgtn", qq.clamp_max(0), kmin)
             else:
                 g = torch.einsum("bgrtd,bgnd->bgtn", qq, kc)
-            if not grp:
+            if grp == "head":                                                            # [B,KV,rep,t,n] -> [B,H,t,n]
+                g = (torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
+                     if quest else torch.einsum("bgrtd,bgnd->bgrtn", qq, kc)).reshape(B, H, -1, nC)
+            elif not grp:
                 g = g.sum(1, keepdim=True)
             g = g.masked_fill(~cand[t0:t0 + 4096], float("-inf"))
             val, idx = g.topk(min(K, nC), -1)
@@ -97,7 +100,10 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
             sel[:, :, t0:t0 + 4096].scatter_(3, torch.where(ok, idx, nC), ok)
         sel = sel[..., :nC].contiguous()
 
-    if grp:
+    if grp == "head":
+        def mem(b, h, qi, kv):
+            return sel[b, h, qi, kv // C]
+    elif grp:
         def mem(b, h, qi, kv):
             return sel[b, h // rep, qi, kv // C]
     else:
