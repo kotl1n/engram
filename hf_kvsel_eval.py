@@ -35,8 +35,8 @@ def set_variant(m, v):
     if v == "full":
         disable(m)
         return
-    w, k, qs, gs = re.match(r"w(\d+)k(\d+)(q?)([gh]?)", v).groups()
-    enable(m, chunk=64, window_chunks=int(w), sel_k=int(k), sink_chunks=1, score="quest" if qs else "mean",
+    w, k, qs, gs, c = re.match(r"w(\d+)k(\d+)(q?)([gh]?)(?:c(\d+))?$", v).groups()
+    enable(m, chunk=int(c or 64), window_chunks=int(w), sel_k=int(k), sink_chunks=1, score="quest" if qs else "mean",
            per_group="head" if gs == "h" else gs == "g")
 
 
