@@ -70,14 +70,24 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     y1, l1 = fa(q, k, v, block_mask=bm1, scale=scale, return_lse=True, enable_gqa=rep > 1)
 
     with torch.no_grad():     # выбор: сумма по головам q·mean(K) среди чанков вне окна и вне sink
-        kc = k.view(B, KV, nC, C, dh).float().mean(3)                                     # [B,KV,nC,dh]
+        kch = k.view(B, KV, nC, C, dh).float()
+        quest = cfg.get("score", "mean") == "quest"
+        if quest:     # верхняя граница q·k по чанку (Quest): q+·max(K) + q-·min(K), покомпонентно
+            kmax, kmin = kch.amax(3), kch.amin(3)                                       # [B,KV,nC,dh]
+        else:
+            kc = kch.mean(3)                                                            # [B,KV,nC,dh]
+        del kch
         tq = torch.arange(Tp, device=q.device) // C
         n = torch.arange(nC, device=q.device)
         cand = (n[None, :] <= tq[:, None] - W) & (n[None, :] >= S)                        # [Tp,nC]
         sel = torch.zeros(B, Tp, nC + 1, dtype=torch.bool, device=q.device)
         for t0 in range(0, Tp, 4096):                                                    # по кускам: [B,4096,nC]
             qq = q[:, :, t0:t0 + 4096].float().view(B, KV, rep, -1, dh)
-            g = torch.einsum("bgrtd,bgnd->btn", qq, kc).masked_fill(~cand[t0:t0 + 4096], float("-inf"))
+            if quest:
+                g = torch.einsum("bgrtd,bgnd->btn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->btn", qq.clamp_max(0), kmin)
+            else:
+                g = torch.einsum("bgrtd,bgnd->btn", qq, kc)
+            g = g.masked_fill(~cand[t0:t0 + 4096], float("-inf"))
             val, idx = g.topk(min(K, nC), -1)
             ok = torch.isfinite(val)
             sel[:, t0:t0 + 4096].scatter_(2, torch.where(ok, idx, nC), ok)
@@ -92,11 +102,11 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     return y.transpose(1, 2).contiguous(), None
 
 
-def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1):
+def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean"):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель."""
     from transformers import AttentionInterface
     AttentionInterface.register(NAME, kvsel_attention)
-    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks)
+    cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
