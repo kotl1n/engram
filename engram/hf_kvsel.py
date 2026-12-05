@@ -23,6 +23,7 @@ import torch
 import torch.nn.functional as F
 
 NAME = "engram_kvsel"
+HYBRID_NAME = "engram_kvsel_hybrid"
 _PAD = 128          # flex_attention: длина кратна блоку
 _fx = {}
 
@@ -147,6 +148,13 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     cfg = module.config.engram_kvsel
     C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
     B, H, T, dh = query.shape
+    if T > 1 and hasattr(module, "_kvsel_sum"):
+        # A new prompt may end at the same length as the previous generation.
+        del module._kvsel_sum
+    if (cfg.get("dense_prefill") and T > 1) or (T == 1 and key.shape[2] <= cfg.get("dense_decode_until", 0)):
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
+    if getattr(module.config, "_attn_implementation", None) == HYBRID_NAME and attention_mask is not None:
+        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     if T == 1 and B == 1 and key.shape[2] > (S + W + K) * C:      # пошаговое декодирование: читаем только выбранное
         return _decode_step(module, cfg, query, key, value, scaling)
     # декодирование по нескольку токенов / короткий вход / батч (возможен паддинг) — штатное внимание
@@ -221,34 +229,39 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
 
 
 def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None,
-           compile_decode=False):
+           compile_decode=False, dense_prefill=False, dense_decode_until=0):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель.
     score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py)."""
     if isinstance(pool, str):
         pool = torch.load(pool, map_location="cpu")
     from transformers import AttentionInterface
-    AttentionInterface.register(NAME, kvsel_attention)
+    name = NAME
+    if dense_prefill or dense_decode_until:
+        from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, AttentionMaskInterface
+        name = HYBRID_NAME
+        AttentionMaskInterface.register(name, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
+    AttentionInterface.register(name, kvsel_attention)
     cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group,
-               pool=pool, compile_decode=compile_decode)
+               pool=pool, compile_decode=compile_decode, dense_prefill=dense_prefill, dense_decode_until=dense_decode_until)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
             confs[id(mod.config)] = mod.config
     for c in confs.values():
         c.engram_kvsel = cfg
-        c._attn_implementation = NAME
+        c._attn_implementation = name
         for sub in ("text_config",):
             if hasattr(c, sub):
                 getattr(c, sub).engram_kvsel = cfg
-                getattr(c, sub)._attn_implementation = NAME
+                getattr(c, sub)._attn_implementation = name
     return model
 
 
 def disable(model, impl="sdpa"):
     for mod in model.modules():
-        if hasattr(mod, "config") and getattr(mod.config, "_attn_implementation", None) == NAME:
+        if hasattr(mod, "config") and getattr(mod.config, "_attn_implementation", None) in (NAME, HYBRID_NAME):
             mod.config._attn_implementation = impl
-    if getattr(model.config, "_attn_implementation", None) == NAME:
+    if getattr(model.config, "_attn_implementation", None) in (NAME, HYBRID_NAME):
         model.config._attn_implementation = impl
     return model
 
