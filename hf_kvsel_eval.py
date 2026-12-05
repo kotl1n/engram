@@ -100,21 +100,22 @@ def main():
                       **{f"{edges[i]}-{edges[i+1]}": round(s[i] / c[i], 4) for i in range(len(edges) - 1) if c[i]}))
         # поиск
         for tname in a.tasks:
-            accs = {}
+            accs, per = {}, {}
             for v in a.variants:
                 set_variant(m, v)
                 g = np.random.default_rng([a.seed, ctx, TASKS.index(tname)])   # не зависит от порядка --tasks
                 b = Builder(tok, data, g)
-                acc = 0.0
+                acc, per[v] = 0.0, []
                 for _ in range(a.n):
                     seq, a0, spans, _ = task(tname, b, ctx, g)
                     x = torch.tensor(seq, device="cuda")[None]
                     end = a0 + spans[-1][1]
                     gold = seq[a0:end]
                     pred = m(x[:, :end], logits_to_keep=end - a0 + 1).logits[0, :-1].argmax(-1).tolist()
-                    acc += sum(pred[s_:e_] == gold[s_:e_] for s_, e_ in spans) / len(spans)
+                    sc = sum(pred[s_:e_] == gold[s_:e_] for s_, e_ in spans) / len(spans)
+                    acc += sc; per[v].append(round(sc, 3))
                 accs[v] = round(acc / a.n, 3)
-            emit(dict(kind="ruler", task=tname, ctx=ctx, n=a.n, **accs))
+            emit(dict(kind="ruler", task=tname, ctx=ctx, n=a.n, **accs, per=per))     # per — по вопросам, для парных сравнений
     print("PILOT_DONE", flush=True)
 
 
