@@ -248,6 +248,9 @@ def main():
                 save_state(it)
         if a.save_every and it % a.save_every == 0:     # после eval: в log.jsonl на HF попадает и оценка этого шага
             save_state(it)
+    ck = os.path.join(a.out, "ckpt.pt")
+    if not os.path.exists(ck):      # возобновление уже законченного прогона: веса берутся из state.pt
+        torch.save(dict(model=model.state_dict(), cfg=cfg.to_dict()), ck)
 
 
 if __name__ == "__main__":
