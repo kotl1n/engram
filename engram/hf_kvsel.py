@@ -70,9 +70,10 @@ def _summaries(module, cfg, key):
     KV, Tk, dh = key.shape[1], key.shape[2], key.shape[3]
     nfull = Tk // C
     st = getattr(module, "_kvsel_sum", None)
-    sig = key[0, 0, :C].float().sum().item()                     # другой запрос (новый префилл) — сбросить кэш
-    if st is None or st["n"] > nfull or st["sig"] != sig or st["sc"] != sc:
-        st = dict(n=0, sig=sig, sc=sc, parts=[])
+    # кэш годен только для продолжения той же генерации: ключей ровно на один больше, чем в прошлый раз
+    if st is None or Tk != st["Tk"] + 1 or st["sc"] != sc:
+        st = dict(n=0, sc=sc, parts=[])
+    st["Tk"] = Tk
     if st["n"] < nfull:
         kch = key[0, :, st["n"] * C:nfull * C].float().view(KV, nfull - st["n"], C, dh)
         if sc == "quest":
