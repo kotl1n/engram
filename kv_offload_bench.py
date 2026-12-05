@@ -18,6 +18,7 @@ def main():
     ap.add_argument("--layers", type=int, default=36); ap.add_argument("--kv", type=int, default=8); ap.add_argument("--heads", type=int, default=32)
     ap.add_argument("--dh", type=int, default=128); ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32)
     ap.add_argument("--steps", type=int, default=5); ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--share", choices=["head", "group"], default="head", help="group: один выбор на KV-группу (в rep раз меньше копий)")
     a = ap.parse_args()
     if a.threads:
         torch.set_num_threads(a.threads)
@@ -41,17 +42,22 @@ def main():
 
         def sparse(K):
             hg = torch.arange(H, device=dev) // rep
-            stk = torch.empty(H * K, C, dh, dtype=torch.bfloat16).pin_memory(); stv = torch.empty_like(stk)
+            grp = a.share == "head"
+            stk = torch.empty((H if grp else KV) * K, C, dh, dtype=torch.bfloat16).pin_memory(); stv = torch.empty_like(stk)
             def run():
                 for _ in range(a.layers):
                     qq = q.view(KV, rep, dh)
-                    g = (torch.einsum("grd,gnd->grn", qq.clamp_min(0), kmax) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), kmin)).reshape(H, nC)
+                    g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), kmax) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), kmin)
+                    g = g.reshape(H, nC) if grp else g.sum(1)                            # [H,nC] или [KV,nC]
                     g[:, -a.window:] = float("-inf")
-                    idx = g.topk(K, -1).indices                                          # [H,K]
-                    flat = (hg[:, None] * nC + idx).reshape(-1).cpu()                    # номера (KV-голова, чанк)
+                    idx = g.topk(K, -1).indices                                          # [H|KV, K]
+                    flat = ((hg if grp else torch.arange(KV, device=dev))[:, None] * nC + idx).reshape(-1).cpu()
                     torch.index_select(k.view(KV * nC, C, dh), 0, flat, out=stk)          # сбор на CPU
                     torch.index_select(v.view(KV * nC, C, dh), 0, flat, out=stv)
-                    ks = stk.to(dev, non_blocking=True).view(H, K * C, dh); vs = stv.to(dev, non_blocking=True).view(H, K * C, dh)
+                    ks = stk.to(dev, non_blocking=True); vs = stv.to(dev, non_blocking=True)
+                    if not grp:
+                        ks, vs = ks.view(KV, 1, K * C, dh).expand(KV, rep, K * C, dh), vs.view(KV, 1, K * C, dh).expand(KV, rep, K * C, dh)
+                    ks, vs = ks.reshape(H, K * C, dh), vs.reshape(H, K * C, dh)
                     kw = torch.cat([win[0].repeat_interleave(rep, 0), ks], 1); vw = torch.cat([win[1].repeat_interleave(rep, 0), vs], 1)
                     F.scaled_dot_product_attention(q.bfloat16().view(1, H, 1, dh), kw[None], vw[None])
                 torch.cuda.synchronize()
@@ -64,7 +70,7 @@ def main():
             for _ in range(a.steps):
                 fn()
             ms = (time.time() - t) / a.steps * 1000
-            mb = (2 * T * KV * dh * 2 if name == "full" else 2 * H * int(name[8:]) * C * dh * 2) * a.layers / 2**20
+            mb = (2 * T * KV * dh * 2 if name == "full" else 2 * (H if a.share == "head" else KV) * int(name[8:]) * C * dh * 2) * a.layers / 2**20
             print(json.dumps(dict(ctx=T, v=name, ms_per_token=round(ms, 1), mb_moved_per_token=round(mb))), flush=True)
         del k, v
 
