@@ -1,0 +1,99 @@
+"""
+Сквозная генерация с кэшем префикса на CPU (engram/hf_offload.py) против полного внимания.
+  скорость: случайные токены длины --ctx, мс/токен для gpu (кэш на GPU, sdpa), cpu_full (весь префикс с CPU на
+            каждом шаге), cpu_sel (выбранные чанки);
+  качество: passkey-задачи (ruler_eval) длины --qctx, ответ генерируется жадно, сравнение с правильным.
+
+  python bench_offload.py --model Qwen/Qwen3-4B --pool pool.pt --ctx 32768 131072 --qctx 32768 --n 20
+"""
+import argparse, json, os, time
+import numpy as np
+import torch
+
+from engram.hf_offload import offload
+
+
+def load(name, ctx):
+    from transformers import AutoModelForCausalLM, AutoConfig
+    cfg = AutoConfig.from_pretrained(name)
+    if ctx > getattr(cfg, "max_position_embeddings", ctx):          # YaRN, как рекомендует Qwen для >32k
+        cfg.rope_scaling = {"rope_type": "yarn", "factor": ctx / cfg.max_position_embeddings,
+                            "original_max_position_embeddings": cfg.max_position_embeddings}
+        cfg.max_position_embeddings = ctx
+    return AutoModelForCausalLM.from_pretrained(name, config=cfg, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
+
+
+def reset(m):
+    for mod in m.modules():
+        if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
+            mod.config._attn_implementation = "sdpa"
+        mod.__dict__.pop("_off", None)
+    m.config._attn_implementation = "sdpa"
+
+
+@torch.no_grad()
+def generate(m, ids, steps, variant, a):
+    from transformers import DynamicCache
+    reset(m)
+    cache = DynamicCache(config=m.config)
+    out = m(ids, past_key_values=cache, use_cache=True)
+    nxt = out.logits[:, -1:].argmax(-1)
+    del out
+    if variant == "gpu":
+        from engram.hf_kvsel import grow_cache
+        grow_cache(cache, steps + 8)
+    else:
+        offload(m, cache, chunk=a.chunk, window_chunks=a.window, sel_k=a.sel_k, score="pool" if a.pool else "quest",
+                pool=a.pool, mode="full" if variant == "cpu_full" else "sparse")
+    toks, t0 = [], None
+    for i in range(steps):
+        if i == 2:
+            torch.cuda.synchronize(); t0 = time.time()
+        toks.append(nxt.item())
+        nxt = m(nxt, past_key_values=cache, use_cache=True).logits[:, -1:].argmax(-1)
+    torch.cuda.synchronize()
+    ms = (time.time() - t0) / (steps - 2) * 1000 if steps > 2 else 0
+    del cache
+    reset(m); torch.cuda.empty_cache()
+    return toks, ms
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="Qwen/Qwen3-4B"); ap.add_argument("--pool")
+    ap.add_argument("--ctx", type=int, nargs="+", default=[32768, 131072]); ap.add_argument("--qctx", type=int, default=32768)
+    ap.add_argument("--n", type=int, default=20); ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32); ap.add_argument("--sel_k", type=int, default=256)
+    ap.add_argument("--variants", nargs="+", default=["gpu", "cpu_full", "cpu_sel"])
+    ap.add_argument("--hay_dir", default="/root/w"); ap.add_argument("--seed", type=int, default=0)
+    a = ap.parse_args()
+    m = load(a.model, max(a.ctx + [a.qctx]))
+    for ctx in a.ctx:
+        ids = torch.randint(100, 50000, (1, ctx), device="cuda")
+        for v in a.variants:
+            _, ms = generate(m, ids, a.steps, v, a)
+            print(json.dumps(dict(kind="speed", ctx=ctx, v=v, ms_per_token=round(ms, 1))), flush=True)
+    if a.n:
+        from tokenizers import Tokenizer
+        from huggingface_hub import snapshot_download
+        import ruler_eval
+        from hf_kvsel_eval import haystack
+        path = snapshot_download(a.model)
+        tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+        data = haystack(tok, 6_000_000, a.hay_dir, split="validation")
+        g = np.random.default_rng([a.seed, a.qctx])
+        b = ruler_eval.Builder(tok, data, g)
+        ok = {v: 0 for v in a.variants}
+        for i in range(a.n):
+            seq, a0, spans, _ = ruler_eval.task("passkey", b, a.qctx, g)
+            gold = seq[a0:a0 + spans[-1][1]]
+            ids = torch.tensor(seq[:a0], device="cuda")[None]
+            for v in a.variants:
+                toks, _ = generate(m, ids, len(gold) + 1, v, a)
+                ok[v] += int(list(toks[:len(gold)]) == list(gold))
+            print(json.dumps(dict(kind="passkey", i=i, **ok)), flush=True)
+        print(json.dumps(dict(kind="passkey_total", ctx=a.qctx, n=a.n, **{v: ok[v] / a.n for v in ok})), flush=True)
+
+
+if __name__ == "__main__":
+    main()
