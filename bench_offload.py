@@ -17,8 +17,14 @@ def load(name, ctx):
     from transformers import AutoModelForCausalLM, AutoConfig
     cfg = AutoConfig.from_pretrained(name)
     if ctx > getattr(cfg, "max_position_embeddings", ctx):          # YaRN, как рекомендует Qwen для >32k
-        cfg.rope_scaling = {"rope_type": "yarn", "factor": ctx / cfg.max_position_embeddings,
-                            "original_max_position_embeddings": cfg.max_position_embeddings}
+        rp = dict(getattr(cfg, "rope_parameters", None) or {})
+        theta = rp.get("rope_theta", getattr(cfg, "rope_theta", 1e6))
+        rp.update(rope_type="yarn", rope_theta=theta, factor=ctx / cfg.max_position_embeddings,
+                  original_max_position_embeddings=cfg.max_position_embeddings)
+        if hasattr(cfg, "rope_parameters"):
+            cfg.rope_parameters = rp
+        else:
+            cfg.rope_scaling = rp
         cfg.max_position_embeddings = ctx
     return AutoModelForCausalLM.from_pretrained(name, config=cfg, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
 
