@@ -99,14 +99,24 @@ def _decode_step(module, cfg, query, key, value, scaling):
     qc = (Tk - 1) // C                                            # чанк текущего токена
     lo = (qc - W + 1) * C                                         # начало окна
     ncand = qc - W + 1 - S                                        # кандидаты: чанки [S, qc-W]
+    parts = _summaries(module, cfg, key)
+    sc, grp = cfg.get("score", "mean"), cfg.get("per_group", False)
+    t = cfg["pool"][str(module.layer_idx)]["t"].to(query.device).float().exp().view(KV, rep, 1) if sc == "pool" else None
+    f = _decode_math
+    if cfg.get("compile_decode") and query.is_cuda:
+        if "dec" not in _fx:
+            _fx["dec"] = torch.compile(_decode_math, dynamic=True)
+        f = _fx["dec"]
+    return f(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale, Tk, qc, lo, ncand, sc, grp)
+
+
+def _decode_math(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale, Tk, qc, lo, ncand, sc, grp):
     q = query[0, :, 0].float()                                    # [H,dh]
     qq = q.view(KV, rep, dh)
-    parts = [p[:, S:S + ncand] for p in _summaries(module, cfg, key)]
-    sc, grp = cfg.get("score", "mean"), cfg.get("per_group", False)
+    parts = [p[:, S:S + ncand] for p in parts]
     if sc == "quest":
         g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), parts[0]) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), parts[1])
     elif sc == "pool":
-        t = cfg["pool"][str(module.layer_idx)]["t"].to(q.device).float().exp().view(KV, rep, 1)
         g = torch.logsumexp(torch.einsum("grd,gnmd->grnm", qq, parts[0]) * scale, -1) * t
     else:
         g = torch.einsum("grd,gnd->grn", qq, parts[0])
@@ -210,7 +220,8 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     return y.transpose(1, 2).contiguous(), None
 
 
-def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None):
+def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None,
+           compile_decode=False):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель.
     score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py)."""
     if isinstance(pool, str):
@@ -218,7 +229,7 @@ def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mea
     from transformers import AttentionInterface
     AttentionInterface.register(NAME, kvsel_attention)
     cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group,
-               pool=pool)
+               pool=pool, compile_decode=compile_decode)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
