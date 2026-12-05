@@ -14,8 +14,9 @@ kvsel для готовых моделей Hugging Face (Qwen3, Qwen3.5 / Ternar
     enable(model, chunk=64, window_chunks=16, sel_k=8)     # model — AutoModelForCausalLM
     model(ids)                                              # префилл/оценка параллельно
 
-Длинные последовательности (T > (sink+window)·chunk) идут через kvsel; короткие и пошаговое декодирование
-с HF-кэшем — через исходную реализацию (sdpa). Линейные слои гибридных моделей не трогаются.
+Длинные последовательности (T > (sink+window)·chunk) идут через kvsel; пошаговое декодирование по одному токену
+(B=1) — через _decode_step: читаются только sink, окно и выбранные чанки, сводки чанков кэшируются на модуле;
+короткие входы — через исходную реализацию (sdpa). Линейные слои гибридных моделей не трогаются.
 """
 import math
 import torch
@@ -61,6 +62,73 @@ def pool_score(qq, reps, scale):
     return torch.logsumexp(torch.einsum("bgrtd,bgnmd->bgrtnm", qq, reps) * scale, -1)
 
 
+def _summaries(module, cfg, key):
+    """Сводки законченных чанков для выбора (Quest: max/min K; pool: представители; mean: среднее), с кэшем на модуле:
+    при декодировании досчитываются только новые чанки, весь кэш ключей не перечитывается."""
+    C = cfg["chunk"]
+    sc = cfg.get("score", "mean")
+    KV, Tk, dh = key.shape[1], key.shape[2], key.shape[3]
+    nfull = Tk // C
+    st = getattr(module, "_kvsel_sum", None)
+    sig = key[0, 0, :C].float().sum().item()                     # другой запрос (новый префилл) — сбросить кэш
+    if st is None or st["n"] > nfull or st["sig"] != sig or st["sc"] != sc:
+        st = dict(n=0, sig=sig, sc=sc, parts=[])
+    if st["n"] < nfull:
+        kch = key[0, :, st["n"] * C:nfull * C].float().view(KV, nfull - st["n"], C, dh)
+        if sc == "quest":
+            new = (kch.amax(2), kch.amin(2))
+        elif sc == "pool":
+            P = cfg["pool"][str(module.layer_idx)]
+            new = (pool_reps(kch[None], P["P"].to(key.device))[0],)
+        else:
+            new = (kch.mean(2),)
+        st["parts"] = [torch.cat([a, b], 1) for a, b in zip(st["parts"], new)] if st["parts"] else list(new)
+        st["n"] = nfull
+    module._kvsel_sum = st
+    return st["parts"]
+
+
+def _decode_step(module, cfg, query, key, value, scaling):
+    """Один новый токен (B=1): sink + окно + sel_k чанков, выбранных по сводкам; читаются только эти K/V."""
+    C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
+    _, H, _, dh = query.shape
+    KV, Tk = key.shape[1], key.shape[2]
+    rep = H // KV
+    scale = scaling if scaling is not None else dh ** -0.5
+    qc = (Tk - 1) // C                                            # чанк текущего токена
+    lo = (qc - W + 1) * C                                         # начало окна
+    ncand = qc - W + 1 - S                                        # кандидаты: чанки [S, qc-W]
+    q = query[0, :, 0].float()                                    # [H,dh]
+    qq = q.view(KV, rep, dh)
+    parts = [p[:, S:S + ncand] for p in _summaries(module, cfg, key)]
+    sc, grp = cfg.get("score", "mean"), cfg.get("per_group", False)
+    if sc == "quest":
+        g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), parts[0]) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), parts[1])
+    elif sc == "pool":
+        t = cfg["pool"][str(module.layer_idx)]["t"].to(q.device).float().exp().view(KV, rep, 1)
+        g = torch.logsumexp(torch.einsum("grd,gnmd->grnm", qq, parts[0]) * scale, -1) * t
+    else:
+        g = torch.einsum("grd,gnd->grn", qq, parts[0])
+    if grp == "head":
+        g = g.reshape(H, ncand)
+    else:
+        dims = (1,) if grp else (0, 1)
+        g = g.logsumexp(dims, keepdim=True) if sc == "pool" else g.sum(dims, keepdim=True)
+        g = g.expand(KV, rep, ncand).reshape(H, ncand)
+    idx = g.topk(min(K, ncand), -1).indices + S                    # [H,K] номера чанков
+    pos = (idx[:, :, None] * C + torch.arange(C, device=q.device)).reshape(H, -1)   # [H,K·C]
+    hg = torch.arange(H, device=q.device) // rep
+    ks, vs = key[0][hg[:, None], pos], value[0][hg[:, None], pos]   # [H,K·C,dh] — только выбранные чанки
+    loc = torch.cat([torch.arange(S * C, device=q.device), torch.arange(lo, Tk, device=q.device)])
+    kw, vw = key[0][:, loc], value[0][:, loc]                      # [KV,L,dh] — sink + окно
+    lw = torch.einsum("grd,gld->grl", qq, kw.float()).reshape(H, -1)
+    ls = torch.einsum("hd,hld->hl", q, ks.float())
+    p = torch.cat([lw, ls], -1).mul(scale).softmax(-1)
+    L = lw.shape[1]
+    y = torch.einsum("grl,gld->grd", p[:, :L].reshape(KV, rep, L), vw.float()).reshape(H, dh) + torch.einsum("hl,hld->hd", p[:, L:], vs.float())
+    return y.to(query.dtype)[None, None], None
+
+
 def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kw):
     """query [B,H,T,dh], key/value [B,KV,Tk,dh] (с RoPE). -> ([B,T,H,dh], None)."""
     from torch.nn.attention.flex_attention import create_block_mask
@@ -68,7 +136,9 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     cfg = module.config.engram_kvsel
     C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
     B, H, T, dh = query.shape
-    # декодирование с кэшем / короткий вход / батч (возможен паддинг: внешняя маска в kvsel не учитывается) — штатное внимание
+    if T == 1 and B == 1 and key.shape[2] > (S + W + K) * C:      # пошаговое декодирование: читаем только выбранное
+        return _decode_step(module, cfg, query, key, value, scaling)
+    # декодирование по нескольку токенов / короткий вход / батч (возможен паддинг) — штатное внимание
     if T != key.shape[2] or T <= (S + W) * C or (B > 1 and attention_mask is not None):
         return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     scale = scaling if scaling is not None else dh ** -0.5
