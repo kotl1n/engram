@@ -251,3 +251,37 @@ def disable(model, impl="sdpa"):
     if getattr(model.config, "_attn_implementation", None) == NAME:
         model.config._attn_implementation = impl
     return model
+
+
+def _grow_update(self, key_states, value_states, *args, **kwargs):
+    n, t = self._kvsel_n, key_states.shape[-2]
+    if n + t > self._kvsel_k.shape[-2]:                          # запас кончился — удвоить буфер
+        cap = max(2 * self._kvsel_k.shape[-2], n + t)
+        for name in ("_kvsel_k", "_kvsel_v"):
+            old = getattr(self, name)
+            new = old.new_empty(*old.shape[:-2], cap, old.shape[-1])
+            new[..., :n, :] = old[..., :n, :]
+            setattr(self, name, new)
+    self._kvsel_k[..., n:n + t, :] = key_states
+    self._kvsel_v[..., n:n + t, :] = value_states
+    self._kvsel_n = n + t
+    self.keys, self.values = self._kvsel_k[..., :n + t, :], self._kvsel_v[..., :n + t, :]
+    return self.keys, self.values
+
+
+def grow_cache(cache, extra=1024):
+    """HF DynamicCache на каждом шаге делает torch.cat всего кэша (копия K/V целиком — при 128k это больше половины
+    времени шага). Перевести заполненный после префилла кэш на буфер с запасом `extra` позиций: новые K/V пишутся на
+    место, слои получают view. Слои без K/V (линейные слои гибридов) не трогаются."""
+    import types
+    for layer in getattr(cache, "layers", []):
+        if not getattr(layer, "is_initialized", False) or not isinstance(getattr(layer, "keys", None), torch.Tensor):
+            continue
+        k, v = layer.keys, layer.values
+        n = k.shape[-2]
+        layer._kvsel_k = k.new_empty(*k.shape[:-2], n + extra, k.shape[-1]); layer._kvsel_k[..., :n, :] = k
+        layer._kvsel_v = v.new_empty(*v.shape[:-2], n + extra, v.shape[-1]); layer._kvsel_v[..., :n, :] = v
+        layer._kvsel_n = n
+        layer.keys, layer.values = layer._kvsel_k[..., :n, :], layer._kvsel_v[..., :n, :]
+        layer.update = types.MethodType(_grow_update, layer)
+    return cache
