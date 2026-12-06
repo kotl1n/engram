@@ -56,7 +56,8 @@ def generate(m, ids, steps, variant, a):
     else:
         offload(m, cache, chunk=a.chunk, window_chunks=a.window, sel_k=a.sel_k, score="pool" if a.pool else "quest",
                 pool=a.pool, mode="full" if variant == "cpu_full" else "sparse",
-                gpu_slots=a.slots_mult * a.sel_k if variant == "cpu_slots" else 0)
+                gpu_slots=a.slots_mult * a.sel_k if variant == "cpu_slots" else 0,
+                sum_dtype=torch.bfloat16 if a.sum_bf16 else torch.float32)
     toks, t0 = [], None
     for i in range(steps):
         if i == a.warm:
@@ -83,6 +84,7 @@ def main():
     ap.add_argument("--gpu_k", type=int, default=64, help="gpu_sel/gpu_graph: чанков на голову")
     ap.add_argument("--warm", type=int, default=8, help="шагов прогрева до замера (CUDA graph записывается на первых)")
     ap.add_argument("--slots_mult", type=int, default=2, help="cpu_slots: слотов на GPU = slots_mult · sel_k на KV-группу")
+    ap.add_argument("--sum_bf16", action="store_true", help="сводки для выбора в bf16 (вдвое меньше на GPU)")
     ap.add_argument("--hay_dir", default="/root/w"); ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     m = load(a.model, max(a.ctx + [a.qctx]))
