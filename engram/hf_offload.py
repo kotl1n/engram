@@ -27,11 +27,16 @@ def _pin(t):
 
 
 def _pinned(*shape, dtype):
-    """Пустой буфер сразу в закреплённой памяти (без временной копии: на 1M это ~144 ГиБ)."""
-    try:
-        return torch.empty(*shape, dtype=dtype, pin_memory=torch.cuda.is_available())
-    except RuntimeError:                                                        # не хватило закрепляемой памяти
-        return torch.empty(*shape, dtype=dtype)
+    """Пустой буфер в закреплённой памяти точного размера. torch.empty(pin_memory=True) округляет до степени двойки
+    (на 512k RSS вышел 150 ГБ вместо 72), поэтому регистрируем обычную память через cudaHostRegister."""
+    t = torch.empty(*shape, dtype=dtype)
+    if torch.cuda.is_available() and t.numel():
+        import weakref
+        rt = torch.cuda.cudart()
+        if int(rt.cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 0)) == 0:
+            weakref.finalize(t, rt.cudaHostUnregister, t.data_ptr())
+    return t
+
 
 NAME = "engram_offload"
 
