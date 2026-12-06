@@ -103,12 +103,92 @@ def _decode_step(module, cfg, query, key, value, scaling):
     parts = _summaries(module, cfg, key)
     sc, grp = cfg.get("score", "mean"), cfg.get("per_group", False)
     t = cfg["pool"][str(module.layer_idx)]["t"].to(query.device).float().exp().view(KV, rep, 1) if sc == "pool" else None
+    if cfg.get("compile_decode") == "graph" and getattr(key, "_base", None) is not None and sc in ("quest", "mean"):
+        return _decode_graph(module, cfg, query, key, value, scale, rep, sc, grp)
     f = _decode_math
     if cfg.get("compile_decode") and query.is_cuda:
         if "dec" not in _fx:
             _fx["dec"] = torch.compile(_decode_math, dynamic=True)
         f = _fx["dec"]
     return f(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale, Tk, qc, lo, ncand, sc, grp)
+
+
+def _decode_graph(module, cfg, query, key, value, scale, rep, sc, grp):
+    """Шаг с постоянными формами (для CUDA graph): буфер кэша полной ёмкости (grow_cache), сводки — в буферах
+    ёмкости, длина — тензором на GPU. Компилируется в torch.compile(mode="reduce-overhead"): шаг слоя — один граф."""
+    C = cfg["chunk"]
+    base_k, base_v = key._base, value._base                             # [1,KV,cap,dh] — буферы grow_cache
+    Tk = key.shape[2]
+    st = getattr(module, "_kvsel_g", None)
+    if st is None or st["bk"] is not base_k or Tk != st["Tk"] + 1:
+        cap = base_k.shape[2]
+        KV, dh = base_k.shape[1], base_k.shape[3]
+        z = base_k.new_zeros(KV, cap // C, dh, dtype=torch.float32)
+        st = dict(bk=base_k, n=0, p0=z, p1=z.clone() if sc == "quest" else z, n_t=torch.zeros((), dtype=torch.long, device=key.device))
+        if key.is_cuda:
+            for x in (st["p0"], st["p1"], st["n_t"], base_k, base_v):
+                torch._dynamo.mark_static_address(x)
+        module._kvsel_g = st
+    st["Tk"] = Tk
+    nf = Tk // C
+    if st["n"] < nf:                                                    # досчитать сводки законченных чанков
+        kch = base_k[0, :, st["n"] * C:nf * C].float().view(base_k.shape[1], nf - st["n"], C, -1)
+        if sc == "quest":
+            st["p0"][:, st["n"]:nf] = kch.amax(2); st["p1"][:, st["n"]:nf] = kch.amin(2)
+        else:
+            st["p0"][:, st["n"]:nf] = kch.mean(2)
+        st["n"] = nf
+    st["n_t"].fill_(Tk)
+    f = _decode_static
+    if query.is_cuda:
+        if "graph" not in _fx:
+            _fx["graph"] = torch.compile(_decode_static, mode="reduce-overhead", fullgraph=True)
+        f = _fx["graph"]
+    return f(query, base_k, base_v, st["p0"], st["p1"], st["n_t"], C, cfg["window_chunks"], cfg["sink_chunks"],
+             cfg["sel_k"], rep, scale, sc, grp), None
+
+
+def _decode_static(q4, bk, bv, p0, p1, n, C, W, S, K, rep, scale, sc, grp):
+    """Как _decode_math, но все формы постоянны: длина n — тензор, лишнее маскируется."""
+    H, dh = q4.shape[1], q4.shape[3]
+    Kb, Vb = bk[0], bv[0]                                               # [KV,cap,dh]
+    KV, cap = Kb.shape[0], Kb.shape[1]
+    nC = p0.shape[1]
+    dev = q4.device
+    q = q4[0, :, 0].float()
+    qq = q.view(KV, rep, dh)
+    qc = (n - 1) // C
+    j = torch.arange(nC, device=dev)
+    cand = (j >= S) & (j <= qc - W)
+    if sc == "quest":
+        g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), p0) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), p1)
+    else:
+        g = torch.einsum("grd,gnd->grn", qq, p0)
+    if grp == "head":
+        g = g.reshape(H, nC)
+    else:
+        g = g.sum((1,) if grp else (0, 1), keepdim=True).expand(KV, rep, nC).reshape(H, nC)
+    g = g.masked_fill(~cand, float("-inf"))
+    val, idx = g.topk(min(K, nC), -1)                                   # [H,K]
+    pos = (idx[:, :, None] * C + torch.arange(C, device=dev)).reshape(H, -1)
+    hg = torch.arange(H, device=dev) // rep
+    ks, vs = Kb[hg[:, None], pos], Vb[hg[:, None], pos]                 # [H,K·C,dh]
+    ls = torch.einsum("hd,hld->hl", q, ks.float())
+    ls = ls.masked_fill(~torch.isfinite(val).repeat_interleave(C, 1), float("-inf"))
+    lo = (qc - W + 1) * C
+    wpos = lo + torch.arange((W + 1) * C, device=dev)
+    wok = (wpos < n) & (wpos >= S * C)
+    wpos = wpos.clamp(0, cap - 1)
+    kw, vw = Kb[:, wpos], Vb[:, wpos]                                   # [KV,L,dh]
+    lw = torch.einsum("grd,gld->grl", qq, kw.float()).reshape(H, -1).masked_fill(~wok, float("-inf"))
+    ksk, vsk = Kb[:, :S * C], Vb[:, :S * C]
+    lk = torch.einsum("grd,gld->grl", qq, ksk.float()).reshape(H, -1)
+    p = torch.cat([lk, lw, ls], -1).mul(scale).softmax(-1)
+    a, b = lk.shape[1], lw.shape[1]
+    y = (torch.einsum("grl,gld->grd", p[:, :a].reshape(KV, rep, a), vsk.float())
+         + torch.einsum("grl,gld->grd", p[:, a:a + b].reshape(KV, rep, b), vw.float())).reshape(H, dh) \
+        + torch.einsum("hl,hld->hd", p[:, a + b:], vs.float())
+    return y.to(q4.dtype)[None, None]
 
 
 def _decode_math(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale, Tk, qc, lo, ncand, sc, grp):

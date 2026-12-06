@@ -31,6 +31,8 @@ def load(name, ctx):
 
 def reset(m):
     for mod in m.modules():
+        for a_ in ("_kvsel_g", "_kvsel_sum"):
+            mod.__dict__.pop(a_, None)
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
             mod.config._attn_implementation = "sdpa"
         mod.__dict__.pop("_off", None)
@@ -45,21 +47,24 @@ def generate(m, ids, steps, variant, a):
     out = m(ids, past_key_values=cache, use_cache=True)
     nxt = out.logits[:, -1:].argmax(-1)
     del out
-    if variant == "gpu":
-        from engram.hf_kvsel import grow_cache
+    if variant.startswith("gpu"):
+        from engram.hf_kvsel import grow_cache, enable
         grow_cache(cache, steps + 8)
+        if variant != "gpu":       # gpu_sel / gpu_graph: весь кэш на GPU, читаются sink + окно + выбранные (по головам, Quest)
+            enable(m, chunk=a.chunk, window_chunks=a.window, sel_k=a.gpu_k, sink_chunks=1, score="quest", per_group="head",
+                   compile_decode="graph" if variant == "gpu_graph" else False)
     else:
         offload(m, cache, chunk=a.chunk, window_chunks=a.window, sel_k=a.sel_k, score="pool" if a.pool else "quest",
                 pool=a.pool, mode="full" if variant == "cpu_full" else "sparse",
                 gpu_slots=a.slots_mult * a.sel_k if variant == "cpu_slots" else 0)
     toks, t0 = [], None
     for i in range(steps):
-        if i == 2:
+        if i == a.warm:
             torch.cuda.synchronize(); t0 = time.time()
         toks.append(nxt.item())
         nxt = m(nxt, past_key_values=cache, use_cache=True).logits[:, -1:].argmax(-1)
     torch.cuda.synchronize()
-    ms = (time.time() - t0) / (steps - 2) * 1000 if steps > 2 else 0
+    ms = (time.time() - t0) / (steps - a.warm) * 1000 if steps > a.warm else 0
     sts = [mod._off for mod in m.modules() if "tot" in getattr(mod, "_off", {})]
     if sts and sum(s_["tot"] for s_ in sts):
         print(json.dumps(dict(kind="slots", v=variant, miss_rate=round(sum(s_["miss"] for s_ in sts) / sum(s_["tot"] for s_ in sts), 3))), flush=True)
@@ -72,9 +77,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Qwen/Qwen3-4B"); ap.add_argument("--pool")
     ap.add_argument("--ctx", type=int, nargs="+", default=[32768, 131072]); ap.add_argument("--qctx", type=int, default=32768)
-    ap.add_argument("--n", type=int, default=20); ap.add_argument("--steps", type=int, default=24)
+    ap.add_argument("--n", type=int, default=20); ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32); ap.add_argument("--sel_k", type=int, default=256)
     ap.add_argument("--variants", nargs="+", default=["gpu", "cpu_full", "cpu_sel", "cpu_slots"])
+    ap.add_argument("--gpu_k", type=int, default=64, help="gpu_sel/gpu_graph: чанков на голову")
+    ap.add_argument("--warm", type=int, default=8, help="шагов прогрева до замера (CUDA graph записывается на первых)")
     ap.add_argument("--slots_mult", type=int, default=2, help="cpu_slots: слотов на GPU = slots_mult · sel_k на KV-группу")
     ap.add_argument("--hay_dir", default="/root/w"); ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
