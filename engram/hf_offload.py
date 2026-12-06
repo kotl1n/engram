@@ -25,6 +25,14 @@ from engram.hf_kvsel import pool_reps
 def _pin(t):
     return t.pin_memory() if torch.cuda.is_available() else t
 
+
+def _pinned(*shape, dtype):
+    """Пустой буфер сразу в закреплённой памяти (без временной копии: на 1M это ~144 ГиБ)."""
+    try:
+        return torch.empty(*shape, dtype=dtype, pin_memory=torch.cuda.is_available())
+    except RuntimeError:                                                        # не хватило закрепляемой памяти
+        return torch.empty(*shape, dtype=dtype)
+
 NAME = "engram_offload"
 
 
@@ -234,14 +242,14 @@ def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, 
             continue
         cap = max(nP, (capacity or 0) // C)
         st = dict(cfg=cfg, nP=0, pool=pool[str(li)] if score != "quest" else None,
-                  k=_pin(torch.empty(KV, cap, C, dh, dtype=k.dtype)), v=_pin(torch.empty(KV, cap, C, dh, dtype=k.dtype)),
+                  k=_pinned(KV, cap, C, dh, dtype=k.dtype), v=_pinned(KV, cap, C, dh, dtype=k.dtype),
                   sink_k=k[:, :sink_chunks * C].clone(), sink_v=v[:, :sink_chunks * C].clone())
         if score == "quest":
             st["kmax"], st["kmin"] = (k.new_empty(KV, cap, dh, dtype=sum_dtype) for _ in range(2))
         else:
             st["reps"] = k.new_empty(KV, cap, st["pool"]["P"].shape[1], dh, dtype=sum_dtype)
             st["t"] = st["pool"]["t"].to(k.device).float().exp().view(KV, -1, 1)
-        st["stk"] = _pin(torch.empty(KV * sel_k, C, dh, dtype=k.dtype)); st["stv"] = _pin(torch.empty_like(st["stk"]))
+        st["stk"] = _pinned(KV * sel_k, C, dh, dtype=k.dtype); st["stv"] = _pinned(KV * sel_k, C, dh, dtype=k.dtype)
         if gpu_slots and mode == "sparse":
             import numpy as np
             ns = max(gpu_slots, min(sel_k, nP))
@@ -271,7 +279,7 @@ def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, 
 
 
 @torch.no_grad()
-def compact(model, cache):
+def compact(model, cache, shrink=False):
     """Перенести законченные чанки хвоста (старше окна) на CPU. Вызывать после куска префилла."""
     mods = {m.layer_idx: m for m in model.modules() if hasattr(m, "layer_idx") and hasattr(m, "k_proj")}
     for li, layer in enumerate(cache.layers):
@@ -289,6 +297,10 @@ def compact(model, cache):
             b = getattr(layer, nm)
             b[..., :n - m * C, :] = b[..., m * C:n, :].clone()
         layer._off_n, layer._off_start = n - m * C, layer._off_start + m * C
+        if shrink and layer._off_k.shape[-2] > layer._off_n + 2048:            # после префилла хвост-буфер не нужен большим
+            for nm in ("_off_k", "_off_v"):
+                b = getattr(layer, nm)
+                setattr(layer, nm, b[..., :layer._off_n + 1024, :].clone())
         layer.keys, layer.values = layer._off_k[..., :layer._off_n, :], layer._off_v[..., :layer._off_n, :]
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -304,5 +316,5 @@ def prefill(model, ids, cache, step=32768, **kw):
     offload(model, cache, **kw)
     for s0 in range(first, ids.shape[1], step):
         out = model(ids[:, s0:s0 + step], past_key_values=cache, use_cache=True, logits_to_keep=1)
-        compact(model, cache)
+        compact(model, cache, shrink=s0 + step >= ids.shape[1])
     return out.logits[:, -1]

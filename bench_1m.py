@@ -45,6 +45,9 @@ def run(m, ids, steps, a):
                decode_peak_gb=round(torch.cuda.max_memory_allocated() / 2**30, 1),
                cache_gpu_gb=round(torch.cuda.memory_allocated() / 2**30 - a.weights_gb, 1), rss_gb=round(rss_gb(), 1),
                ms_per_token=round(ms, 1))
+    sts = [mod._off for mod in m.modules() if "tot" in getattr(mod, "_off", {})]
+    if sts and sum(x["tot"] for x in sts):
+        res["miss_rate"] = round(sum(x["miss"] for x in sts) / sum(x["tot"] for x in sts), 3)
     del cache, last
     reset(m); torch.cuda.empty_cache()
     return toks, res
