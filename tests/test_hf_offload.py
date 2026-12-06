@@ -38,3 +38,12 @@ def test_offload_matches_full_attention():
     assert (full - ref).abs().max() < 1e-4
     allc = _decode(m, ids, 6, chunk=16, window_chunks=4, sel_k=1000, score="quest")   # все чанки = полное
     assert (allc - ref).abs().max() < 1e-4
+
+
+def test_gpu_slot_cache_matches_plain_selection():
+    m = _model().float()
+    m.config._attn_implementation = "sdpa"
+    ids = torch.randint(0, 128, (1, 900))
+    a = _decode(m, ids, 12, chunk=16, window_chunks=4, sel_k=6, score="quest")
+    b = _decode(m, ids, 12, chunk=16, window_chunks=4, sel_k=6, score="quest", gpu_slots=9)    # мало слотов: вытеснения
+    assert (a - b).abs().max() < 1e-5

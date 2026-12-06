@@ -76,12 +76,15 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
         g[:, :S] = float("-inf")                                                # sink и так на GPU
         k_ = min(K, nP - S)
         idx = g.topk(k_, -1).indices                                            # [KV,k]
-        flat = (torch.arange(KV, device=dev)[:, None] * nP + idx).reshape(-1).cpu()
-        stk, stv = st["stk"][:KV * k_], st["stv"][:KV * k_]
-        torch.index_select(st["k"].view(KV * nP, C, dh), 0, flat, out=stk)
-        torch.index_select(st["v"].view(KV * nP, C, dh), 0, flat, out=stv)
-        ks = stk.to(dev, non_blocking=True).view(KV, k_ * C, dh)
-        vs = stv.to(dev, non_blocking=True).view(KV, k_ * C, dh)
+        if "slot_k" in st:                                                      # кэш чанков на GPU: копируем только новые
+            ks, vs = _slots(st, idx, KV, nP, C, dh, k_, dev)
+        else:
+            flat = (torch.arange(KV, device=dev)[:, None] * nP + idx).reshape(-1).cpu()
+            stk, stv = st["stk"][:KV * k_], st["stv"][:KV * k_]
+            torch.index_select(st["k"].view(KV * nP, C, dh), 0, flat, out=stk)
+            torch.index_select(st["v"].view(KV * nP, C, dh), 0, flat, out=stv)
+            ks = stk.to(dev, non_blocking=True).view(KV, k_ * C, dh)
+            vs = stv.to(dev, non_blocking=True).view(KV, k_ * C, dh)
         ks = torch.cat([st["sink_k"], ks], 1); vs = torch.cat([st["sink_v"], vs], 1)
     kk = torch.cat([ks, key[0]], 1).float(); vv = torch.cat([vs, value[0]], 1).float()   # [KV,L,dh]
     p = (torch.einsum("grd,gld->grl", qq, kk) * scale).softmax(-1)
@@ -89,9 +92,49 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
     return y.to(query.dtype)[None, None], None
 
 
+def _slots(st, idx, KV, nP, C, dh, k_, dev):
+    """Выбранные чанки берутся из кэша слотов на GPU; с CPU копируются только промахи (соседние токены выбирают
+    почти те же чанки). Вытесняется давно не нужный слот (LRU), слоты текущего выбора защищены."""
+    import numpy as np
+    sel = idx.cpu().numpy()                                                     # [KV,k]
+    where, owner, last = st["where"], st["owner"], st["last"]
+    st["step"] += 1
+    sl = where[np.arange(KV)[:, None], sel]                                     # [KV,k] слот или -1
+    rows, dg, ds = [], [], []
+    for g in range(KV):
+        miss = sl[g] < 0
+        nm = int(miss.sum())
+        if nm:
+            lg = last[g].astype(np.float64)
+            lg[sl[g][~miss]] = np.inf                                           # не вытеснять нужное сейчас
+            vic = np.argpartition(lg, nm - 1)[:nm] if nm < lg.size else np.arange(nm)
+            old = owner[g, vic]
+            where[g, old[old >= 0]] = -1
+            ch = sel[g][miss]
+            owner[g, vic] = ch; where[g, ch] = vic; sl[g][miss] = vic
+            rows.append(g * nP + ch); dg.append(np.full(nm, g)); ds.append(vic)
+        last[g, sl[g]] = st["step"]
+    st["miss"] += sum(map(len, rows)); st["tot"] += sel.size
+    if rows:
+        rows = torch.from_numpy(np.concatenate(rows)); n = rows.numel()
+        stk, stv = st["stk"][:n], st["stv"][:n]
+        torch.index_select(st["k"].view(KV * nP, C, dh), 0, rows, out=stk)
+        torch.index_select(st["v"].view(KV * nP, C, dh), 0, rows, out=stv)
+        gi = torch.from_numpy(np.concatenate(dg)).to(dev, non_blocking=True)
+        si = torch.from_numpy(np.concatenate(ds)).to(dev, non_blocking=True)
+        st["slot_k"][gi, si] = stk.to(dev, non_blocking=True)
+        st["slot_v"][gi, si] = stv.to(dev, non_blocking=True)
+    sl_t = torch.from_numpy(sl).to(dev, non_blocking=True)
+    ar = torch.arange(KV, device=dev)[:, None]
+    return st["slot_k"][ar, sl_t].reshape(KV, k_ * C, dh), st["slot_v"][ar, sl_t].reshape(KV, k_ * C, dh)
+
+
 @torch.no_grad()
-def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, score="pool", pool=None, mode="sparse"):
-    """Перенести префикс кэша на CPU и включить чтение выбранных чанков. mode: sparse | full."""
+def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, score="pool", pool=None, mode="sparse",
+            gpu_slots=0):
+    """Перенести префикс кэша на CPU и включить чтение выбранных чанков. mode: sparse | full.
+    gpu_slots > 0: кэш выбранных чанков на GPU на столько чанков на KV-группу (>= sel_k; например 2·sel_k),
+    с CPU копируются только промахи."""
     if isinstance(pool, str):
         pool = torch.load(pool, map_location="cpu")
     from transformers import AttentionInterface
@@ -117,7 +160,13 @@ def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, 
             P = pool[str(li)]
             st["reps"] = pool_reps(kc.float()[None], P["P"].to(k.device))[0]
             st["t"] = P["t"].to(k.device).float().exp().view(KV, -1, 1)
-        st["stk"] = _pin(torch.empty(KV * sel_k, C, dh, dtype=k.dtype)); st["stv"] = torch.empty_like(st["stk"])
+        st["stk"] = _pin(torch.empty(KV * sel_k, C, dh, dtype=k.dtype)); st["stv"] = _pin(torch.empty_like(st["stk"]))
+        if gpu_slots and mode == "sparse":
+            import numpy as np
+            ns = max(gpu_slots, min(sel_k, nP))
+            st.update(slot_k=k.new_empty(KV, ns, C, dh), slot_v=k.new_empty(KV, ns, C, dh),
+                      where=np.full((KV, nP), -1, np.int64), owner=np.full((KV, ns), -1, np.int64),
+                      last=np.zeros((KV, ns), np.int64), step=0, miss=0, tot=0)
         mods[li]._off = st
         tail_k, tail_v = k[:, nP * C:], v[:, nP * C:]
         n = tail_k.shape[1]

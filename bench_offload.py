@@ -50,7 +50,8 @@ def generate(m, ids, steps, variant, a):
         grow_cache(cache, steps + 8)
     else:
         offload(m, cache, chunk=a.chunk, window_chunks=a.window, sel_k=a.sel_k, score="pool" if a.pool else "quest",
-                pool=a.pool, mode="full" if variant == "cpu_full" else "sparse")
+                pool=a.pool, mode="full" if variant == "cpu_full" else "sparse",
+                gpu_slots=a.slots_mult * a.sel_k if variant == "cpu_slots" else 0)
     toks, t0 = [], None
     for i in range(steps):
         if i == 2:
@@ -59,6 +60,9 @@ def generate(m, ids, steps, variant, a):
         nxt = m(nxt, past_key_values=cache, use_cache=True).logits[:, -1:].argmax(-1)
     torch.cuda.synchronize()
     ms = (time.time() - t0) / (steps - 2) * 1000 if steps > 2 else 0
+    sts = [mod._off for mod in m.modules() if "tot" in getattr(mod, "_off", {})]
+    if sts and sum(s_["tot"] for s_ in sts):
+        print(json.dumps(dict(kind="slots", v=variant, miss_rate=round(sum(s_["miss"] for s_ in sts) / sum(s_["tot"] for s_ in sts), 3))), flush=True)
     del cache
     reset(m); torch.cuda.empty_cache()
     return toks, ms
@@ -70,7 +74,8 @@ def main():
     ap.add_argument("--ctx", type=int, nargs="+", default=[32768, 131072]); ap.add_argument("--qctx", type=int, default=32768)
     ap.add_argument("--n", type=int, default=20); ap.add_argument("--steps", type=int, default=24)
     ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32); ap.add_argument("--sel_k", type=int, default=256)
-    ap.add_argument("--variants", nargs="+", default=["gpu", "cpu_full", "cpu_sel"])
+    ap.add_argument("--variants", nargs="+", default=["gpu", "cpu_full", "cpu_sel", "cpu_slots"])
+    ap.add_argument("--slots_mult", type=int, default=2, help="cpu_slots: слотов на GPU = slots_mult · sel_k на KV-группу")
     ap.add_argument("--hay_dir", default="/root/w"); ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     m = load(a.model, max(a.ctx + [a.qctx]))
