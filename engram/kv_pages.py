@@ -139,8 +139,10 @@ class SlotCache:
         self.total += selected.numel()
         self.miss.add_(miss.sum())
         # Protect hits and use the least recently used slots for misses.
-        protected = torch.zeros_like(self.age, dtype=torch.bool)
-        protected.scatter_reduce_(1, hit_slots.clamp_min(0), ~miss, reduce="amax")
+        # CUDA scatter_reduce has no Bool kernel: reduce in uint8, then compare.
+        protected = torch.zeros_like(self.age, dtype=torch.uint8)
+        protected.scatter_reduce_(1, hit_slots.clamp_min(0), (~miss).to(torch.uint8), reduce="amax")
+        protected = protected.bool()
         victims = self.age.masked_fill(protected, torch.iinfo(self.age.dtype).max).topk(
             selected.shape[1], largest=False
         ).indices
