@@ -9,7 +9,8 @@ import torch
 from torch.nn import functional as F
 from transformers.cache_utils import Cache, DynamicLayer
 
-from engram.kv_chunks import pack_bounds, pool_reps, quest_scores, quest_scores_packed, unpack_bounds
+from engram.kv_chunks import (pack_bounds, pack_reps, pool_reps, quest_scores, quest_scores_packed, rep_dots_packed,
+                               unpack_bounds)
 from engram.kv_pages import KVPages, SlotCache
 
 
@@ -52,8 +53,8 @@ class Options:
             raise ValueError("pool scoring requires representatives")
         if self.summary_group and self.score != "quest":
             raise ValueError("hierarchical selection requires Quest summaries")
-        if self.summary_bits not in (0, 4, 8) or (self.summary_bits and (self.score != "quest" or self.summary_group)):
-            raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest summaries")
+        if self.summary_bits not in (0, 4, 8) or (self.summary_bits and (self.score == "mean" or self.summary_group)):
+            raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest or pool summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
         if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 4) or self.spill_directory or self.summary_group or not self.gpu_slots
@@ -226,7 +227,10 @@ class OffloadLayer(DynamicLayer):
             return key.amin(3).to(dtype), key.amax(3).to(dtype)
         if self.cfg.score == "mean":
             return (key.float().mean(3).to(dtype),)
-        return (pool_reps(key.float(), self.probes).to(dtype),)
+        reps = pool_reps(key.float(), self.probes)
+        if self.cfg.summary_bits:
+            return pack_reps(reps, self.cfg.summary_bits)
+        return (reps.to(dtype),)
 
     def _append_summaries(self, key):
         if self.cfg.mode == "full":
@@ -298,6 +302,9 @@ class OffloadLayer(DynamicLayer):
             if self.cfg.summary_bits:
                 return quest_scores_packed(q, *parts, self.cfg.summary_bits).sum(2)
             return quest_scores(q, *parts).sum(2)
+        if self.cfg.summary_bits:
+            scores = rep_dots_packed(q, *parts, self.cfg.summary_bits) * scale
+            return (scores.logsumexp(-1) * self.temperature).logsumexp(2)
         q = q.to(parts[0].dtype)
         if self.cfg.score == "mean":
             return torch.einsum("bgrtd,bgnd->bgrtn", q, parts[0]).float().sum(2)

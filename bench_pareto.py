@@ -16,9 +16,9 @@ from engram.kv_pages import page_bytes
 
 
 def parse(spec):
-    """full[:bN] | sel:kK[:bN][:sN][:ssd][:mapped]  (sN — сводки Quest в N битах)"""
+    """full[:bN] | sel:kK[:bN][:sN][:pool][:ssd][:mapped]  (sN — сводки Quest в N битах)"""
     parts = spec.split(":")
-    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0)
+    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0, pool=False)
     for p in parts[1:]:
         if p.startswith("s") and p[1:].isdigit():
             cfg["sbits"] = int(p[1:])
@@ -26,7 +26,7 @@ def parse(spec):
             cfg["kv_bits"] = int(p[1:])
         elif p.startswith("k"):
             cfg["sel_k"] = int(p[1:])
-        elif p in ("ssd", "mapped"):
+        elif p in ("ssd", "mapped", "pool"):
             cfg[p] = True
         else:
             raise ValueError(f"unknown part {p!r} in {spec!r}")
@@ -61,7 +61,8 @@ def run(m, ids, cont, spec, a, spill):
     base = torch.cuda.memory_allocated()
     cache = OffloadCache(
         m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"],
-        capacity=ids.shape[1] + cont.shape[1], score="quest", sum_dtype=torch.bfloat16,
+        capacity=ids.shape[1] + cont.shape[1], score="pool" if c["pool"] else "quest",
+        pool=a.pool if c["pool"] else None, sum_dtype=torch.bfloat16,
         gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"], summary_bits=c["sbits"],
         mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0)
     kw = cache_argument(m, cache)
@@ -125,7 +126,8 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
         reset(m)
         cache = OffloadCache(
             m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"], capacity=a0 + 64,
-            score="quest", sum_dtype=torch.bfloat16, gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0,
+            score="pool" if c["pool"] else "quest", pool=a.pool if c["pool"] else None,
+            sum_dtype=torch.bfloat16, gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0,
             kv_bits=c["kv_bits"], summary_bits=c["sbits"], mapped_decode=c["mapped"],
             spill_directory=spill if c["ssd"] else None, ram_pages=0)
         kw = cache_argument(m, cache)
@@ -142,7 +144,7 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="Qwen/Qwen3-4B")
+    ap.add_argument("--model", default="Qwen/Qwen3-4B"); ap.add_argument("--pool", help="обученные пробы (.pt) для :pool")
     ap.add_argument("--ctx", type=int, nargs="+", default=[32768])
     ap.add_argument("--configs", nargs="+", default=["full", "full:b8", "full:b4", "full:b2", "sel:k256",
                                                      "sel:k256:b8", "sel:k256:b4", "sel:k256:b2", "sel:k128:b4",

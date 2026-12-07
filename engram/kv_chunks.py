@@ -66,3 +66,25 @@ def quest_scores_packed(query, lc, hc, base, step, bits):
     lo = torch.einsum("bgrtkd,bgnkd->bgrtnk", q.clamp_max(0).to(dtype), lc.unflatten(-1, (k, -1)).to(dtype))
     codes = (hi.float() + lo.float()) * step[:, :, None, None]
     return (codes + q.sum(-1)[..., None, :] * base[:, :, None, None]).sum(-1)
+
+
+def pack_reps(reps, bits):
+    """Symmetric codes for pooled representatives [B, G, N, M, D]: (codes int8 [..., D] or packed 4-bit [..., D/2],
+    scale fp32 [B, G, N, M]). A dot product q.r is scale * (q . codes)."""
+    top = 2 ** (bits - 1) - 1
+    r = reps.float()
+    scale = (r.abs().amax(-1) / top).clamp_min(1e-8)
+    codes = (r / scale[..., None]).round().clamp(-top, top).to(torch.int8)
+    if bits == 4:
+        u = (codes + 8).to(torch.uint8)
+        codes = u[..., 0::2] | (u[..., 1::2] << 4)
+    return codes, scale
+
+
+def rep_dots_packed(query, codes, scale, bits):
+    """q . r for packed representatives. query [B, G, R, T, D] -> [B, G, R, T, N, M]."""
+    if bits == 4:
+        codes = torch.stack([(codes & 15).to(torch.int8) - 8, (codes >> 4).to(torch.int8) - 8], -1).flatten(-2)
+    dtype = torch.bfloat16 if query.is_cuda else torch.float32                  # |codes| <= 127 is exact in bf16
+    dots = torch.einsum("bgrtd,bgnmd->bgrtnm", query.to(dtype), codes.to(dtype)).float()
+    return dots * scale[:, :, None, None]

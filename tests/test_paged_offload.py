@@ -306,3 +306,15 @@ def test_packed_scores_equal_unpacked(bits):
     q = torch.randn(1, 2, 3, 2, 64)
     torch.testing.assert_close(quest_scores_packed(q, *packed, bits),
                                quest_scores(q, *unpack_bounds(*packed, bits)), atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_packed_pool_reps_dot_products(bits):
+    from engram.kv_chunks import pack_reps, rep_dots_packed
+    torch.manual_seed(bits)
+    reps = torch.randn(1, 2, 5, 4, 64)
+    q = torch.randn(1, 2, 3, 1, 64)
+    exact = torch.einsum("bgrtd,bgnmd->bgrtnm", q, reps)
+    approx = rep_dots_packed(q, *pack_reps(reps, bits), bits)
+    rel = (approx - exact).norm() / exact.norm()
+    assert rel < {8: 0.01, 4: 0.15}[bits]
