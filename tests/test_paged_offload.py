@@ -318,3 +318,23 @@ def test_packed_pool_reps_dot_products(bits):
     approx = rep_dots_packed(q, *pack_reps(reps, bits), bits)
     rel = (approx - exact).norm() / exact.norm()
     assert rel < {8: 0.01, 4: 0.15}[bits]
+
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="batched prefill uses flash attention")
+@pytest.mark.parametrize("pad", [0, 5])
+def test_batched_sparse_prefill_matches_masked_oracle(pad):
+    torch.manual_seed(93)
+    cfg = Options(chunk=16, window_chunks=3, sink_chunks=1, sel_k=5, prefill_block=32, page_chunks=8)
+    layer = OffloadLayer(cfg, 0)
+    t = 128 - pad
+    k, v = (torch.randn(1, 2, 320 + t, 16, device="cuda") for _ in range(2))
+    q = torch.randn(1, 4, t, 16, device="cuda")
+    first, scale = 320, 0.25
+    layer.update(*(x[..., :first, :].bfloat16() for x in (k, v)))
+    layer.compact()
+    tail_k, tail_v = layer.update(*(x[..., first:, :].bfloat16() for x in (k, v)))
+    fast = layer._batched_prefill(q.bfloat16(), tail_k, tail_v, scale)
+    assert fast is not None
+    ref = _sparse_reference(*(x.bfloat16().double().cpu() for x in (q, k, v)), first, cfg, scale)
+    torch.testing.assert_close(fast.double().cpu(), ref, atol=2e-2, rtol=2e-2)
