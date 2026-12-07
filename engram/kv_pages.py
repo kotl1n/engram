@@ -63,6 +63,22 @@ def _register(tensor):
         weakref.finalize(tensor, runtime.cudaHostUnregister, tensor.data_ptr())
 
 
+def _copy_rows(dst, src, non_blocking=False):
+    """Copy [rows, n, ...] between devices. A slice of a page is strided across rows, and a strided host side makes
+    PyTorch bounce through a pageable buffer; every row on its own is contiguous, so copy row by row instead."""
+    if dst.is_contiguous() and src.is_contiguous():
+        return dst.copy_(src, non_blocking=non_blocking)
+    for d, s in zip(dst, src):
+        d.copy_(s, non_blocking=non_blocking)
+    return dst
+
+
+def _to_device(src, device):
+    if src.is_contiguous():
+        return src.to(device, non_blocking=True)
+    return _copy_rows(torch.empty(src.shape, dtype=src.dtype, device=device), src, non_blocking=True)
+
+
 class KVPages:
     def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False):
         self.page_chunks = page_chunks
@@ -153,18 +169,18 @@ class KVPages:
                 if self.bits in (2, 4):
                     codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits, i == 0)
                     page = self.pages[-1]
-                    page[i][:, target].copy_(codes.view(self.rows, count, -1))
-                    page[i + 2][:, target].copy_(scale.view(self.rows, count, -1))
-                    page[i + 4][:, target].copy_(lo.view(self.rows, count, -1))
+                    _copy_rows(page[i][:, target], codes.view(self.rows, count, -1))
+                    _copy_rows(page[i + 2][:, target], scale.view(self.rows, count, -1))
+                    _copy_rows(page[i + 4][:, target], lo.view(self.rows, count, -1))
                     continue
                 if self.quantized:
                     data = data.float()
                     scale = data.abs().amax(-1, keepdim=True) / 127
                     codes = (data / scale.masked_fill(scale == 0, 1)).round().clamp(-127, 127).to(torch.int8)
-                    self.pages[-1][i][:, target].copy_(codes)
-                    self.pages[-1][i + 2][:, target].copy_(scale)
+                    _copy_rows(self.pages[-1][i][:, target], codes)
+                    _copy_rows(self.pages[-1][i + 2][:, target], scale)
                 else:
-                    self.pages[-1][i][:, target].copy_(data)
+                    _copy_rows(self.pages[-1][i][:, target], data)
             written += count
             self.length += count
 
@@ -199,15 +215,15 @@ class KVPages:
             tensors = []
             for i in range(2):
                 if self.bits in (2, 4):
-                    parts = [page[j][:, start:stop].to(self.device, non_blocking=True) for j in (i, i + 2, i + 4)]
+                    parts = [_to_device(page[j][:, start:stop], self.device) for j in (i, i + 2, i + 4)]
                     n = parts[0].shape[0] * parts[0].shape[1]
                     data = unpack_chunks(*(t.reshape(n, -1) for t in parts), self.bits, i == 0, self.chunk,
                                          self.dim, self.dtype).view(self.rows, -1, self.chunk, self.dim)
                     tensors.append(data.flatten(1, 2))
                     continue
-                data = page[i][:, start:stop].to(self.device, non_blocking=True)
+                data = _to_device(page[i][:, start:stop], self.device)
                 if self.quantized:
-                    scale = page[i + 2][:, start:stop].to(self.device, non_blocking=True)
+                    scale = _to_device(page[i + 2][:, start:stop], self.device)
                     data = (data.float() * scale).to(self.dtype)
                 tensors.append(data.flatten(1, 2))
             yield base * self.chunk + start * self.chunk, *tensors
