@@ -31,6 +31,7 @@ class Options:
     capacity: int | None = None
     prefill_block: int = 0
     prefill_queries: int = 4
+    dense_tail_layers: int = 0          # last full-attention layers that attend to the whole archive
     page_chunks: int = 2048
     kv_int8: bool = False
     summary_bits: int = 0                                                       # 0 = sum_dtype; 8 or 4 = packed Quest bounds
@@ -44,7 +45,7 @@ class Options:
     def __post_init__(self):
         if min(self.chunk, self.window_chunks, self.page_chunks, self.summary_top_groups, self.prefill_queries) < 1:
             raise ValueError("chunk, window_chunks, page_chunks, summary_top_groups and prefill_queries must be positive")
-        if min(self.sink_chunks, self.sel_k, self.gpu_slots, self.prefill_block, self.ram_pages) < 0:
+        if min(self.sink_chunks, self.sel_k, self.gpu_slots, self.prefill_block, self.ram_pages, self.dense_tail_layers) < 0:
             raise ValueError("sink, selection and storage sizes must be nonnegative")
         if self.summary_group < -1:
             raise ValueError("summary_group must be -1 (adaptive), 0 (flat), or a positive group size")
@@ -588,8 +589,17 @@ def _layers(cfg, config):
     """Paged offload for full-attention layers; hybrid models keep the stock state for their linear-attention layers."""
     from transformers.cache_utils import LinearAttentionLayer
 
+    import dataclasses
+
     kinds = getattr(config, "layer_types", None) or ["full_attention"] * config.num_hidden_layers
-    return [OffloadLayer(cfg, i) if kind == "full_attention" else
+    full = [i for i, kind in enumerate(kinds) if kind == "full_attention"]
+    if cfg.dense_tail_layers > len(full):
+        raise ValueError("dense_tail_layers exceeds the number of full-attention layers")
+    # Reading everything in a few late layers is cheap next to their share of quality, and those layers need no
+    # summaries or slots.
+    tail = set(full[len(full) - cfg.dense_tail_layers:]) if cfg.dense_tail_layers else set()
+    dense = dataclasses.replace(cfg, mode="full", gpu_slots=0, prefill_block=0, mapped_decode=False)
+    return [OffloadLayer(dense if i in tail else cfg, i) if kind == "full_attention" else
             LinearAttentionLayer(number_of_states=getattr(config, "number_of_conv_states", 1))
             for i, kind in enumerate(kinds)]
 

@@ -33,3 +33,17 @@ def test_hybrid_offload_matches_dynamic_cache(mode):
             ref.append(model(ids[:, i:i + 1], past_key_values=ref_cache, use_cache=True).logits[:, -1])
             got.append(model(ids[:, i:i + 1], **cache_argument(model, cache), use_cache=True).logits[:, -1])
     torch.testing.assert_close(torch.cat(got), torch.cat(ref), atol=2e-4, rtol=2e-4)
+
+
+def test_dense_tail_layers_read_the_whole_archive():
+    model = _hybrid()
+    ids = torch.randint(0, 128, (1, 300))
+    cache = OffloadCache(model, chunk=8, window_chunks=2, sel_k=2, gpu_slots=4, dense_tail_layers=1, capacity=320)
+    assert [getattr(x, "cfg", None) and x.cfg.mode for x in cache.layers] == [None, "sparse", None, "full"]
+    with torch.no_grad():
+        ref_cache = DynamicCache(config=model.config)
+        model(ids[:, :280], past_key_values=ref_cache, use_cache=True)
+        prefill(model, ids[:, :280], cache, step=96)
+        ref = model(ids[:, 280:281], past_key_values=ref_cache, use_cache=True).logits
+        got = model(ids[:, 280:281], **cache_argument(model, cache), use_cache=True).logits
+    assert torch.isfinite(got).all() and (got - ref).abs().max() < 1.0
