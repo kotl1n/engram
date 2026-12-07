@@ -439,6 +439,63 @@ class OffloadLayer(DynamicLayer):
             merged = _merge(merged, _part(q, ks, vs, scale, mask=mask))
         return merged[0]
 
+    def _batched_prefill(self, q, k, v, scale):
+        """Block-sparse prefill with every query block batched: sink + selected + window chunks, then the diagonal.
+
+        Archived pages stream to the GPU once per call and the chunks each block needs are gathered there, so the
+        cost is one transfer of the prefix plus two flash calls instead of a CPU gather and several calls per block.
+        Returns None when the shapes do not fit (short history, hierarchy, unaligned chunks); the caller falls back.
+        """
+        cfg = self.cfg
+        b, g, length, d = k.shape
+        h, t = q.shape[1], q.shape[-2]
+        block, c = cfg.prefill_block, cfg.chunk
+        start = length - t
+        first = self.store.length + start // c                  # global chunk index of the first query
+        w = cfg.window_chunks - 1
+        if (self.coarse is not None or block % c or start % c or not _flash_available(q, k, v)
+                or first - w < cfg.sink_chunks + cfg.sel_k):
+            return None
+        nb = -(-t // block)
+        pad = nb * block - t
+        heads = torch.arange(0, nb * block, block, device=q.device)
+        blocks = first + heads // c                             # global chunk of each block start
+        n_full = length // c * c
+        tail_parts = self._summarize(k[..., :n_full, :].unflatten(-2, (-1, c))) if n_full else ()
+        reps = q[..., heads.clamp(max=t - 1), :]
+        ids, _ = self.select(reps, blocks - w, scale, tail_parts)     # [b, g, nb, sel_k], all finite here
+        rows = b * g
+        sink = torch.arange(cfg.sink_chunks, device=q.device).expand(rows, nb, -1)
+        window = (blocks[:, None] - w + torch.arange(w, device=q.device)).expand(rows, nb, -1)
+        need = torch.cat([sink, ids.reshape(rows, nb, -1), window], -1)            # [rows, nb, K]
+        count = need.shape[-1]
+        gk = k.new_empty(rows, nb, count, c, d)
+        gv = torch.empty_like(gk)
+
+        def take(c0, keys, values):
+            hit = (need >= c0) & (need < c0 + keys.shape[1])
+            r, i, j = hit.nonzero(as_tuple=True)
+            if r.numel():
+                col = need[r, i, j] - c0
+                gk[r, i, j], gv[r, i, j] = keys[r, col], values[r, col]
+
+        lo = int(need.min())
+        for offset, keys, values in self.store.blocks(lo):
+            take(offset // c, keys.view(rows, -1, c, d), values.view(rows, -1, c, d))
+        if n_full:
+            take(self.store.length, k[..., :n_full, :].reshape(rows, -1, c, d), v[..., :n_full, :].reshape(rows, -1, c, d))
+        # Batch the query blocks: [b * nb, heads, block, d].
+        qb = F.pad(q, (0, 0, 0, pad)).view(b, h, nb, block, d).transpose(1, 2).reshape(b * nb, h, block, d)
+        kb, vb = (x.view(b, g, nb, count * c, d).transpose(1, 2).reshape(b * nb, g, count * c, d) for x in (gk, gv))
+        del gk, gv
+        merged = _part(qb, kb, vb, scale)
+        del kb, vb
+        kd, vd = (F.pad(x[..., start:, :], (0, 0, 0, pad)).view(b, g, nb, block, d).transpose(1, 2)
+                  .reshape(b * nb, g, block, d) for x in (k, v))
+        merged = _merge(merged, _part(qb, kd, vd, scale, causal=True))
+        out = merged[0].view(b, nb, h, block, d).transpose(1, 2).reshape(b, h, nb * block, d)
+        return out[..., :t, :].to(q.dtype)
+
     def _sparse_prefill(self, q, k, v, scale):
         """One retrieval decision for each query block, followed by causal attention on gathered KV."""
         cfg = self.cfg
@@ -446,6 +503,9 @@ class OffloadLayer(DynamicLayer):
         t = q.shape[-2]
         start = length - t
         block = cfg.prefill_block
+        fast = self._batched_prefill(q, k, v, scale)
+        if fast is not None:
+            return fast
         # The local band for the whole block starts at the first query's local window.
         begins = list(range(start, length, block))
         loc = [max(0, (a // cfg.chunk - cfg.window_chunks + 1) * cfg.chunk) for a in begins]
