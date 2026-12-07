@@ -325,7 +325,7 @@ def test_packed_pool_reps_dot_products(bits):
 @pytest.mark.parametrize("pad", [0, 5])
 def test_batched_sparse_prefill_matches_masked_oracle(pad):
     torch.manual_seed(93)
-    cfg = Options(chunk=16, window_chunks=3, sink_chunks=1, sel_k=5, prefill_block=32, page_chunks=8)
+    cfg = Options(chunk=16, window_chunks=3, sink_chunks=1, sel_k=5, prefill_block=32, page_chunks=8, prefill_queries=1)
     layer = OffloadLayer(cfg, 0)
     t = 128 - pad
     k, v = (torch.randn(1, 2, 320 + t, 16, device="cuda") for _ in range(2))
@@ -338,3 +338,23 @@ def test_batched_sparse_prefill_matches_masked_oracle(pad):
     assert fast is not None
     ref = _sparse_reference(*(x.bfloat16().double().cpu() for x in (q, k, v)), first, cfg, scale)
     torch.testing.assert_close(fast.double().cpu(), ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="batched prefill uses flash attention")
+def test_batched_sparse_prefill_last_query_selects_for_its_block():
+    """A key that only the last query of a block matches must be visible to that query."""
+    torch.manual_seed(94)
+    cfg = Options(chunk=16, window_chunks=2, sink_chunks=1, sel_k=2, prefill_block=32, page_chunks=8)
+    layer = OffloadLayer(cfg, 0)
+    k, v = torch.randn(1, 1, 320 + 32, 16, device="cuda") * 0.1, torch.randn(1, 1, 320 + 32, 16, device="cuda")
+    k[..., 100, :] = 0
+    k[..., 100, 0] = 50                                          # a needle chunk at token 100
+    v[..., 100, :] = 7
+    q = torch.randn(1, 1, 32, 16, device="cuda") * 0.1
+    q[..., -1, :] = 0
+    q[..., -1, 0] = 1                                            # only the last query asks for it
+    layer.update(*(x[..., :320, :].bfloat16() for x in (k, v)))
+    layer.compact()
+    tail_k, tail_v = layer.update(*(x[..., 320:, :].bfloat16() for x in (k, v)))
+    out = layer._batched_prefill(q.bfloat16(), tail_k, tail_v, 1.0)
+    assert out is not None and float(out[0, 0, -1].float().mean()) > 6

@@ -30,6 +30,7 @@ class Options:
     sum_dtype: torch.dtype = torch.float32
     capacity: int | None = None
     prefill_block: int = 0
+    prefill_queries: int = 4
     page_chunks: int = 2048
     kv_int8: bool = False
     summary_bits: int = 0                                                       # 0 = sum_dtype; 8 or 4 = packed Quest bounds
@@ -41,8 +42,8 @@ class Options:
     mapped_decode: bool = False
 
     def __post_init__(self):
-        if min(self.chunk, self.window_chunks, self.page_chunks, self.summary_top_groups) < 1:
-            raise ValueError("chunk, window_chunks, page_chunks and summary_top_groups must be positive")
+        if min(self.chunk, self.window_chunks, self.page_chunks, self.summary_top_groups, self.prefill_queries) < 1:
+            raise ValueError("chunk, window_chunks, page_chunks, summary_top_groups and prefill_queries must be positive")
         if min(self.sink_chunks, self.sel_k, self.gpu_slots, self.prefill_block, self.ram_pages) < 0:
             raise ValueError("sink, selection and storage sizes must be nonnegative")
         if self.summary_group < -1:
@@ -337,6 +338,14 @@ class OffloadLayer(DynamicLayer):
 
     def select(self, query, limits, scale, tail_parts=()):
         """Select chunks with shared choices per KV group and per query block."""
+        score, ids = self._candidates(query, limits, scale, tail_parts)
+        if score is None:
+            return None, None
+        values, order = score.topk(min(self.cfg.sel_k, score.shape[-1]))
+        return ids.gather(-1, order), values.isfinite()
+
+    def _candidates(self, query, limits, scale, tail_parts=()):
+        """Scores [b, g, queries, chunks] of every candidate chunk, -inf outside [sink, limit), and their ids."""
         cfg = self.cfg
         device = query.device
         scores, pending = [], []
@@ -356,9 +365,7 @@ class OffloadLayer(DynamicLayer):
             return None, None
         score = torch.cat(scores, dim=-1) if len(scores) > 1 else scores[0]
         ids = torch.cat(pending, dim=-1) if len(pending) > 1 else pending[0]
-        score = score.masked_fill((ids < cfg.sink_chunks) | (ids >= limits[..., None]), -torch.inf)
-        values, order = score.topk(min(cfg.sel_k, score.shape[-1]))
-        return ids.gather(-1, order), values.isfinite()
+        return score.masked_fill((ids < cfg.sink_chunks) | (ids >= limits[..., None]), -torch.inf), ids
 
     def read_archived(self, ids):
         b, g, count = ids.shape
@@ -462,8 +469,15 @@ class OffloadLayer(DynamicLayer):
         blocks = first + heads // c                             # global chunk of each block start
         n_full = length // c * c
         tail_parts = self._summarize(k[..., :n_full, :].unflatten(-2, (-1, c))) if n_full else ()
-        reps = q[..., heads.clamp(max=t - 1), :]
-        ids, _ = self.select(reps, blocks - w, scale, tail_parts)     # [b, g, nb, sel_k], all finite here
+        # Score candidates with several queries of each block, its last included: the last prompt token predicts the
+        # first answer token, so a block choice made only from its first query can miss what the end of the prompt
+        # asks for. Every candidate lies before the block, so later queries choosing for earlier ones reads no future.
+        picks = torch.linspace(0, block - 1, cfg.prefill_queries, device=q.device).round().long()
+        where = (heads[:, None] + picks).clamp(max=t - 1)                         # [nb, R]
+        score, cand = self._candidates(q[..., where.flatten(), :], (blocks - w).repeat_interleave(len(picks)),
+                                       scale, tail_parts)
+        score = score.log_softmax(-1).unflatten(2, (nb, len(picks))).amax(3)     # each query's share, best per block
+        ids = cand[:, :, :1].expand(-1, -1, nb, -1).gather(-1, score.topk(cfg.sel_k).indices)   # [b, g, nb, sel_k]
         rows = b * g
         sink = torch.arange(cfg.sink_chunks, device=q.device).expand(rows, nb, -1)
         window = (blocks[:, None] - w + torch.arange(w, device=q.device)).expand(rows, nb, -1)
