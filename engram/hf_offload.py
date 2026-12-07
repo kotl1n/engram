@@ -140,6 +140,7 @@ class OffloadLayer(DynamicLayer):
         super().__init__()
         self.cfg, self.index = cfg, index
         self.store = self.slots = None
+        self.prefilling = False
         self.coarse = self.coarse_tail = None
         self.tail_length = 0
         self.failed = False
@@ -580,7 +581,17 @@ class OffloadCache(Cache):
     def __init__(self, model, **kwargs):
         cfg = _options(**kwargs)
         config = _register(model)
-        super().__init__(layers=[OffloadLayer(cfg, i) for i in range(config.num_hidden_layers)])
+        super().__init__(layers=_layers(cfg, config))
+
+
+def _layers(cfg, config):
+    """Paged offload for full-attention layers; hybrid models keep the stock state for their linear-attention layers."""
+    from transformers.cache_utils import LinearAttentionLayer
+
+    kinds = getattr(config, "layer_types", None) or ["full_attention"] * config.num_hidden_layers
+    return [OffloadLayer(cfg, i) if kind == "full_attention" else
+            LinearAttentionLayer(number_of_states=getattr(config, "number_of_conv_states", 1))
+            for i, kind in enumerate(kinds)]
 
 
 def _register(model):
@@ -588,8 +599,8 @@ def _register(model):
     from transformers.masking_utils import AttentionMaskInterface
 
     cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
-    if any(kind != "full_attention" for kind in (getattr(cfg, "layer_types", None) or ())):
-        raise ValueError("paged offload requires full-attention decoder layers")
+    if any(kind not in ("full_attention", "linear_attention") for kind in (getattr(cfg, "layer_types", None) or ())):
+        raise ValueError("paged offload supports full-attention layers, optionally mixed with linear attention")
     AttentionInterface.register(NAME, offload_attention)
     AttentionMaskInterface.register(NAME, _offload_mask)
     model.set_attn_implementation(NAME)
@@ -622,7 +633,7 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
         raise ValueError("paged offload is an inference cache")
     elif attention_mask is not None or layer.cfg.mode == "full":
         result = layer._dense(query, key, value, scale, attention_mask)
-    elif t == 1 and not kwargs.get("engram_prefill", False):
+    elif t == 1 and not (layer.prefilling or kwargs.get("engram_prefill", False)):
         result = layer._decode(query, key, value, scale)
     elif layer.cfg.prefill_block:
         result = layer._sparse_prefill(query, key, value, scale)
@@ -687,10 +698,18 @@ def prefill(model, ids, cache, step=32768, **kwargs):
     elif kwargs:
         raise ValueError("configure the existing offload cache when creating it")
     cache_kw = cache_argument(model, cache)
-    for start in range(0, ids.shape[1], step):
-        end = start + step
-        out = model(ids[:, start:end], **cache_kw, use_cache=True, logits_to_keep=1, engram_prefill=True)
-        compact(model, cache, shrink=end >= ids.shape[1])
+    # A layer flag rather than a forward kwarg: hybrid models pass kwargs on to their convolution kernels.
+    layers = [layer for layer in cache.layers if isinstance(layer, OffloadLayer)]
+    for layer in layers:
+        layer.prefilling = True
+    try:
+        for start in range(0, ids.shape[1], step):
+            end = start + step
+            out = model(ids[:, start:end], **cache_kw, use_cache=True, logits_to_keep=1)
+            compact(model, cache, shrink=end >= ids.shape[1])
+    finally:
+        for layer in layers:
+            layer.prefilling = False
     return out.logits[:, -1]
 
 
