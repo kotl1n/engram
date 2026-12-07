@@ -1,325 +1,603 @@
-"""
-Генерация с кэшем K/V префикса в памяти CPU (pinned) для готовых моделей HF (Qwen3 и др.), B=1.
+"""Paged KV offload for decoder-only Hugging Face models with full attention."""
 
-После префилла законченные чанки каждого слоя переезжают на CPU в раскладке [KV, nC, C, dh]; на GPU остаются
-sink, хвост (последние `window_chunks` чанков + незаконченный) и сводки чанков для выбора. На каждом новом токене
-слой выбирает `sel_k` чанков на KV-группу (общий выбор для голов группы: копий в rep раз меньше, чем по головам),
-собирает их на CPU, копирует на GPU и считает внимание по sink + выбранному + хвосту. Режим `full` копирует все
-чанки (эталон «полное внимание с кэшем на CPU»).
+import inspect
+import math
+import weakref
+from dataclasses import dataclass
 
-    from engram.hf_offload import offload
-    out = model(ids, past_key_values=cache, use_cache=True)            # префилл на GPU (sdpa)
-    offload(model, cache, chunk=32, window_chunks=32, sel_k=256, score="pool", pool="pool.pt")
-    out = model(next_id, past_key_values=cache, use_cache=True)        # шаги — с чтением выбранного с CPU
-
-Для контекста, полный кэш которого не влезает в GPU (1M), — `prefill(model, ids, cache, step=32768, **kw)`: первый
-кусок считается обычно, дальше каждый кусок видит префикс с CPU блоками (точное полное внимание, flash + слияние
-по logsumexp), после куска законченные чанки уезжают на CPU.
-"""
-import types
 import torch
+from torch.nn import functional as F
+from transformers.cache_utils import Cache, DynamicLayer
 
-from engram.hf_kvsel import pool_reps
-
-
-def _pin(t):
-    return t.pin_memory() if torch.cuda.is_available() else t
-
-
-def _pinned(*shape, dtype):
-    """Пустой буфер в закреплённой памяти точного размера. torch.empty(pin_memory=True) округляет до степени двойки
-    (на 512k RSS вышел 150 ГБ вместо 72), поэтому регистрируем обычную память через cudaHostRegister."""
-    t = torch.empty(*shape, dtype=dtype)
-    if torch.cuda.is_available() and t.numel():
-        import weakref
-        rt = torch.cuda.cudart()
-        if int(rt.cudaHostRegister(t.data_ptr(), t.numel() * t.element_size(), 0)) == 0:
-            weakref.finalize(t, rt.cudaHostUnregister, t.data_ptr())
-    return t
+from engram.kv_chunks import pool_reps, quest_scores
+from engram.kv_pages import KVPages, SlotCache
 
 
 NAME = "engram_offload"
 
 
-def _pref(st, nm):
-    """Префикс [KV,nP,...] из буфера с запасом."""
-    return st[nm][:, :st["nP"]]
+@dataclass(frozen=True)
+class Options:
+    chunk: int = 32
+    window_chunks: int = 32
+    sink_chunks: int = 1
+    sel_k: int = 256
+    score: str = "quest"
+    pool: object = None
+    mode: str = "sparse"
+    gpu_slots: int = 0
+    sum_dtype: torch.dtype = torch.float32
+    capacity: int | None = None
+    prefill_block: int = 0
+    page_chunks: int = 2048
+    kv_int8: bool = False
+    summary_group: int = 0
+    summary_top_groups: int = 8
+    spill_directory: str | None = None
+    ram_pages: int = 0
+    mapped_decode: bool = False
+
+    def __post_init__(self):
+        if min(self.chunk, self.window_chunks, self.page_chunks, self.summary_top_groups) < 1:
+            raise ValueError("chunk, window_chunks, page_chunks and summary_top_groups must be positive")
+        if min(self.sink_chunks, self.sel_k, self.gpu_slots, self.prefill_block, self.ram_pages) < 0:
+            raise ValueError("sink, selection and storage sizes must be nonnegative")
+        if self.summary_group < -1:
+            raise ValueError("summary_group must be -1 (adaptive), 0 (flat), or a positive group size")
+        if self.mode not in ("full", "sparse") or self.score not in ("quest", "mean", "pool"):
+            raise ValueError("invalid offload mode or score")
+        if self.score == "pool" and self.pool is None:
+            raise ValueError("pool scoring requires representatives")
+        if self.summary_group and self.score != "quest":
+            raise ValueError("hierarchical selection requires Quest summaries")
+        if self.mapped_decode and (self.kv_int8 or self.spill_directory or self.summary_group or not self.gpu_slots
+                                   or not self.sel_k or self.mode != "sparse"):
+            raise ValueError("mapped decode requires GPU slots and native RAM pages with flat summaries")
 
 
-def _attn_part(q, k, v, scale, causal):
-    """Внимание с logsumexp. q [H,T,dh], k/v [KV,L,dh] -> (o [H,T,dh] fp32, lse [H,T] fp32)."""
-    H, KV = q.shape[0], k.shape[0]
-    if q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-        k, v = k.repeat_interleave(H // KV, 0), v.repeat_interleave(H // KV, 0)
-        o, lse = torch.ops.aten._scaled_dot_product_flash_attention(q[None], k[None], v[None], 0.0, causal, False,
-                                                                     scale=scale)[:2]
-        return o[0].float(), lse[0].float()
-    qf = q.float().view(KV, H // KV, *q.shape[1:])
-    a = torch.einsum("grtd,gld->grtl", qf, k.float()) * scale
+def _options(**kwargs):
+    if isinstance(kwargs.get("pool"), str):
+        kwargs["pool"] = torch.load(kwargs["pool"], map_location="cpu", weights_only=True)
+    return Options(**kwargs)
+
+
+def _flash_available(q, k, v):
+    if not q.is_cuda or q.dtype not in (torch.float16, torch.bfloat16) or q.shape[-1] % 8:
+        return False
+    params = torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, q.shape[1] != k.shape[1])
+    return torch.backends.cuda.can_use_flash_attention(params)
+
+
+def _part(q, k, v, scale, causal=False, mask=None):
+    """Attention and log normalizer for one disjoint partition."""
+    if not k.shape[-2]:
+        return None
+    if mask is None and _flash_available(q, k, v):
+        out, lse, *_ = torch.ops.aten._scaled_dot_product_flash_attention(q, k, v, 0.0, causal, False, scale=scale)
+        return out.float(), lse
+    b, h, t, d = q.shape
+    g = k.shape[1]
+    math_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    logits = (q.to(math_dtype).reshape(b, g, h // g, t, d) @ k.to(math_dtype)[:, :, None].transpose(-2, -1))
+    logits = logits.reshape(b, h, t, -1) * scale
     if causal:
-        T, L = a.shape[-2:]
-        a = a.masked_fill(torch.ones(T, L, dtype=torch.bool, device=a.device).triu(L - T + 1), float("-inf"))
-    lse = a.logsumexp(-1)
-    o = torch.einsum("grtl,gld->grtd", (a - lse[..., None]).exp(), v.float())
-    return o.reshape(q.shape).float(), lse.reshape(H, -1)
+        logits = logits.masked_fill(torch.ones_like(logits[0, 0], dtype=torch.bool).triu(k.shape[-2] - t + 1), -torch.inf)
+    if mask is not None:
+        logits = logits.masked_fill(~mask, -torch.inf) if mask.dtype == torch.bool else logits + mask
+    lse = logits.logsumexp(-1)
+    weights = (logits - lse.masked_fill(~lse.isfinite(), 0)[..., None]).exp()
+    y = weights.reshape(b, g, h // g, t, -1) @ v.to(math_dtype)[:, :, None]
+    return y.reshape(q.shape), lse
 
 
-def _merge(parts):
-    lse = torch.stack([l for _, l in parts]).logsumexp(0)
-    return sum(o * (l - lse).exp()[..., None] for o, l in parts)
+def _merge(first, second):
+    if first is None or second is None:
+        return first if second is None else second
+    a, lse_a = first
+    b, lse_b = second
+    lse = torch.logaddexp(lse_a, lse_b)
+    denom = lse.masked_fill(~lse.isfinite(), 0)
+    return a * (lse_a - denom).exp()[..., None] + b * (lse_b - denom).exp()[..., None], lse
 
 
-def _prefill_attention(st, query, key, value, scale, block=65536):
-    """Кусок префилла: точное внимание по префиксу на CPU (блоками), старому хвосту и новым токенам (каузально)."""
-    q = query[0]
-    T, dev = q.shape[1], q.device
-    KV, nP, C, dh = st["k"].shape[0], st["nP"], st["k"].shape[2], st["k"].shape[3]
-    parts = []
-    for c0 in range(0, nP, max(block // C, 1)):
-        c1 = min(nP, c0 + max(block // C, 1))
-        kb = torch.stack([st["k"][g, c0:c1].to(dev, non_blocking=True) for g in range(KV)]).view(KV, -1, dh)
-        vb = torch.stack([st["v"][g, c0:c1].to(dev, non_blocking=True) for g in range(KV)]).view(KV, -1, dh)
-        parts.append(_attn_part(q, kb, vb, scale, False))
-    n_old = key.shape[2] - T
-    if n_old:
-        parts.append(_attn_part(q, key[0, :, :n_old], value[0, :, :n_old], scale, False))
-    parts.append(_attn_part(q, key[0, :, n_old:], value[0, :, n_old:], scale, True))
-    return _merge(parts).to(query.dtype).transpose(0, 1)[None], None
+class SummaryBuffer:
+    """Append summaries along the chunk axis without reallocating at every chunk."""
+    def __init__(self, reserve=0):
+        self.reserve = reserve
+        self.length = 0
+        self.parts = ()
+
+    def append(self, *parts):
+        end = self.length + parts[0].shape[2]
+        old_cap = self.parts[0].shape[2] if self.parts else 0
+        if end > old_cap:
+            cap = max(end, self.reserve, old_cap + max(old_cap // 4, 1))
+            buffers = tuple(x.new_empty(*x.shape[:2], cap, *x.shape[3:]) for x in parts)
+            for new, old in zip(buffers, self.parts):
+                new[:, :, :self.length].copy_(old[:, :, :self.length])
+            self.parts = buffers
+        for buf, x in zip(self.parts, parts):
+            buf[:, :, self.length:end].copy_(x)
+        self.length = end
+
+    def views(self):
+        return tuple(x[:, :, :self.length] for x in self.parts)
 
 
-def _tail_update(self, key_states, value_states, *args, **kwargs):
-    n, t = self._off_n, key_states.shape[-2]
-    if n + t > self._off_k.shape[-2]:
-        cap = max(2 * self._off_k.shape[-2], n + t)
-        for nm in ("_off_k", "_off_v"):
-            old = getattr(self, nm)
-            new = old.new_empty(*old.shape[:-2], cap, old.shape[-1])
-            new[..., :n, :] = old[..., :n, :]
-            setattr(self, nm, new)
-    self._off_k[..., n:n + t, :] = key_states
-    self._off_v[..., n:n + t, :] = value_states
-    self._off_n = n + t
-    self.keys, self.values = self._off_k[..., :n + t, :], self._off_v[..., :n + t, :]
-    return self.keys, self.values
+class OffloadLayer(DynamicLayer):
+    """A resident tail plus append-only prefix pages. Each cache owns its own layer state."""
+    is_croppable = False
+
+    def __init__(self, cfg, index):
+        super().__init__()
+        self.cfg, self.index = cfg, index
+        self.store = self.slots = None
+        self.coarse = self.coarse_tail = None
+        self.tail_length = 0
+        self.failed = False
+        self._ref = weakref.ref(self)
+
+    def _init_buffers(self, key, value):
+        cfg = self.cfg
+        if cfg.mapped_decode and not key.is_cuda:
+            raise ValueError("mapped decode requires a CUDA device")
+        self.device, self.dtype = key.device, key.dtype
+        self.is_initialized = True
+        self._key = key.new_empty(*key.shape[:-2], 0, key.shape[-1])
+        self._value = value.new_empty(*value.shape[:-2], 0, value.shape[-1])
+        hint = math.ceil((cfg.capacity or key.shape[-2]) / cfg.chunk)
+        page = min(cfg.page_chunks, max(1, hint))
+        self.summary_group = max(1, math.isqrt(hint)) if cfg.summary_group == -1 else cfg.summary_group
+        self.store = KVPages(key, page, cfg.chunk, cfg.kv_int8, cfg.spill_directory, cfg.ram_pages,
+                             mapped=cfg.mapped_decode)
+        self.summaries = SummaryBuffer(hint)
+        self.coarse = SummaryBuffer(math.ceil(hint / self.summary_group)) if self.summary_group else None
+        self.sink_key, self.sink_value = self._key, self._value
+        if cfg.gpu_slots and cfg.sel_k and cfg.mode == "sparse":
+            self.slots = SlotCache(key, max(cfg.gpu_slots, cfg.sel_k), cfg.chunk,
+                                   key.device if cfg.mapped_decode else "cpu")
+        if cfg.score == "pool" and cfg.mode == "sparse":
+            weights = cfg.pool[str(self.index)]
+            self.probes = weights["P"].to(key.device)
+            self.temperature = weights["t"].to(key.device).float().exp().reshape(key.shape[1], -1, 1, 1)
+
+    @property
+    def prefix_length(self):
+        return self.store.length * self.cfg.chunk if self.store is not None else 0
+
+    def _publish(self):
+        self.keys = self._key[..., :self.tail_length, :]
+        self.values = self._value[..., :self.tail_length, :]
+        self.keys._engram_layer = self._ref
+        return self.keys, self.values
+
+    def update(self, key_states, value_states, *args, **kwargs):
+        if self.failed:
+            raise RuntimeError("reset the offload cache after failed compaction")
+        if self.store is None:
+            self._init_buffers(key_states, value_states)
+        if key_states.shape[:2] != self._key.shape[:2]:
+            raise ValueError("offload caches require a fixed batch and KV head count")
+        count = key_states.shape[-2]
+        if count == 1 and self.tail_length >= self.cfg.window_chunks * self.cfg.chunk:
+            self.compact(for_next_token=True)
+        n = self.tail_length
+        if n + count > self._key.shape[-2]:
+            cap = max(self._key.shape[-2] * 2, n + count, 2 * self.cfg.chunk)
+            for name in ("_key", "_value"):
+                old = getattr(self, name)
+                buf = old.new_empty(*old.shape[:-2], cap, old.shape[-1])
+                buf[..., :n, :].copy_(old[..., :n, :])
+                setattr(self, name, buf)
+        self._key[..., n:n + count, :].copy_(key_states)
+        self._value[..., n:n + count, :].copy_(value_states)
+        self.tail_length = n + count
+        return self._publish()
+
+    def get_seq_length(self, *args, **kwargs):
+        return self.prefix_length + self.tail_length
+
+    def get_mask_sizes(self, query_length, *args, **kwargs):
+        count = query_length.shape[0] if isinstance(query_length, torch.Tensor) else query_length
+        return self.get_seq_length() + count, 0
+
+    def reset(self):
+        self.__init__(self.cfg, self.index)
+
+    def crop(self, *args, **kwargs):
+        raise ValueError("paged offload does not support cache cropping")
+
+    def reorder_cache(self, *args, **kwargs):
+        raise ValueError("paged offload requires a fixed batch order")
+
+    batch_repeat_interleave = batch_select_indices = reorder_cache
+
+    def _summarize(self, key):
+        dtype = self.cfg.sum_dtype
+        if self.cfg.score == "quest":
+            return key.amin(3).to(dtype), key.amax(3).to(dtype)
+        if self.cfg.score == "mean":
+            return (key.float().mean(3).to(dtype),)
+        return (pool_reps(key.float(), self.probes).to(dtype),)
+
+    def _append_summaries(self, key):
+        if self.cfg.mode == "full":
+            return
+        parts = self._summarize(key)
+        group = self.summary_group
+        if not group:
+            self.summaries.append(*parts)
+            return
+        self.summaries.append(*(part.cpu() for part in parts))
+        if self.cfg.summary_group == -1 and self.summaries.length >= (2 * group) ** 2:
+            # Rebuild only at geometric thresholds. Reduce the fine summaries in RAM.
+            self.summary_group = group = math.isqrt(self.summaries.length)
+            self.coarse = SummaryBuffer()
+            self.coarse_tail = None
+            lo, hi = self.summaries.views()
+        elif self.coarse_tail is not None:
+            lo, hi = (torch.cat((old, new), dim=2) for old, new in zip(self.coarse_tail, parts))
+        else:
+            lo, hi = parts
+        n = lo.shape[2] // group * group
+        if n:
+            self.coarse.append(lo[:, :, :n].unflatten(2, (-1, group)).amin(3).to(key.device),
+                               hi[:, :, :n].unflatten(2, (-1, group)).amax(3).to(key.device))
+        self.coarse_tail = (tuple(part[:, :, n:].to(key.device, copy=True) for part in (lo, hi))
+                            if n < lo.shape[2] else None)
+
+    def compact(self, shrink=False, for_next_token=False):
+        if self.store is None:
+            return
+        cfg = self.cfg
+        current = self.tail_length if for_next_token else self.tail_length - 1
+        chunks = current // cfg.chunk - cfg.window_chunks + 1
+        if chunks <= 0:
+            return
+        if self.failed:
+            raise RuntimeError("reset the offload cache after failed compaction")
+        self.failed = True
+        # Keep sink outside the lossy archive for sparse attention, and exclude it from selection.
+        sink_count = min(chunks, max(cfg.sink_chunks - self.store.length, 0)) * cfg.chunk
+        if sink_count:
+            self.sink_key = torch.cat((self.sink_key, self._key[..., :sink_count, :]), dim=-2)
+            self.sink_value = torch.cat((self.sink_value, self._value[..., :sink_count, :]), dim=-2)
+        tokens = chunks * cfg.chunk
+        for start in range(0, tokens, self.store.page_chunks * cfg.chunk):
+            stop = min(start + self.store.page_chunks * cfg.chunk, tokens)
+            key = self._key[..., start:stop, :].unflatten(-2, (-1, cfg.chunk))
+            value = self._value[..., start:stop, :].unflatten(-2, (-1, cfg.chunk))
+            self._append_summaries(key)
+            self.store.append(key, value)
+        self.tail_length -= tokens
+        for name in ("_key", "_value"):
+            old = getattr(self, name)
+            tail = old[..., tokens:tokens + self.tail_length, :]
+            if shrink:
+                cap = self.tail_length + 2 * cfg.chunk
+                buf = old.new_empty(*old.shape[:-2], cap, old.shape[-1])
+                buf[..., :self.tail_length, :].copy_(tail)
+                setattr(self, name, buf)
+            else:
+                old[..., :self.tail_length, :].copy_(tail.clone())
+        self._publish()
+        self.failed = False
+
+    def _scores(self, query, parts, scale):
+        groups = self._key.shape[1]
+        q = query.unflatten(1, (groups, -1))
+        if self.cfg.score == "quest":
+            return quest_scores(q, *parts).sum(2)
+        q = q.to(parts[0].dtype)
+        if self.cfg.score == "mean":
+            return torch.einsum("bgrtd,bgnd->bgrtn", q, parts[0]).float().sum(2)
+        scores = torch.einsum("bgrtd,bgnmd->bgrtnm", q, parts[0]).float() * scale
+        return (scores.logsumexp(-1) * self.temperature).logsumexp(2)
+
+    def _hierarchical(self, query, limits, scale):
+        """Choose coarse groups and re-score their CPU-resident fine summaries."""
+        group = self.summary_group
+        parts = self.coarse.views()
+        if self.coarse_tail is not None:
+            low, high = self.coarse_tail
+            tail = low.amin(2, keepdim=True), high.amax(2, keepdim=True)
+            parts = tuple(torch.cat((a, b), 2) for a, b in zip(parts, tail)) if parts else tail
+        score = self._scores(query, parts, scale)
+        coarse_ids = torch.arange(score.shape[-1], device=query.device)
+        valid = ((coarse_ids + 1) * group > self.cfg.sink_chunks) & (coarse_ids * group < limits[..., None])
+        count = min(score.shape[-1], max(self.cfg.summary_top_groups, math.ceil(self.cfg.sel_k / group) + 2))
+        coarse_ids = score.masked_fill(~valid, -torch.inf).topk(count).indices
+        ids = (coarse_ids[..., None] * group + torch.arange(group, device=query.device)).flatten(-2)
+        valid = (ids >= self.cfg.sink_chunks) & (ids < limits[..., None]) & (ids < self.store.length)
+        cpu_ids = ids.clamp_max(self.store.length - 1).cpu()
+        b = torch.arange(query.shape[0])[:, None, None, None]
+        g = torch.arange(self._key.shape[1])[None, :, None, None]
+        lo, hi = (part[b, g, cpu_ids].to(query.device, non_blocking=True) for part in self.summaries.views())
+        q = query.unflatten(1, (self._key.shape[1], -1)).to(lo.dtype)
+        score = (torch.einsum("bgrtd,bgtnd->bgrtn", q.clamp_min(0), hi)
+                 + torch.einsum("bgrtd,bgtnd->bgrtn", q.clamp_max(0), lo)).float().sum(2)
+        return score.masked_fill(~valid, -torch.inf), ids
+
+    def select(self, query, limits, scale, tail_parts=()):
+        """Select chunks with shared choices per KV group and per query block."""
+        cfg = self.cfg
+        device = query.device
+        scores, pending = [], []
+        if self.store.length:
+            if self.coarse is not None:
+                score, ids = self._hierarchical(query, limits, scale)
+            else:
+                score = self._scores(query, self.summaries.views(), scale)
+                ids = torch.arange(self.store.length, device=device).expand_as(score)
+            scores.append(score)
+            pending.append(ids)
+        if tail_parts:
+            score = self._scores(query, tail_parts, scale)
+            scores.append(score)
+            pending.append(self.store.length + torch.arange(score.shape[-1], device=device).expand_as(score))
+        if not scores:
+            return None, None
+        score = torch.cat(scores, dim=-1) if len(scores) > 1 else scores[0]
+        ids = torch.cat(pending, dim=-1) if len(pending) > 1 else pending[0]
+        score = score.masked_fill((ids < cfg.sink_chunks) | (ids >= limits[..., None]), -torch.inf)
+        values, order = score.topk(min(cfg.sel_k, score.shape[-1]))
+        return ids.gather(-1, order), values.isfinite()
+
+    def read_archived(self, ids):
+        b, g, count = ids.shape
+        if self.slots is not None and ids.shape[2] <= self.slots.keys.shape[1] and self.coarse is None and not self.cfg.mapped_decode:
+            k, v = self.slots.read(self.store, ids.reshape(b * g, count))
+            return k.reshape(b, g, -1, k.shape[-1]), v.reshape(b, g, -1, v.shape[-1])
+        rows = torch.arange(b * g).repeat_interleave(count)
+        k, v = self.store.read(rows, ids.reshape(-1).cpu())
+        return k.reshape(b, g, -1, k.shape[-1]), v.reshape(b, g, -1, v.shape[-1])
+
+    def _dense(self, q, k, v, scale, mask):
+        b, h, t, d = q.shape
+        g = k.shape[1]
+        prefix = self.prefix_length
+        flash_type = _flash_available(q, k, v)
+        if not prefix and t == k.shape[-2] and mask is None and (flash_type or b * h * t * t <= 4_194_304):
+            return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale, enable_gqa=h != g)
+        # Keep CPU/FP32 score tiles bounded. Flash stores per-query normalizers instead of scores.
+        part_tokens = max(self.store.page_chunks * self.cfg.chunk, k.shape[-2])
+        step = t if flash_type and mask is None else max(
+            1, min(t, 4_194_304 // (b * h * part_tokens))
+        )
+        if mask is not None and mask.shape[-2] == 1:
+            mask = mask.expand(*mask.shape[:-2], t, mask.shape[-1])
+        first_query = k.shape[-2] - t
+        result = torch.empty_like(q)
+        for start in range(0, t, step):
+            stop = min(start + step, t)
+            z = first_query + stop
+            qq = q[..., start:stop, :]
+            merged = None
+            for offset, keys, values in self.store.blocks():
+                end = offset + keys.shape[1]
+                local_mask = None if mask is None else mask[..., start:stop, offset:end]
+                merged = _merge(merged, _part(qq, keys.reshape(b, g, -1, d), values.reshape(b, g, -1, d),
+                                             scale, mask=local_mask))
+            if mask is None:
+                merged = _merge(merged, _part(qq, k[..., :z, :], v[..., :z, :], scale, causal=True))
+            else:
+                merged = _merge(merged, _part(qq, k, v, scale, mask=mask[..., start:stop, prefix:]))
+            result[..., start:stop, :] = merged[0]
+        return result
+
+    def _decode(self, q, k, v, scale):
+        cfg = self.cfg
+        n = self.store.length
+        count = min(cfg.sel_k, n - cfg.sink_chunks)
+        if n <= cfg.sink_chunks or count == n - cfg.sink_chunks:
+            if not cfg.kv_int8:
+                return self._dense(q, k, v, scale, None)
+        if count > 0:
+            limits = torch.tensor([n], device=q.device)
+            # Flat selection has no padding since all rows have the same prefix length.
+            ids, valid = self.select(q, limits, scale)
+            if self.coarse is None:
+                ids = ids[:, :, 0, :count]
+                valid = None
+            else:
+                ids, valid = ids[:, :, 0], valid[:, :, 0]
+                ids = ids.masked_fill(~valid, 0)
+        else:
+            ids = valid = None
+        if cfg.mapped_decode and ids is not None:
+            from engram.mapped_decode import attend
+            return attend(q, k, v, self.sink_key, self.sink_value, self.store, self.slots, ids, scale)
+        merged = _merge(_part(q, self.sink_key, self.sink_value, scale), _part(q, k, v, scale))
+        if ids is not None:
+            ks, vs = self.read_archived(ids)
+            mask = None if valid is None else valid.repeat_interleave(cfg.chunk, -1).repeat_interleave(
+                q.shape[1] // k.shape[1], dim=1
+            )[:, :, None]
+            merged = _merge(merged, _part(q, ks, vs, scale, mask=mask))
+        return merged[0]
+
+    def _sparse_prefill(self, q, k, v, scale):
+        """One retrieval decision for each query block, followed by causal attention on gathered KV."""
+        cfg = self.cfg
+        b, g, length, d = k.shape
+        t = q.shape[-2]
+        start = length - t
+        block = cfg.prefill_block
+        # The local band for the whole block starts at the first query's local window.
+        begins = list(range(start, length, block))
+        loc = [max(0, (a // cfg.chunk - cfg.window_chunks + 1) * cfg.chunk) for a in begins]
+        n_full = length // cfg.chunk * cfg.chunk
+        tail_parts = self._summarize(k[..., :n_full, :].unflatten(-2, (-1, cfg.chunk))) if n_full else ()
+        outputs = torch.empty_like(q)
+        rows = torch.arange(b * g)
+        # Limit proposal scratch space to a small group of blocks regardless of context length.
+        for i in range(0, len(begins), 16):
+            starts, local = begins[i:i + 16], loc[i:i + 16]
+            limits = torch.tensor([self.store.length + x // cfg.chunk for x in local], device=q.device)
+            # The first query can select for later queries without leaking future information.
+            representatives = q[..., starts[0] - start:starts[-1] - start + 1:block, :]
+            ids, valid = self.select(representatives, limits, scale, tail_parts)
+            if self.coarse is not None and ids is not None:
+                ids = ids.masked_fill(~valid, 0)
+            cpu_ids = ids.cpu() if ids is not None else None
+            for j, (a, left) in enumerate(zip(starts, local)):
+                z = min(a + block, length)
+                qq = q[..., a - start:z - start, :]
+                sink_end = max(0, cfg.sink_chunks * cfg.chunk - self.prefix_length)
+                # Exclude the sink from the local range if it overlaps, and never include future keys.
+                sink_before = min(left, sink_end)
+                merged = _merge(_part(qq, self.sink_key, self.sink_value, scale),
+                                _part(qq, k[..., :sink_before, :], v[..., :sink_before, :], scale))
+                merged = _merge(merged, _part(qq, k[..., left:a, :], v[..., left:a, :], scale))
+                merged = _merge(merged, _part(qq, k[..., a:z, :], v[..., a:z, :], scale, causal=True))
+                count = min(cfg.sel_k, max(0, self.store.length + left // cfg.chunk - cfg.sink_chunks))
+                if count and cpu_ids is not None:
+                    chosen = cpu_ids[:, :, j, :count].reshape(b * g, count)
+                    keep = valid[:, :, j, :count]
+                    flat = chosen.flatten()
+                    archive = (flat < self.store.length).nonzero(as_tuple=True)[0]
+                    shape = (b * g * count, cfg.chunk, d)
+                    if archive.numel() == flat.numel():
+                        sk, sv = self.store.read(rows[archive // count], flat[archive])
+                    else:
+                        sk, sv = k.new_zeros(shape), v.new_zeros(shape)
+                        if archive.numel():
+                            keys, values = self.store.read(rows[archive // count], flat[archive])
+                            sk[archive.to(q.device)], sv[archive.to(q.device)] = keys, values
+                        resident = (flat >= self.store.length).nonzero(as_tuple=True)[0]
+                        r = rows[resident // count].to(q.device)
+                        col = (flat[resident] - self.store.length).clamp(0, n_full // cfg.chunk - 1).to(q.device)
+                        dst = resident.to(q.device)
+                        sk[dst] = k[..., :n_full, :].unflatten(-2, (-1, cfg.chunk)).reshape(b * g, -1, cfg.chunk, d)[r, col]
+                        sv[dst] = v[..., :n_full, :].unflatten(-2, (-1, cfg.chunk)).reshape(b * g, -1, cfg.chunk, d)[r, col]
+                    mask = None if self.coarse is None else keep.repeat_interleave(
+                        cfg.chunk, -1
+                    ).repeat_interleave(q.shape[1] // g, dim=1)[:, :, None]
+                    merged = _merge(merged, _part(qq, sk.reshape(b, g, -1, d), sv.reshape(b, g, -1, d), scale, mask=mask))
+                outputs[..., a - start:z - start, :] = merged[0]
+        return outputs
 
 
-def _seq_len(self, *a, **kw):
-    return self._off_start + self._off_n
+class OffloadCache(Cache):
+    """Hugging Face cache for independent sessions with fixed batch membership."""
+    def __init__(self, model, **kwargs):
+        cfg = _options(**kwargs)
+        config = _register(model)
+        super().__init__(layers=[OffloadLayer(cfg, i) for i in range(config.num_hidden_layers)])
 
 
-def _mask_sizes(self, cache_position, *a, **kw):
-    return self._off_start + self._off_n + cache_position.shape[0], 0
+def _register(model):
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface
+
+    cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+    if any(kind != "full_attention" for kind in (getattr(cfg, "layer_types", None) or ())):
+        raise ValueError("paged offload requires full-attention decoder layers")
+    AttentionInterface.register(NAME, offload_attention)
+    AttentionMaskInterface.register(NAME, _offload_mask)
+    model.set_attn_implementation(NAME)
+    return cfg
 
 
-def offload_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kw):
-    """key/value — только хвост на GPU; префикс — в module._off (CPU + сводки на GPU)."""
-    st = getattr(module, "_off", None)
-    B, H, T, dh = query.shape
-    if st is not None and T > 1:
-        return _prefill_attention(st, query, key, value, scaling if scaling is not None else dh ** -0.5)
-    if st is None:
-        from transformers.integrations.sdpa_attention import sdpa_attention_forward
-        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
-    cfg = st["cfg"]
-    C, S, K = cfg["chunk"], cfg["sink_chunks"], cfg["sel_k"]
-    KV = key.shape[1]
-    rep = H // KV
-    scale = scaling if scaling is not None else dh ** -0.5
-    q = query[0, :, 0].float()                                                  # [H,dh]
-    qq = q.view(KV, rep, dh)
-    nP = st["nP"]                                                               # чанков префикса на CPU
-    dev = query.device
-    if cfg["mode"] == "full":
-        ks = torch.stack([st["k"][g, :nP].to(dev, non_blocking=True) for g in range(KV)]).view(KV, nP * C, dh)
-        vs = torch.stack([st["v"][g, :nP].to(dev, non_blocking=True) for g in range(KV)]).view(KV, nP * C, dh)
+def _offload_mask(*args, **kwargs):
+    # HF supplies positions and optional overlays here. Leave the normal causal case implicit.
+    from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+
+    if not args and kwargs.get("attention_mask") is None and kwargs.get("allow_is_causal_skip", True):
+        return None
+    return ALL_MASK_ATTENTION_FUNCTIONS["sdpa"](*args, **kwargs)
+
+
+def offload_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+    ref = getattr(key, "_engram_layer", None)
+    layer = ref() if ref is not None else None
+    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    t = query.shape[-2]
+    if layer is None:
+        if attention_mask is None and 1 < t < key.shape[-2]:
+            k = torch.arange(key.shape[-2], device=query.device)
+            attention_mask = k <= k[-t:, None]
+        result = F.scaled_dot_product_attention(
+            query, key, value, attn_mask=attention_mask, scale=scale, dropout_p=dropout,
+            is_causal=attention_mask is None and t > 1, enable_gqa=query.shape[1] != key.shape[1]
+        )
+    elif dropout:
+        raise ValueError("paged offload is an inference cache")
+    elif attention_mask is not None or layer.cfg.mode == "full":
+        result = layer._dense(query, key, value, scale, attention_mask)
+    elif t == 1 and not kwargs.get("engram_prefill", False):
+        result = layer._decode(query, key, value, scale)
+    elif layer.cfg.prefill_block:
+        result = layer._sparse_prefill(query, key, value, scale)
     else:
-        sc = cfg["score"]
-        if sc == "quest":
-            qs = qq.to(st["kmax"].dtype)
-            g = (torch.einsum("grd,gnd->grn", qs.clamp_min(0), _pref(st, "kmax"))
-                 + torch.einsum("grd,gnd->grn", qs.clamp_max(0), _pref(st, "kmin"))).float().sum(1)
-        else:
-            g = torch.einsum("grd,gnmd->grnm", qq.to(st["reps"].dtype), _pref(st, "reps")).float()
-            g = (torch.logsumexp(g * scale, -1) * st["t"]).logsumexp(1)
-        g[:, :S] = float("-inf")                                                # sink и так на GPU
-        k_ = min(K, nP - S)
-        idx = g.topk(k_, -1).indices                                            # [KV,k]
-        if "slot_k" in st:                                                      # кэш чанков на GPU: копируем только новые
-            ks, vs = _slots(st, idx, KV, nP, C, dh, k_, dev)
-        else:
-            cap = st["k"].shape[1]
-            flat = (torch.arange(KV, device=dev)[:, None] * cap + idx).reshape(-1).cpu()
-            stk, stv = st["stk"][:KV * k_], st["stv"][:KV * k_]
-            torch.index_select(st["k"].view(KV * cap, C, dh), 0, flat, out=stk)
-            torch.index_select(st["v"].view(KV * cap, C, dh), 0, flat, out=stv)
-            ks = stk.to(dev, non_blocking=True).view(KV, k_ * C, dh)
-            vs = stv.to(dev, non_blocking=True).view(KV, k_ * C, dh)
-        ks = torch.cat([st["sink_k"], ks], 1); vs = torch.cat([st["sink_v"], vs], 1)
-    kk = torch.cat([ks, key[0]], 1).float(); vv = torch.cat([vs, value[0]], 1).float()   # [KV,L,dh]
-    p = (torch.einsum("grd,gld->grl", qq, kk) * scale).softmax(-1)
-    y = torch.einsum("grl,gld->grd", p, vv).reshape(H, dh)
-    return y.to(query.dtype)[None, None], None
+        result = layer._dense(query, key, value, scale, None)
+    return result.to(query.dtype).transpose(1, 2).contiguous(), None
 
 
-def _slots(st, idx, KV, nP, C, dh, k_, dev):
-    """Выбранные чанки берутся из кэша слотов на GPU; с CPU копируются только промахи (соседние токены выбирают
-    почти те же чанки). Вытесняется давно не нужный слот (LRU), слоты текущего выбора защищены."""
-    import numpy as np
-    sel = idx.cpu().numpy()                                                     # [KV,k]
-    where, owner, last = st["where"], st["owner"], st["last"]
-    st["step"] += 1
-    sl = where[np.arange(KV)[:, None], sel]                                     # [KV,k] слот или -1
-    rows, dg, ds = [], [], []
-    for g in range(KV):
-        miss = sl[g] < 0
-        nm = int(miss.sum())
-        if nm:
-            lg = last[g].astype(np.float64)
-            lg[sl[g][~miss]] = np.inf                                           # не вытеснять нужное сейчас
-            vic = np.argpartition(lg, nm - 1)[:nm] if nm < lg.size else np.arange(nm)
-            old = owner[g, vic]
-            where[g, old[old >= 0]] = -1
-            ch = sel[g][miss]
-            owner[g, vic] = ch; where[g, ch] = vic; sl[g][miss] = vic
-            rows.append(g * st["k"].shape[1] + ch); dg.append(np.full(nm, g)); ds.append(vic)
-        last[g, sl[g]] = st["step"]
-    st["miss"] += sum(map(len, rows)); st["tot"] += sel.size
-    if rows:
-        rows = torch.from_numpy(np.concatenate(rows)); n = rows.numel()
-        stk, stv = st["stk"][:n], st["stv"][:n]
-        cap = st["k"].shape[1]
-        torch.index_select(st["k"].view(KV * cap, C, dh), 0, rows, out=stk)
-        torch.index_select(st["v"].view(KV * cap, C, dh), 0, rows, out=stv)
-        gi = torch.from_numpy(np.concatenate(dg)).to(dev, non_blocking=True)
-        si = torch.from_numpy(np.concatenate(ds)).to(dev, non_blocking=True)
-        st["slot_k"][gi, si] = stk.to(dev, non_blocking=True)
-        st["slot_v"][gi, si] = stv.to(dev, non_blocking=True)
-    sl_t = torch.from_numpy(sl).to(dev, non_blocking=True)
-    ar = torch.arange(KV, device=dev)[:, None]
-    return st["slot_k"][ar, sl_t].reshape(KV, k_ * C, dh), st["slot_v"][ar, sl_t].reshape(KV, k_ * C, dh)
-
-
-def _summ(st, kc, li):
-    """Сводки для выбора по чанкам kc [KV,n,C,dh] (на GPU)."""
-    cfg = st["cfg"]
-    if cfg["score"] == "quest":
-        return dict(kmax=kc.amax(2), kmin=kc.amin(2))
-    P = st["pool"]
-    return dict(reps=pool_reps(kc.float()[None], P["P"].to(kc.device))[0])
-
-
-def _append(st, kc, vc, li):
-    """Дописать законченные чанки kc/vc [KV,n,C,dh] (GPU) в префикс на CPU и их сводки на GPU."""
-    n0, n = st["nP"], kc.shape[1]
-    if n0 + n > st["k"].shape[1]:
-        raise RuntimeError(f"offload: не хватает запаса префикса ({n0 + n} > {st['k'].shape[1]} чанков), увеличьте capacity")
-    for nm, x in (("k", kc), ("v", vc)):
-        st[nm][:, n0:n0 + n].copy_(x.cpu())
-    for nm, x in _summ(st, kc, li).items():
-        st[nm][:, n0:n0 + n] = x.to(st[nm].dtype)
-    st["nP"] = n0 + n
-    if "where" in st:
-        import numpy as np
-        st["where"] = np.concatenate([st["where"], np.full((st["where"].shape[0], n), -1, np.int64)], 1)
+def cache_argument(model, cache):
+    """Use the Transformers 5 cache argument while accepting the 4.x forward API."""
+    name = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+    return {name: cache}
 
 
 @torch.no_grad()
-def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, score="pool", pool=None, mode="sparse",
-            gpu_slots=0, sum_dtype=torch.float32, capacity=None):
-    """Перенести префикс кэша на CPU и включить чтение выбранных чанков. mode: sparse | full.
-    gpu_slots > 0: кэш выбранных чанков на GPU на столько чанков на KV-группу (>= sel_k; например 2·sel_k),
-    с CPU копируются только промахи. sum_dtype=torch.bfloat16 — сводки для выбора вдвое меньше на GPU.
-    capacity — сколько токенов всего поместится в префикс (для дальнейшего `compact`/`prefill`); по умолчанию текущая длина."""
-    if isinstance(pool, str):
-        pool = torch.load(pool, map_location="cpu")
-    from transformers import AttentionInterface
-    AttentionInterface.register(NAME, offload_attention)
-    cfg = dict(chunk=chunk, sink_chunks=sink_chunks, sel_k=sel_k, score=score, mode=mode, window_chunks=window_chunks)
-    C, W = chunk, window_chunks
-    mods = {m.layer_idx: m for m in model.modules() if hasattr(m, "layer_idx") and hasattr(m, "k_proj")}
-    for li, layer in enumerate(cache.layers):
-        if li not in mods or not isinstance(getattr(layer, "keys", None), torch.Tensor):
+def offload(model, cache, chunk=32, window_chunks=32, sink_chunks=1, sel_k=256, score="quest", pool=None,
+            mode="sparse", gpu_slots=0, sum_dtype=torch.float32, capacity=None, **kwargs):
+    """Move an existing DynamicCache to paged offload in place and return it."""
+    cfg = _options(chunk=chunk, window_chunks=window_chunks, sink_chunks=sink_chunks, sel_k=sel_k, score=score,
+                   pool=pool, mode=mode, gpu_slots=gpu_slots, sum_dtype=sum_dtype, capacity=capacity, **kwargs)
+    if any(type(layer) is not DynamicLayer for layer in cache.layers):
+        raise ValueError("offload expects a DynamicCache with ordinary attention layers")
+    config = _register(model)
+    if not cache.layers:
+        cache.layers[:] = [OffloadLayer(cfg, i) for i in range(config.num_hidden_layers)]
+    for i, old in enumerate(cache.layers):
+        if isinstance(old, OffloadLayer):
             continue
-        k, v = layer.keys[0], layer.values[0]                                   # [KV,N,dh]
-        KV, N, dh = k.shape
-        nP = N // C - W                                                         # чанки на CPU
-        if nP <= sink_chunks:
-            continue
-        cap = max(nP, (capacity or 0) // C)
-        st = dict(cfg=cfg, nP=0, pool=pool[str(li)] if score != "quest" else None,
-                  k=_pinned(KV, cap, C, dh, dtype=k.dtype), v=_pinned(KV, cap, C, dh, dtype=k.dtype),
-                  sink_k=k[:, :sink_chunks * C].clone(), sink_v=v[:, :sink_chunks * C].clone())
-        if score == "quest":
-            st["kmax"], st["kmin"] = (k.new_empty(KV, cap, dh, dtype=sum_dtype) for _ in range(2))
-        else:
-            st["reps"] = k.new_empty(KV, cap, st["pool"]["P"].shape[1], dh, dtype=sum_dtype)
-            st["t"] = st["pool"]["t"].to(k.device).float().exp().view(KV, -1, 1)
-        st["stk"] = _pinned(KV * sel_k, C, dh, dtype=k.dtype); st["stv"] = _pinned(KV * sel_k, C, dh, dtype=k.dtype)
-        if gpu_slots and mode == "sparse":
-            import numpy as np
-            ns = max(gpu_slots, min(sel_k, nP))
-            st.update(slot_k=k.new_empty(KV, ns, C, dh), slot_v=k.new_empty(KV, ns, C, dh),
-                      where=np.full((KV, 0), -1, np.int64), owner=np.full((KV, ns), -1, np.int64),
-                      last=np.zeros((KV, ns), np.int64), step=0, miss=0, tot=0)
-        for c0 in range(0, nP, 4096):                                           # кусками: сводки на 1M не раздувают GPU
-            c1 = min(nP, c0 + 4096)
-            _append(st, k[:, c0 * C:c1 * C].reshape(KV, -1, C, dh), v[:, c0 * C:c1 * C].reshape(KV, -1, C, dh), li)
-        mods[li]._off = st
-        tail_k, tail_v = k[:, nP * C:], v[:, nP * C:]
-        n = tail_k.shape[1]
-        layer._off_k = tail_k.new_empty(1, KV, n + 1024, dh); layer._off_k[0, :, :n] = tail_k
-        layer._off_v = tail_v.new_empty(1, KV, n + 1024, dh); layer._off_v[0, :, :n] = tail_v
-        layer._off_n, layer._off_start = n, nP * C
-        layer.keys, layer.values = layer._off_k[..., :n, :], layer._off_v[..., :n, :]
-        layer.update = types.MethodType(_tail_update, layer)
-        layer.get_seq_length = types.MethodType(_seq_len, layer)
-        layer.get_mask_sizes = types.MethodType(_mask_sizes, layer)
-    for m in model.modules():
-        if hasattr(m, "config") and hasattr(m.config, "_attn_implementation"):
-            m.config._attn_implementation = NAME
-    model.config._attn_implementation = NAME
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        layer = OffloadLayer(cfg, i)
+        if isinstance(getattr(old, "keys", None), torch.Tensor) and old.keys.numel():
+            # Compact old K/V directly to avoid a second full-size device cache.
+            layer._init_buffers(old.keys, old.values)
+            tokens = max(0, math.ceil(old.keys.shape[-2] / cfg.chunk) - cfg.window_chunks) * cfg.chunk
+            for start in range(0, tokens, layer.store.page_chunks * cfg.chunk):
+                stop = min(start + layer.store.page_chunks * cfg.chunk, tokens)
+                k, v = (x[..., start:stop, :].unflatten(-2, (-1, cfg.chunk)) for x in (old.keys, old.values))
+                layer._append_summaries(k)
+                layer.store.append(k, v)
+            sink = min(tokens, cfg.sink_chunks * cfg.chunk)
+            layer.sink_key, layer.sink_value = (x[..., :sink, :].clone() for x in (old.keys, old.values))
+            layer.update(old.keys[..., tokens:, :], old.values[..., tokens:, :])
+        cache.layers[i] = layer
     return cache
 
 
 @torch.no_grad()
 def compact(model, cache, shrink=False):
-    """Перенести законченные чанки хвоста (старше окна) на CPU. Вызывать после куска префилла."""
-    mods = {m.layer_idx: m for m in model.modules() if hasattr(m, "layer_idx") and hasattr(m, "k_proj")}
-    for li, layer in enumerate(cache.layers):
-        st = getattr(mods.get(li), "_off", None)
-        if st is None:
-            continue
-        C, W = st["cfg"]["chunk"], st["cfg"]["window_chunks"]
-        n = layer._off_n
-        m = n // C - W
-        if m <= 0:
-            continue
-        KV, dh = layer._off_k.shape[1], layer._off_k.shape[-1]
-        _append(st, layer._off_k[0, :, :m * C].reshape(KV, m, C, dh), layer._off_v[0, :, :m * C].reshape(KV, m, C, dh), li)
-        for nm in ("_off_k", "_off_v"):
-            b = getattr(layer, nm)
-            b[..., :n - m * C, :] = b[..., m * C:n, :].clone()
-        layer._off_n, layer._off_start = n - m * C, layer._off_start + m * C
-        if shrink and layer._off_k.shape[-2] > layer._off_n + 2048:            # после префилла хвост-буфер не нужен большим
-            for nm in ("_off_k", "_off_v"):
-                b = getattr(layer, nm)
-                setattr(layer, nm, b[..., :layer._off_n + 1024, :].clone())
-        layer.keys, layer.values = layer._off_k[..., :layer._off_n, :], layer._off_v[..., :layer._off_n, :]
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    """Archive completed chunks outside the resident window."""
+    for layer in cache.layers:
+        if isinstance(layer, OffloadLayer):
+            layer.compact(shrink)
 
 
 @torch.no_grad()
-def prefill(model, ids, cache, step=32768, **kw):
-    """Префилл длинного контекста кусками по `step` токенов с кэшем на CPU. Возвращает логиты последнего токена.
-    kw — параметры `offload` (capacity по умолчанию = длина ids)."""
-    kw.setdefault("capacity", ids.shape[1])
-    first = max(step, (kw.get("window_chunks", 32) + kw.get("sink_chunks", 1) + 1) * kw.get("chunk", 32))
-    out = model(ids[:, :first], past_key_values=cache, use_cache=True, logits_to_keep=1)
-    offload(model, cache, **kw)
-    for s0 in range(first, ids.shape[1], step):
-        out = model(ids[:, s0:s0 + step], past_key_values=cache, use_cache=True, logits_to_keep=1)
-        compact(model, cache, shrink=s0 + step >= ids.shape[1])
+def prefill(model, ids, cache, step=32768, **kwargs):
+    """Prefill in bounded steps. By default, attention is exact and streamed."""
+    if step < 1 or ids.ndim != 2 or not ids.shape[1]:
+        raise ValueError("prefill requires nonempty [batch, tokens] ids and a positive step")
+    if not any(isinstance(x, OffloadLayer) for x in cache.layers):
+        kwargs.setdefault("capacity", ids.shape[1])
+        offload(model, cache, **kwargs)
+    elif kwargs:
+        raise ValueError("configure the existing offload cache when creating it")
+    cache_kw = cache_argument(model, cache)
+    for start in range(0, ids.shape[1], step):
+        end = start + step
+        out = model(ids[:, start:end], **cache_kw, use_cache=True, logits_to_keep=1, engram_prefill=True)
+        compact(model, cache, shrink=end >= ids.shape[1])
     return out.logits[:, -1]
+
+
+def slot_miss_rate(cache):
+    slots = [layer.slots for layer in cache.layers if isinstance(layer, OffloadLayer) and layer.slots is not None]
+    total = sum(slot.total for slot in slots)
+    return sum(int(slot.miss) for slot in slots) / total if total else None

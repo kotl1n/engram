@@ -22,6 +22,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from engram.kv_chunks import pool_reps, quest_scores
+
 NAME = "engram_kvsel"
 HYBRID_NAME = "engram_kvsel_hybrid"
 _PAD = 128          # flex_attention: длина кратна блоку
@@ -49,13 +51,6 @@ def _merge(y1, l1, y2, l2):
     l = torch.logaddexp(l1, l2)
     y = y1.float() * torch.exp(l1 - l)[..., None] + torch.where(ok[..., None], y2.float(), 0.0) * torch.exp(l2 - l)[..., None]
     return y
-
-
-def pool_reps(kch, P):
-    """Обучаемые представители чанка: m взвешенных средних ключей (attention-pooling). kch [B,KV,nC,C,dh], P [KV,m,dh]
-    -> [B,KV,nC,m,dh]. При P=0 все представители = mean(K)."""
-    w = torch.einsum("bgncd,gmd->bgncm", kch, P.float()) * kch.shape[-1] ** -0.5
-    return torch.einsum("bgncm,bgncd->bgnmd", w.softmax(3), kch)
 
 
 def pool_score(qq, reps, scale):
@@ -161,7 +156,7 @@ def _decode_static(q4, bk, bv, p0, p1, n, C, W, S, K, rep, scale, sc, grp):
     j = torch.arange(nC, device=dev)
     cand = (j >= S) & (j <= qc - W)
     if sc == "quest":
-        g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), p0) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), p1)
+        g = quest_scores(qq[None, :, :, None], p1[None], p0[None])[0, :, :, 0]
     else:
         g = torch.einsum("grd,gnd->grn", qq, p0)
     if grp == "head":
@@ -196,7 +191,7 @@ def _decode_math(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale,
     qq = q.view(KV, rep, dh)
     parts = [p[:, S:S + ncand] for p in parts]
     if sc == "quest":
-        g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), parts[0]) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), parts[1])
+        g = quest_scores(qq[None, :, :, None], parts[1][None], parts[0][None])[0, :, :, 0]
     elif sc == "pool":
         g = torch.logsumexp(torch.einsum("grd,gnmd->grnm", qq, parts[0]) * scale, -1) * t
     else:
@@ -241,6 +236,10 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     if T != key.shape[2] or T <= (S + W) * C or (B > 1 and attention_mask is not None):
         return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     scale = scaling if scaling is not None else dh ** -0.5
+    if query.is_cuda and cfg.get("prefill_block") and not torch.is_grad_enabled():
+        from engram.block_prefill import attend
+        out = attend(_flex(query), query, key, value, cfg, module.layer_idx, scale)
+        return out.transpose(1, 2).contiguous(), None
     KV = key.shape[1]
     rep = H // KV
     pad = (-T) % math.lcm(C, _PAD)
@@ -282,7 +281,7 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
                 g = g.reshape(B, H, -1, nC) if grp == "head" else g.logsumexp(2) if grp else g.logsumexp((1, 2))[:, None]
             else:
                 if quest:
-                    g = torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
+                    g = quest_scores(qq, kmin, kmax)
                 else:
                     g = torch.einsum("bgrtd,bgnd->bgrtn", qq, kc)                         # [B,KV,rep,t,nC]
                 g = g.reshape(B, H, -1, nC) if grp == "head" else g.sum(2) if grp else g.sum((1, 2))[:, None]
@@ -309,9 +308,17 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
 
 
 def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None,
-           compile_decode=False, dense_prefill=False, dense_decode_until=0):
+           compile_decode=False, dense_prefill=False, dense_decode_until=0, prefill_block=0):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель.
     score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py)."""
+    if prefill_block and (chunk < 16 or chunk & (chunk - 1) or prefill_block < 32
+                          or prefill_block & (prefill_block - 1) or prefill_block % chunk):
+        raise ValueError("FlexAttention requires power-of-two query/KV blocks and query block >= KV chunk")
+    if prefill_block:
+        from inspect import signature
+        from torch.nn.attention.flex_attention import BlockMask
+        if "compute_q_blocks" not in signature(BlockMask.from_kv_blocks).parameters:
+            raise ValueError("compact FlexAttention prefill requires PyTorch 2.9 or later")
     if isinstance(pool, str):
         pool = torch.load(pool, map_location="cpu")
     from transformers import AttentionInterface
@@ -322,7 +329,8 @@ def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mea
         AttentionMaskInterface.register(name, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
     AttentionInterface.register(name, kvsel_attention)
     cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group,
-               pool=pool, compile_decode=compile_decode, dense_prefill=dense_prefill, dense_decode_until=dense_decode_until)
+               pool=pool, compile_decode=compile_decode, dense_prefill=dense_prefill, dense_decode_until=dense_decode_until,
+               prefill_block=prefill_block)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):

@@ -7,6 +7,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from engram.kv_chunks import quest_scores
+
 
 def _write_heads(path, tensor):
     with open(path, "xb") as f:
@@ -97,7 +99,7 @@ class DiskPrefix:
     def _screen(self, q, suffix_logits, scale, epsilon):
         lo, hi, rep = self.index
         q = q.float()
-        upper = (q.clamp_min(0) @ hi.transpose(1, 2) + q.clamp_max(0) @ lo.transpose(1, 2)) * scale
+        upper = quest_scores(q[None, :, :, None], lo[None], hi[None])[0, :, :, 0] * scale
         witnesses = (q @ rep.transpose(1, 2)) * scale
         lower_z = torch.cat((witnesses, suffix_logits), -1).double().logsumexp(-1, keepdim=True)
         # Using chunk even for a partial chunk rounds its upper bound upwards.

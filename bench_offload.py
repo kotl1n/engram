@@ -10,17 +10,19 @@ import argparse, json, os, time
 import numpy as np
 import torch
 
-from engram.hf_offload import offload
+from engram.hf_offload import cache_argument, offload, slot_miss_rate
 
 
 def load(name, ctx):
     from transformers import AutoModelForCausalLM, AutoConfig
     cfg = AutoConfig.from_pretrained(name)
-    if ctx > getattr(cfg, "max_position_embeddings", ctx):          # YaRN, как рекомендует Qwen для >32k
-        rp = dict(getattr(cfg, "rope_parameters", None) or {})
+    rp = dict(getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {})
+    original = rp.get("original_max_position_embeddings", 32768 if cfg.model_type == "qwen3"
+                      and cfg.max_position_embeddings == 40960 else cfg.max_position_embeddings)
+    if ctx > original:
         theta = rp.get("rope_theta", getattr(cfg, "rope_theta", 1e6))
-        rp.update(rope_type="yarn", rope_theta=theta, factor=ctx / cfg.max_position_embeddings,
-                  original_max_position_embeddings=cfg.max_position_embeddings)
+        rp.update(rope_type="yarn", rope_theta=theta, factor=ctx / original,
+                  original_max_position_embeddings=original)
         if hasattr(cfg, "rope_parameters"):
             cfg.rope_parameters = rp
         else:
@@ -44,14 +46,15 @@ def generate(m, ids, steps, variant, a):
     from transformers import DynamicCache
     reset(m)
     cache = DynamicCache(config=m.config)
-    out = m(ids, past_key_values=cache, use_cache=True)
+    cache_kw = cache_argument(m, cache)
+    out = m(ids, **cache_kw, use_cache=True, logits_to_keep=1)
     nxt = out.logits[:, -1:].argmax(-1)
     del out
     if variant.startswith("gpu"):
         from engram.hf_kvsel import grow_cache, enable
         grow_cache(cache, steps + 8)
         if variant != "gpu":       # gpu_sel / gpu_graph: весь кэш на GPU, читаются sink + окно + выбранные (по головам, Quest)
-            enable(m, chunk=a.chunk, window_chunks=a.window, sel_k=a.gpu_k, sink_chunks=1, score="quest", per_group="head",
+            enable(m, chunk=a.chunk, window_chunks=a.window, sel_k=a.gpu_k, sink_chunks=1, score="quest", per_group=True if a.gpu_group else "head",
                    compile_decode="graph" if variant == "gpu_graph" else False)
     else:
         offload(m, cache, chunk=a.chunk, window_chunks=a.window, sel_k=a.sel_k, score="pool" if a.pool else "quest",
@@ -62,16 +65,17 @@ def generate(m, ids, steps, variant, a):
     for i in range(steps):
         if i == a.warm:
             torch.cuda.synchronize(); t0 = time.time()
-        toks.append(nxt.item())
-        nxt = m(nxt, past_key_values=cache, use_cache=True).logits[:, -1:].argmax(-1)
+        toks.append(nxt)
+        nxt = m(nxt, **cache_kw, use_cache=True, logits_to_keep=1).logits[:, -1:].argmax(-1)
     torch.cuda.synchronize()
     ms = (time.time() - t0) / (steps - a.warm) * 1000 if steps > a.warm else 0
-    sts = [mod._off for mod in m.modules() if "tot" in getattr(mod, "_off", {})]
-    if sts and sum(s_["tot"] for s_ in sts):
-        print(json.dumps(dict(kind="slots", v=variant, miss_rate=round(sum(s_["miss"] for s_ in sts) / sum(s_["tot"] for s_ in sts), 3))), flush=True)
-    del cache
-    reset(m); torch.cuda.empty_cache()
-    return toks, ms
+    rate = slot_miss_rate(cache)
+    if rate is not None:
+        print(json.dumps(dict(kind="slots", v=variant, miss_rate=round(rate, 3))), flush=True)
+    del cache, cache_kw
+    reset(m)
+    torch.cuda.empty_cache()
+    return torch.cat(toks, -1)[0].tolist() if toks else [], ms
 
 
 def main():
@@ -81,6 +85,7 @@ def main():
     ap.add_argument("--n", type=int, default=20); ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32); ap.add_argument("--sel_k", type=int, default=256)
     ap.add_argument("--variants", nargs="+", default=["gpu", "cpu_full", "cpu_sel", "cpu_slots"])
+    ap.add_argument("--gpu_group", action="store_true", help="choose per KV group to match RAM selection")
     ap.add_argument("--gpu_k", type=int, default=64, help="gpu_sel/gpu_graph: чанков на голову")
     ap.add_argument("--warm", type=int, default=8, help="шагов прогрева до замера (CUDA graph записывается на первых)")
     ap.add_argument("--slots_mult", type=int, default=2, help="cpu_slots: слотов на GPU = slots_mult · sel_k на KV-группу")

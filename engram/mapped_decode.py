@@ -1,0 +1,141 @@
+"""Optional CUDA decode from mapped pinned RAM, with Triton slot fill and attention."""
+
+import ctypes
+from functools import lru_cache
+
+import torch
+import triton
+import triton.language as tl
+
+
+@lru_cache(maxsize=1)
+def _host_pointer_function():
+    driver = ctypes.CDLL("libcuda.so.1")
+    fn = driver.cuMemHostGetDevicePointer_v2
+    fn.argtypes = (ctypes.POINTER(ctypes.c_uint64), ctypes.c_void_p, ctypes.c_uint)
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def mapped_address(tensor, device):
+    ptr = ctypes.c_uint64()
+    with torch.cuda.device(device):
+        status = _host_pointer_function()(ctypes.byref(ptr), tensor.data_ptr(), 0)
+    if status:
+        raise RuntimeError(f"CUDA cannot map the pinned KV page (driver error {status})")
+    return ptr.value
+
+
+@triton.jit
+def _fill_misses(
+    PAGES, CHUNKS, SLOTS, MISSES, KEYS, VALUES,
+    COUNT: tl.constexpr, CAP: tl.constexpr, PAGE: tl.constexpr,
+    WIDTH: tl.constexpr, TILE: tl.constexpr,
+):
+    request, row = tl.program_id(0), tl.program_id(1)
+    offset = row * COUNT + request
+    miss = tl.load(MISSES + offset)
+    if miss:
+        chunk = tl.load(CHUNKS + offset)
+        slot = tl.load(SLOTS + offset)
+        ptr = PAGES + (chunk // PAGE) * 2
+        host_k = tl.load(ptr).to(tl.pointer_type(KEYS.dtype.element_ty))
+        host_v = tl.load(ptr + 1).to(tl.pointer_type(VALUES.dtype.element_ty))
+        cols = tl.arange(0, TILE)
+        src = (row.to(tl.int64) * PAGE + chunk % PAGE) * WIDTH + cols
+        dst = (row * CAP + slot) * WIDTH + cols
+        tl.store(KEYS + dst, tl.load(host_k + src, cols < WIDTH, 0), cols < WIDTH)
+        tl.store(VALUES + dst, tl.load(host_v + src, cols < WIDTH, 0), cols < WIDTH)
+
+
+@triton.jit
+def _decode_tiles(
+    Q, K, V, SINK_K, SINK_V, SLOT_K, SLOT_V, SLOTS, PARTS, LSE,
+    Q_B: tl.constexpr, Q_H: tl.constexpr, K_B: tl.constexpr, K_G: tl.constexpr, K_T: tl.constexpr,
+    V_B: tl.constexpr, V_G: tl.constexpr, V_T: tl.constexpr,
+    H: tl.constexpr, G: tl.constexpr, DIM: tl.constexpr, DD: tl.constexpr, BT: tl.constexpr,
+    CHUNK: tl.constexpr, COUNT: tl.constexpr, CAP: tl.constexpr, SINK: tl.constexpr, TAIL: tl.constexpr,
+    SN: tl.constexpr, MN: tl.constexpr, NP: tl.constexpr, SCALE: tl.constexpr,
+):
+    tile, query_row = tl.program_id(0), tl.program_id(1)
+    batch, head = query_row // H, query_row % H
+    group = head // (H // G)
+    row = batch * G + group
+    d = tl.arange(0, DD)
+    t = tl.arange(0, BT)
+    q = tl.load(Q + batch * Q_B + head * Q_H + d, d < DIM, 0).to(tl.float32)
+    if tile < SN:
+        pos = tile * BT + t
+        good = pos < SINK
+        offset = (row * SINK + pos[:, None]) * DIM + d[None, :]
+        k = tl.load(SINK_K + offset, good[:, None] & (d[None, :] < DIM), 0)
+        v = tl.load(SINK_V + offset, good[:, None] & (d[None, :] < DIM), 0)
+    elif tile < SN + MN:
+        pos = (tile - SN) * BT + t
+        good = pos < COUNT * CHUNK
+        slot = tl.load(SLOTS + row * COUNT + pos // CHUNK, good, 0)
+        offset = ((row * CAP + slot) * CHUNK + pos % CHUNK)[:, None] * DIM + d[None, :]
+        k = tl.load(SLOT_K + offset, good[:, None] & (d[None, :] < DIM), 0)
+        v = tl.load(SLOT_V + offset, good[:, None] & (d[None, :] < DIM), 0)
+    else:
+        pos = (tile - SN - MN) * BT + t
+        good = pos < TAIL
+        k = tl.load(K + batch * K_B + group * K_G + pos[:, None] * K_T + d[None, :],
+                    good[:, None] & (d[None, :] < DIM), 0)
+        v = tl.load(V + batch * V_B + group * V_G + pos[:, None] * V_T + d[None, :],
+                    good[:, None] & (d[None, :] < DIM), 0)
+    logit = tl.sum(k.to(tl.float32) * q[None, :], 1) * SCALE
+    logit = tl.where(good, logit, -float("inf"))
+    peak = tl.max(logit, 0)
+    weights = tl.exp(logit - peak)
+    normalizer = tl.sum(weights, 0)
+    mean = tl.sum(weights[:, None] * v.to(tl.float32), 0) / normalizer
+    part = query_row * NP + tile
+    tl.store(PARTS + part * DIM + d, mean, d < DIM)
+    tl.store(LSE + part, peak + tl.log(normalizer))
+
+
+@triton.jit
+def _decode_merge(PARTS, LSE, OUTPUT, NP: tl.constexpr, DIM: tl.constexpr, PN: tl.constexpr, DF: tl.constexpr):
+    feature, row = tl.program_id(0), tl.program_id(1)
+    tile = tl.arange(0, PN)
+    d = feature * DF + tl.arange(0, DF)
+    pos = row * NP + tile
+    normalizer = tl.load(LSE + pos, tile < NP, -float("inf"))
+    weights = tl.exp(normalizer - tl.max(normalizer, 0))
+    mean = tl.load(PARTS + pos[:, None] * DIM + d[None, :], (tile[:, None] < NP) & (d[None, :] < DIM), 0)
+    value = tl.sum(mean * weights[:, None], 0) / tl.sum(weights, 0)
+    tl.store(OUTPUT + row * DIM + d, value, d < DIM)
+
+
+def _slot_attention(q, key, value, sink_key, sink_value, slots, slot_keys, slot_values, scale):
+    b, h, _, d = q.shape
+    g, tail = key.shape[1:3]
+    cap, chunk = slot_keys.shape[1:3]
+    count, sink = slots.shape[-1], sink_key.shape[-2]
+    tile = 32
+    sn, mn = triton.cdiv(sink, tile), triton.cdiv(count * chunk, tile)
+    np = sn + mn + triton.cdiv(tail, tile)
+    out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    parts = torch.empty((b * h, np, d), device=q.device, dtype=torch.float32)
+    lse = torch.empty((b * h, np), device=q.device, dtype=torch.float32)
+    _decode_tiles[(np, b * h)](
+        q, key, value, sink_key, sink_value, slot_keys, slot_values, slots, parts, lse,
+        q.stride(0), q.stride(1), *key.stride()[:3], *value.stride()[:3],
+        h, g, d, triton.next_power_of_2(d), tile, chunk, count, cap, sink, tail, sn, mn, np, scale,
+    )
+    _decode_merge[(triton.cdiv(d, 16), b * h)](parts, lse, out, np, d, triton.next_power_of_2(np), 16)
+    return out
+
+
+def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
+    rows = selected.shape[0] * selected.shape[1]
+    chunks = selected.reshape(rows, -1).contiguous()
+    dst, miss = slots.plan(chunks, store.length)
+    width = store.chunk * store.dim
+    _fill_misses[(chunks.shape[-1], rows)](
+        store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
+        chunks.shape[-1], slots.keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width),
+    )
+    store.record_mapped_read()
+    return _slot_attention(q, key, value, sink_key, sink_value, dst, slots.keys, slots.values, scale)
