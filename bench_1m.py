@@ -33,7 +33,8 @@ def run(m, ids, steps, a, *, reference=False, forced=None):
         gpu_slots=0 if reference else a.slots_mult * a.sel_k,
         sum_dtype=torch.bfloat16 if a.sum_bf16 else torch.float32,
         prefill_block=0 if reference else a.prefill_block,
-        kv_int8=a.kv_int8 and not reference, mapped_decode=a.mapped_decode and not reference,
+        kv_int8=a.kv_int8 and not reference, kv_bits=0 if reference else a.kv_bits,
+        summary_bits=0 if reference else a.summary_bits, mapped_decode=a.mapped_decode and not reference,
         summary_group=0 if reference else a.summary_group, summary_top_groups=a.summary_top_groups,
         spill_directory=None if reference else a.spill_directory, ram_pages=a.ram_pages,
     )
@@ -99,6 +100,8 @@ def main():
     ap.add_argument("--sel_k", type=int, default=256); ap.add_argument("--slots_mult", type=int, default=2)
     ap.add_argument("--prefill_block", type=int, default=0, help="query block size, 0 uses exact prefill")
     ap.add_argument("--kv_int8", action="store_true")
+    ap.add_argument("--kv_bits", type=int, default=0, help="0 native, 8, 4, 2")
+    ap.add_argument("--summary_bits", type=int, default=0, help="Quest bounds in 8 or 4 bits")
     ap.add_argument("--mapped_decode", action="store_true")
     ap.add_argument("--summary_group", type=int, default=0, help="-1 adaptive, 0 flat, or fixed coarse size")
     ap.add_argument("--summary_top_groups", type=int, default=8)
