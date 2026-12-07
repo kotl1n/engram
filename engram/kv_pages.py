@@ -52,6 +52,17 @@ def bytes_per_value(bits, chunk=32):
     return bits / 8 + 4.0 / 32                                                  # codes plus fp16 scale and min per 32
 
 
+def _register(tensor):
+    """Pin host memory in place at its exact size. pin_memory=True rounds up to a power of two (150 GB RSS for 72 GB
+    at 512k), and pageable pages cut copies to ~1.6 GB/s, which made archiving ~30% of a 128k prefill."""
+    if not tensor.numel():
+        return
+    import weakref
+    runtime = torch.cuda.cudart()
+    if int(runtime.cudaHostRegister(tensor.data_ptr(), tensor.numel() * tensor.element_size(), 3)) == 0:   # portable | mapped
+        weakref.finalize(tensor, runtime.cudaHostUnregister, tensor.data_ptr())
+
+
 class KVPages:
     def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False):
         self.page_chunks = page_chunks
@@ -90,7 +101,10 @@ class KVPages:
 
     def _allocate(self, name, shape, dtype):
         if self.directory is None or len(self.pages) < self.ram_pages:
-            return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=self.mapped)
+            page = torch.empty(shape, dtype=dtype, device="cpu")
+            if self.device.type == "cuda":
+                _register(page)
+            return page
         path = Path(self.directory.name) / f"{len(self.pages)}-{name}"
         return torch.from_file(str(path), shared=True, size=torch.Size(shape).numel(), dtype=dtype).view(shape)
 
