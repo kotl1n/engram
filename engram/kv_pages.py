@@ -6,13 +6,64 @@ from pathlib import Path
 import torch
 
 
+def _group(d):
+    import math
+    return math.gcd(32, d)
+
+
+def pack_chunks(x, bits, keys):
+    """Low-bit codes for chunks x [N, C, D] with an asymmetric scale and minimum per group.
+
+    Keys are grouped per channel across the chunk's C tokens (KIVI: key outliers sit in fixed channels);
+    values per token across groups of up to 32 channels. Returns (codes uint8 [N, bytes], scale fp16 [N, groups], minimum)."""
+    n, c, d = x.shape
+    x = x.float()
+    vg = _group(d)
+    g = x.transpose(1, 2) if keys else x.reshape(n, c, d // vg, vg)             # [N, D, C] or [N, C, D/G, G]
+    lo, hi = g.amin(-1, keepdim=True), g.amax(-1, keepdim=True)
+    scale = (hi - lo) / (2 ** bits - 1)
+    codes = ((g - lo) / scale.masked_fill(scale == 0, 1)).round().clamp(0, 2 ** bits - 1).to(torch.uint8)
+    codes = codes.reshape(n, -1, 8 // bits)
+    packed = codes[..., 0].clone()
+    for i in range(1, 8 // bits):
+        packed |= codes[..., i] << (i * bits)
+    return packed, scale.reshape(n, -1).half(), lo.reshape(n, -1).half()
+
+
+def unpack_chunks(packed, scale, lo, bits, keys, c, d, dtype):
+    """Inverse of `pack_chunks`: [N, C, D] in `dtype`."""
+    n = packed.shape[0]
+    mask = 2 ** bits - 1
+    codes = torch.stack([(packed >> (i * bits)) & mask for i in range(8 // bits)], -1).reshape(n, -1)
+    if keys:
+        x = codes.view(n, d, c).float() * scale.float()[..., None] + lo.float()[..., None]
+        return x.transpose(1, 2).to(dtype)
+    vg = _group(d)
+    x = codes.view(n, c, d // vg, vg).float() * scale.float().view(n, c, -1, 1) + lo.float().view(n, c, -1, 1)
+    return x.reshape(n, c, d).to(dtype)
+
+
+def bytes_per_value(bits, chunk=32):
+    """Stored bytes per K or V element, including scales (bits 0 means native 16-bit)."""
+    if bits in (0, 16):
+        return 2.0
+    if bits == 8:
+        return 1.0 + 4.0 / 128                                                   # int8 plus an fp32 scale per vector
+    return bits / 8 + 4.0 / 32                                                  # codes plus fp16 scale and min per 32
+
+
 class KVPages:
     def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False):
         self.page_chunks = page_chunks
         self.rows = keys.shape[0] * keys.shape[1]
         self.chunk, self.dim = chunk, keys.shape[-1]
         self.dtype, self.device = keys.dtype, keys.device
-        self.quantized = quantized
+        self.bits = 8 if quantized is True else int(quantized or 0)                # 0 native, 8 int8, 4 or 2 low-bit
+        if self.bits not in (0, 2, 4, 8):
+            raise ValueError("kv bits must be 0, 2, 4 or 8")
+        if self.bits in (2, 4) and (_group(self.dim) * self.bits % 8 or chunk * self.bits % 8):
+            raise ValueError("low-bit pages need chunk and value groups whose codes fill whole bytes")
+        self.quantized = self.bits == 8
         self.mapped = mapped
         self.addresses = []
         self.device_addresses = None
@@ -43,6 +94,16 @@ class KVPages:
 
     def _new_page(self):
         shape = (self.rows, self.page_chunks, self.chunk, self.dim)
+        if self.bits in (2, 4):
+            rows, p = shape[:2]
+            nb = self.chunk * self.dim * self.bits // 8
+            page = [self._allocate(name, (rows, p, nb), torch.uint8) for name in ("key", "value")]
+            groups = {"key": self.dim, "value": self.chunk * self.dim // _group(self.dim)}
+            for part in ("scale", "min"):
+                page.extend(self._allocate(f"{name}-{part}", (rows, p, groups[name]), torch.float16)
+                            for name in ("key", "value"))
+            self.pages.append(page)                                                   # [k, v, k_scale, v_scale, k_min, v_min]
+            return
         dtype = torch.int8 if self.quantized else self.dtype
         page = [self._allocate(name, shape, dtype) for name in ("key", "value")]
         if self.quantized:
@@ -69,6 +130,13 @@ class KVPages:
             source = slice(written, written + count)
             for i, tensor in enumerate((key, value)):
                 data = tensor[:, source]
+                if self.bits in (2, 4):
+                    codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits, i == 0)
+                    page = self.pages[-1]
+                    page[i][:, target].copy_(codes.view(self.rows, count, -1))
+                    page[i + 2][:, target].copy_(scale.view(self.rows, count, -1))
+                    page[i + 4][:, target].copy_(lo.view(self.rows, count, -1))
+                    continue
                 if self.quantized:
                     data = data.float()
                     scale = data.abs().amax(-1, keepdim=True) / 127
@@ -91,6 +159,11 @@ class KVPages:
             row, offset = rows[positions], chunks[positions] % self.page_chunks
             page = self.pages[ix]
             for i, target in enumerate((keys, values)):
+                if self.bits in (2, 4):
+                    target[positions] = unpack_chunks(page[i][row, offset], page[i + 2][row, offset],
+                                                      page[i + 4][row, offset], self.bits, i == 0,
+                                                      self.chunk, self.dim, self.dtype)
+                    continue
                 data = page[i][row, offset]
                 if self.quantized:
                     data = (data.float() * page[i + 2][row, offset]).to(self.dtype)
@@ -105,6 +178,13 @@ class KVPages:
             start, stop = max(first - base, 0), min(self.page_chunks, self.length - base)
             tensors = []
             for i in range(2):
+                if self.bits in (2, 4):
+                    parts = [page[j][:, start:stop].to(self.device, non_blocking=True) for j in (i, i + 2, i + 4)]
+                    n = parts[0].shape[0] * parts[0].shape[1]
+                    data = unpack_chunks(*(t.reshape(n, -1) for t in parts), self.bits, i == 0, self.chunk,
+                                         self.dim, self.dtype).view(self.rows, -1, self.chunk, self.dim)
+                    tensors.append(data.flatten(1, 2))
+                    continue
                 data = page[i][:, start:stop].to(self.device, non_blocking=True)
                 if self.quantized:
                     scale = page[i + 2][:, start:stop].to(self.device, non_blocking=True)
@@ -166,3 +246,8 @@ class SlotCache:
         rows = self.rows.to(store.device)
         dst = dst.to(store.device)
         return self.keys[rows, dst], self.values[rows, dst]
+
+
+def page_bytes(store):
+    """Bytes held by a store's pages (RAM or SSD), for bytes-per-token reports."""
+    return sum(t.untyped_storage().nbytes() for page in store.pages for t in page)

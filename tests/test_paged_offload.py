@@ -231,3 +231,41 @@ def test_grouped_quest_decode_matches_resident_cache():
             ref = resident(token, **cache_argument(resident, a)).logits
             got = paged(token, **cache_argument(paged, b)).logits
             torch.testing.assert_close(got, ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("bits", [4, 2])
+def test_low_bit_pages_respect_group_bounds(tmp_path, bits):
+    torch.manual_seed(bits)
+    b, g, n, c, d = 1, 2, 9, 32, 64
+    k = torch.randn(b, g, n, c, d)
+    k[..., 3] *= 20                                                             # outlier channel, as in real keys
+    v = torch.randn_like(k)
+    store = KVPages(k.flatten(2, 3), 4, c, bits, str(tmp_path), 1)
+    store.append(k[:, :, :5], v[:, :, :5])
+    store.append(k[:, :, 5:], v[:, :, 5:])
+    rows, chunks = torch.tensor([0, 1, 1, 0]), torch.tensor([8, 0, 4, 4])
+    got_k, got_v = store.read(rows, chunks)
+    ref_k, ref_v = (t.flatten(0, 1)[rows, chunks] for t in (k, v))
+    step = 2 ** bits - 1
+    k_bound = (ref_k.amax(-2, keepdim=True) - ref_k.amin(-2, keepdim=True)) / step / 2      # per channel over tokens
+    rv = ref_v.unflatten(-1, (-1, 32))
+    v_bound = ((rv.amax(-1, keepdim=True) - rv.amin(-1, keepdim=True)) / step / 2).expand_as(rv).flatten(-2)
+    assert torch.all((got_k - ref_k).abs() <= k_bound * 1.01 + 1e-2)        # fp16 scales add a little
+    assert torch.all((got_v - ref_v).abs() <= v_bound * 1.01 + 1e-2)
+    blocks = list(store.blocks())
+    dense_k = torch.cat([kb for _, kb, _ in blocks], 1).view(g, n, c, d)
+    assert torch.allclose(dense_k[rows, chunks], got_k)
+
+
+@pytest.mark.parametrize("bits", [8, 4, 2])
+def test_low_bit_full_attention_stays_close(bits):
+    model = _model()
+    model.set_attn_implementation("sdpa")
+    ids = torch.randint(0, 128, (1, 300))
+    with torch.inference_mode():
+        reference = model(ids, use_cache=False).logits[0, -1].log_softmax(-1)
+        cache = OffloadCache(model, mode="full", chunk=32, window_chunks=2, kv_bits=bits)
+        prefill(model, ids[:, :-1], cache, step=100)
+        out = model(ids[:, -1:], **cache_argument(model, cache)).logits[0, -1].log_softmax(-1)
+    kl = float((reference.exp() * (reference - out)).sum())
+    assert kl < {8: 1e-4, 4: 1e-2, 2: 5e-2}[bits]

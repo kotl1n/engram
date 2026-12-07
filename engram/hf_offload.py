@@ -31,6 +31,7 @@ class Options:
     prefill_block: int = 0
     page_chunks: int = 2048
     kv_int8: bool = False
+    kv_bits: int = 0                                                            # 0 native, 8, 4 (Q4_1-like), 2 (KIVI-like)
     summary_group: int = 0
     summary_top_groups: int = 8
     spill_directory: str | None = None
@@ -50,7 +51,9 @@ class Options:
             raise ValueError("pool scoring requires representatives")
         if self.summary_group and self.score != "quest":
             raise ValueError("hierarchical selection requires Quest summaries")
-        if self.mapped_decode and (self.kv_int8 or self.spill_directory or self.summary_group or not self.gpu_slots
+        if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
+            raise ValueError("kv_bits must be 0, 2, 4 or 8")
+        if self.mapped_decode and (self.kv_int8 or self.kv_bits or self.spill_directory or self.summary_group or not self.gpu_slots
                                    or not self.sel_k or self.mode != "sparse"):
             raise ValueError("mapped decode requires GPU slots and native RAM pages with flat summaries")
 
@@ -148,7 +151,7 @@ class OffloadLayer(DynamicLayer):
         hint = math.ceil((cfg.capacity or key.shape[-2]) / cfg.chunk)
         page = min(cfg.page_chunks, max(1, hint))
         self.summary_group = max(1, math.isqrt(hint)) if cfg.summary_group == -1 else cfg.summary_group
-        self.store = KVPages(key, page, cfg.chunk, cfg.kv_int8, cfg.spill_directory, cfg.ram_pages,
+        self.store = KVPages(key, page, cfg.chunk, cfg.kv_bits or (8 if cfg.kv_int8 else 0), cfg.spill_directory, cfg.ram_pages,
                              mapped=cfg.mapped_decode)
         self.summaries = SummaryBuffer(hint)
         self.coarse = SummaryBuffer(math.ceil(hint / self.summary_group)) if self.summary_group else None
@@ -390,7 +393,7 @@ class OffloadLayer(DynamicLayer):
         n = self.store.length
         count = min(cfg.sel_k, n - cfg.sink_chunks)
         if n <= cfg.sink_chunks or count == n - cfg.sink_chunks:
-            if not cfg.kv_int8:
+            if not (cfg.kv_int8 or cfg.kv_bits):
                 return self._dense(q, k, v, scale, None)
         if count > 0:
             limits = torch.tensor([n], device=q.device)
