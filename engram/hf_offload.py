@@ -407,6 +407,12 @@ class OffloadLayer(DynamicLayer):
         if cfg.mapped_decode and ids is not None:
             from engram.mapped_decode import attend
             return attend(q, k, v, self.sink_key, self.sink_value, self.store, self.slots, ids, scale)
+        if ids is not None and valid is None:
+            # One softmax over sink + selected + tail: three partitions and two merges cost ~5x the kernel launches.
+            ks, vs = self.read_archived(ids)
+            kk = torch.cat([self.sink_key.to(k.dtype), ks.to(k.dtype), k], -2)
+            vv = torch.cat([self.sink_value.to(v.dtype), vs.to(v.dtype), v], -2)
+            return _part(q, kk, vv, scale)[0]
         merged = _merge(_part(q, self.sink_key, self.sink_value, scale), _part(q, k, v, scale))
         if ids is not None:
             ks, vs = self.read_archived(ids)
