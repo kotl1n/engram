@@ -30,7 +30,7 @@ def mapped_address(tensor, device):
 def _fill_misses(
     PAGES, CHUNKS, SLOTS, MISSES, KEYS, VALUES,
     COUNT: tl.constexpr, CAP: tl.constexpr, PAGE: tl.constexpr,
-    WIDTH: tl.constexpr, TILE: tl.constexpr,
+    WIDTH: tl.constexpr, TILE: tl.constexpr, NT: tl.constexpr,
 ):
     request, row = tl.program_id(0), tl.program_id(1)
     offset = row * COUNT + request
@@ -38,7 +38,7 @@ def _fill_misses(
     if miss:
         chunk = tl.load(CHUNKS + offset)
         slot = tl.load(SLOTS + offset)
-        ptr = PAGES + (chunk // PAGE) * 2
+        ptr = PAGES + (chunk // PAGE) * NT
         host_k = tl.load(ptr).to(tl.pointer_type(KEYS.dtype.element_ty))
         host_v = tl.load(ptr + 1).to(tl.pointer_type(VALUES.dtype.element_ty))
         cols = tl.arange(0, TILE)
@@ -46,6 +46,49 @@ def _fill_misses(
         dst = (row * CAP + slot) * WIDTH + cols
         tl.store(KEYS + dst, tl.load(host_k + src, cols < WIDTH, 0), cols < WIDTH)
         tl.store(VALUES + dst, tl.load(host_v + src, cols < WIDTH, 0), cols < WIDTH)
+
+
+@triton.jit
+def _fill_misses_q4(
+    PAGES, CHUNKS, SLOTS, MISSES, KEYS, VALUES,
+    COUNT: tl.constexpr, CAP: tl.constexpr, PAGE: tl.constexpr,
+    C: tl.constexpr, D: tl.constexpr, G: tl.constexpr, TILE: tl.constexpr,
+):
+    """Copy missed 4-bit chunks from mapped RAM into bf16 slots, unpacking on the GPU.
+
+    Page tensors: key codes, value codes [rows, PAGE, C*D/2] uint8, then key/value scales and key/value minima
+    (fp16): keys per channel [rows, PAGE, D], values per group of G channels [rows, PAGE, C*D/G]."""
+    request, row = tl.program_id(0), tl.program_id(1)
+    offset = row * COUNT + request
+    miss = tl.load(MISSES + offset)
+    if miss:
+        chunk = tl.load(CHUNKS + offset)
+        slot = tl.load(SLOTS + offset)
+        ptr = PAGES + (chunk // PAGE) * 6
+        local = row.to(tl.int64) * PAGE + chunk % PAGE
+        e = tl.arange(0, TILE)
+        ok = e < C * D
+        c, d = e // D, e % D                                                   # output layout [C, D]
+        dst = (row * CAP + slot) * (C * D) + e
+        # keys were packed as [D, C] with one scale/minimum per channel
+        codes = tl.load(ptr).to(tl.pointer_type(tl.uint8))
+        scales = tl.load(ptr + 2).to(tl.pointer_type(tl.float16))
+        minima = tl.load(ptr + 4).to(tl.pointer_type(tl.float16))
+        logical = d * C + c
+        byte = tl.load(codes + local * (C * D // 2) + logical // 2, ok, 0).to(tl.int32)
+        code = (byte >> ((logical % 2) * 4)) & 15
+        sc = tl.load(scales + local * D + d, ok, 0).to(tl.float32)
+        mn = tl.load(minima + local * D + d, ok, 0).to(tl.float32)
+        tl.store(KEYS + dst, (code.to(tl.float32) * sc + mn).to(KEYS.dtype.element_ty), ok)
+        # values as [C, D] with one scale/minimum per group of G channels
+        codes = tl.load(ptr + 1).to(tl.pointer_type(tl.uint8))
+        scales = tl.load(ptr + 3).to(tl.pointer_type(tl.float16))
+        minima = tl.load(ptr + 5).to(tl.pointer_type(tl.float16))
+        byte = tl.load(codes + local * (C * D // 2) + e // 2, ok, 0).to(tl.int32)
+        code = (byte >> ((e % 2) * 4)) & 15
+        sc = tl.load(scales + local * (C * D // G) + e // G, ok, 0).to(tl.float32)
+        mn = tl.load(minima + local * (C * D // G) + e // G, ok, 0).to(tl.float32)
+        tl.store(VALUES + dst, (code.to(tl.float32) * sc + mn).to(VALUES.dtype.element_ty), ok)
 
 
 # Tail length, tile count and the tail buffer strides change from token to token. As constexpr they made Triton
@@ -137,9 +180,17 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
     chunks = selected.reshape(rows, -1).contiguous()
     dst, miss = slots.plan(chunks, store.length)
     width = store.chunk * store.dim
-    _fill_misses[(chunks.shape[-1], rows)](
-        store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
-        chunks.shape[-1], slots.keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width),
-    )
+    if store.bits == 4:
+        import math
+        _fill_misses_q4[(chunks.shape[-1], rows)](
+            store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
+            chunks.shape[-1], slots.keys.shape[1], store.page_chunks, store.chunk, store.dim,
+            math.gcd(32, store.dim), triton.next_power_of_2(width),
+        )
+    else:
+        _fill_misses[(chunks.shape[-1], rows)](
+            store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
+            chunks.shape[-1], slots.keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2,
+        )
     store.record_mapped_read()
     return _slot_attention(q, key, value, sink_key, sink_value, dst, slots.keys, slots.values, scale)

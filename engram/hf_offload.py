@@ -56,7 +56,7 @@ class Options:
             raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
-        if self.mapped_decode and (self.kv_int8 or self.kv_bits or self.spill_directory or self.summary_group or not self.gpu_slots
+        if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 4) or self.spill_directory or self.summary_group or not self.gpu_slots
                                    or not self.sel_k or self.mode != "sparse"):
             raise ValueError("mapped decode requires GPU slots and native RAM pages with flat summaries")
 

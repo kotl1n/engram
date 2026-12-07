@@ -61,6 +61,8 @@ class KVPages:
         self.bits = 8 if quantized is True else int(quantized or 0)                # 0 native, 8 int8, 4 or 2 low-bit
         if self.bits not in (0, 2, 4, 8):
             raise ValueError("kv bits must be 0, 2, 4 or 8")
+        if mapped and self.bits not in (0, 4):
+            raise ValueError("mapped pages support native or 4-bit KV")
         if self.bits in (2, 4) and (_group(self.dim) * self.bits % 8 or chunk * self.bits % 8):
             raise ValueError("low-bit pages need chunk and value groups whose codes fill whole bytes")
         self.quantized = self.bits == 8
@@ -103,6 +105,10 @@ class KVPages:
                 page.extend(self._allocate(f"{name}-{part}", (rows, p, groups[name]), torch.float16)
                             for name in ("key", "value"))
             self.pages.append(page)                                                   # [k, v, k_scale, v_scale, k_min, v_min]
+            if self.mapped:
+                from engram.mapped_decode import mapped_address
+                self.addresses.append([mapped_address(tensor, self.device) for tensor in page])
+                self.device_addresses = torch.tensor(self.addresses, dtype=torch.int64, device=self.device)
             return
         dtype = torch.int8 if self.quantized else self.dtype
         page = [self._allocate(name, shape, dtype) for name in ("key", "value")]
