@@ -48,14 +48,18 @@ def _fill_misses(
         tl.store(VALUES + dst, tl.load(host_v + src, cols < WIDTH, 0), cols < WIDTH)
 
 
-@triton.jit
+# Tail length, tile count and the tail buffer strides change from token to token. As constexpr they made Triton
+# compile a new kernel for every decode step (300 ms/token at 1M), so they are plain runtime arguments.
+_RUNTIME = ["Q_B", "Q_H", "K_B", "K_G", "K_T", "V_B", "V_G", "V_T", "TAIL", "NP"]
+
+
+@triton.jit(do_not_specialize=_RUNTIME)
 def _decode_tiles(
     Q, K, V, SINK_K, SINK_V, SLOT_K, SLOT_V, SLOTS, PARTS, LSE,
-    Q_B: tl.constexpr, Q_H: tl.constexpr, K_B: tl.constexpr, K_G: tl.constexpr, K_T: tl.constexpr,
-    V_B: tl.constexpr, V_G: tl.constexpr, V_T: tl.constexpr,
+    Q_B, Q_H, K_B, K_G, K_T, V_B, V_G, V_T,
     H: tl.constexpr, G: tl.constexpr, DIM: tl.constexpr, DD: tl.constexpr, BT: tl.constexpr,
-    CHUNK: tl.constexpr, COUNT: tl.constexpr, CAP: tl.constexpr, SINK: tl.constexpr, TAIL: tl.constexpr,
-    SN: tl.constexpr, MN: tl.constexpr, NP: tl.constexpr, SCALE: tl.constexpr,
+    CHUNK: tl.constexpr, COUNT: tl.constexpr, CAP: tl.constexpr, SINK: tl.constexpr, TAIL,
+    SN: tl.constexpr, MN: tl.constexpr, NP, SCALE: tl.constexpr,
 ):
     tile, query_row = tl.program_id(0), tl.program_id(1)
     batch, head = query_row // H, query_row % H
@@ -95,8 +99,8 @@ def _decode_tiles(
     tl.store(LSE + part, peak + tl.log(normalizer))
 
 
-@triton.jit
-def _decode_merge(PARTS, LSE, OUTPUT, NP: tl.constexpr, DIM: tl.constexpr, PN: tl.constexpr, DF: tl.constexpr):
+@triton.jit(do_not_specialize=["NP"])
+def _decode_merge(PARTS, LSE, OUTPUT, NP, DIM: tl.constexpr, PN: tl.constexpr, DF: tl.constexpr):
     feature, row = tl.program_id(0), tl.program_id(1)
     tile = tl.arange(0, PN)
     d = feature * DF + tl.arange(0, DF)
