@@ -269,3 +269,29 @@ def test_low_bit_full_attention_stays_close(bits):
         out = model(ids[:, -1:], **cache_argument(model, cache)).logits[0, -1].log_softmax(-1)
     kl = float((reference.exp() * (reference - out)).sum())
     assert kl < {8: 1e-4, 4: 1e-2, 2: 5e-2}[bits]
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_packed_quest_bounds_contain_keys(bits):
+    from engram.kv_chunks import pack_bounds, unpack_bounds
+    torch.manual_seed(bits)
+    keys = torch.randn(1, 2, 7, 32, 64) * torch.linspace(0.1, 20, 64)
+    lo, hi = keys.amin(3), keys.amax(3)
+    plo, phi = unpack_bounds(*pack_bounds(lo, hi, bits), bits)
+    assert torch.all(plo <= lo + 1e-5) and torch.all(phi >= hi - 1e-5)
+    width = (hi - lo).mean()
+    assert ((phi - plo).mean() - width) / width < {8: 0.05, 4: 1.0}[bits]
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_packed_summaries_select_like_full_precision(bits):
+    model = _model()
+    model.set_attn_implementation("sdpa")
+    ids = torch.randint(0, 128, (1, 400))
+    with torch.inference_mode():
+        out = {}
+        for sb in (0, bits):
+            cache = OffloadCache(model, chunk=16, window_chunks=2, sel_k=1000, summary_bits=sb)
+            prefill(model, ids[:, :-1], cache, step=200)
+            out[sb] = model(ids[:, -1:], **cache_argument(model, cache)).logits[0, -1]
+    torch.testing.assert_close(out[0], out[bits], atol=1e-4, rtol=1e-4)      # all chunks chosen either way

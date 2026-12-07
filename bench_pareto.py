@@ -16,11 +16,13 @@ from engram.kv_pages import page_bytes
 
 
 def parse(spec):
-    """full[:bN] | sel:kK[:bN][:ssd][:mapped]"""
+    """full[:bN] | sel:kK[:bN][:sN][:ssd][:mapped]  (sN — сводки Quest в N битах)"""
     parts = spec.split(":")
-    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False)
+    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0)
     for p in parts[1:]:
-        if p.startswith("b"):
+        if p.startswith("s") and p[1:].isdigit():
+            cfg["sbits"] = int(p[1:])
+        elif p.startswith("b"):
             cfg["kv_bits"] = int(p[1:])
         elif p.startswith("k"):
             cfg["sel_k"] = int(p[1:])
@@ -60,7 +62,7 @@ def run(m, ids, cont, spec, a, spill):
     cache = OffloadCache(
         m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"],
         capacity=ids.shape[1] + cont.shape[1], score="quest", sum_dtype=torch.bfloat16,
-        gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"],
+        gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"], summary_bits=c["sbits"],
         mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0)
     kw = cache_argument(m, cache)
     t0 = time.perf_counter()
@@ -124,7 +126,8 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
         cache = OffloadCache(
             m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"], capacity=a0 + 64,
             score="quest", sum_dtype=torch.bfloat16, gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0,
-            kv_bits=c["kv_bits"], mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0)
+            kv_bits=c["kv_bits"], summary_bits=c["sbits"], mapped_decode=c["mapped"],
+            spill_directory=spill if c["ssd"] else None, ram_pages=0)
         kw = cache_argument(m, cache)
         nxt = prefill(m, torch.tensor(seq[:a0], device="cuda")[None], cache, step=a.step).argmax(-1, keepdim=True)
         out = []

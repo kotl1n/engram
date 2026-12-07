@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 from transformers.cache_utils import Cache, DynamicLayer
 
-from engram.kv_chunks import pool_reps, quest_scores
+from engram.kv_chunks import pack_bounds, pool_reps, quest_scores, unpack_bounds
 from engram.kv_pages import KVPages, SlotCache
 
 
@@ -31,6 +31,7 @@ class Options:
     prefill_block: int = 0
     page_chunks: int = 2048
     kv_int8: bool = False
+    summary_bits: int = 0                                                       # 0 = sum_dtype; 8 or 4 = packed Quest bounds
     kv_bits: int = 0                                                            # 0 native, 8, 4 (Q4_1-like), 2 (KIVI-like)
     summary_group: int = 0
     summary_top_groups: int = 8
@@ -51,6 +52,8 @@ class Options:
             raise ValueError("pool scoring requires representatives")
         if self.summary_group and self.score != "quest":
             raise ValueError("hierarchical selection requires Quest summaries")
+        if self.summary_bits not in (0, 4, 8) or (self.summary_bits and (self.score != "quest" or self.summary_group)):
+            raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
         if self.mapped_decode and (self.kv_int8 or self.kv_bits or self.spill_directory or self.summary_group or not self.gpu_slots
@@ -218,6 +221,8 @@ class OffloadLayer(DynamicLayer):
     def _summarize(self, key):
         dtype = self.cfg.sum_dtype
         if self.cfg.score == "quest":
+            if self.cfg.summary_bits:
+                return pack_bounds(key.amin(3), key.amax(3), self.cfg.summary_bits)
             return key.amin(3).to(dtype), key.amax(3).to(dtype)
         if self.cfg.score == "mean":
             return (key.float().mean(3).to(dtype),)
@@ -290,6 +295,8 @@ class OffloadLayer(DynamicLayer):
         groups = self._key.shape[1]
         q = query.unflatten(1, (groups, -1))
         if self.cfg.score == "quest":
+            if self.cfg.summary_bits:
+                parts = unpack_bounds(*parts, self.cfg.summary_bits)
             return quest_scores(q, *parts).sum(2)
         q = q.to(parts[0].dtype)
         if self.cfg.score == "mean":
