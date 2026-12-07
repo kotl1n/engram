@@ -16,12 +16,15 @@ from engram.kv_pages import page_bytes
 
 
 def parse(spec):
-    """full[:bN] | sel:kK[:bN][:sN][:pool][:ssd][:mapped]  (sN — сводки Quest в N битах)"""
+    """full[:bN] | sel:kK[:bN][:sN][:pN][:pool][:ssd][:mapped]  (sN — сводки в N битах, pN — разреженный префилл блоками по N)"""
     parts = spec.split(":")
-    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0, pool=False)
+    cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0, pool=False,
+               pblock=0)
     for p in parts[1:]:
         if p.startswith("s") and p[1:].isdigit():
             cfg["sbits"] = int(p[1:])
+        elif p.startswith("p") and p[1:].isdigit():
+            cfg["pblock"] = int(p[1:])
         elif p.startswith("b"):
             cfg["kv_bits"] = int(p[1:])
         elif p.startswith("k"):
@@ -64,7 +67,8 @@ def run(m, ids, cont, spec, a, spill):
         capacity=ids.shape[1] + cont.shape[1], score="pool" if c["pool"] else "quest",
         pool=a.pool if c["pool"] else None, sum_dtype=torch.bfloat16,
         gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"], summary_bits=c["sbits"],
-        mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0)
+        mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0,
+        prefill_block=c["pblock"])
     kw = cache_argument(m, cache)
     t0 = time.perf_counter()
     last = prefill(m, ids, cache, step=a.step)
@@ -129,7 +133,7 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
             score="pool" if c["pool"] else "quest", pool=a.pool if c["pool"] else None,
             sum_dtype=torch.bfloat16, gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0,
             kv_bits=c["kv_bits"], summary_bits=c["sbits"], mapped_decode=c["mapped"],
-            spill_directory=spill if c["ssd"] else None, ram_pages=0)
+            spill_directory=spill if c["ssd"] else None, ram_pages=0, prefill_block=c["pblock"])
         kw = cache_argument(m, cache)
         nxt = prefill(m, torch.tensor(seq[:a0], device="cuda")[None], cache, step=a.step).argmax(-1, keepdim=True)
         out = []
