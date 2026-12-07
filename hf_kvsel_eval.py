@@ -68,6 +68,7 @@ def main():
     from tokenizers import Tokenizer
     path = a.model if os.path.isdir(a.model) else snapshot_download(a.model)
     tok = Tokenizer.from_file(os.path.join(path, "tokenizer.json"))
+    torch.backends.cuda.enable_math_sdp(False)                                  # GQA would otherwise hit the math backend
     m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
     data = haystack(tok, 3_000_000, os.path.dirname(os.path.abspath(a.out or ".")))
     if a.simple:

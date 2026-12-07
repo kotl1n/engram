@@ -28,6 +28,9 @@ def load(name, ctx):
         else:
             cfg.rope_scaling = rp
         cfg.max_position_embeddings = ctx
+    # With GQA, PyTorch's default SDPA dispatch can pick the math backend, which materializes the full attention
+    # matrix (>93 GiB for a 64k prefill on Qwen3-4B). Flash/memory-efficient kernels need 12 GiB there.
+    torch.backends.cuda.enable_math_sdp(False)
     return AutoModelForCausalLM.from_pretrained(name, config=cfg, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
 
 

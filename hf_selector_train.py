@@ -83,7 +83,8 @@ def main():
     from huggingface_hub import snapshot_download
     from transformers import AutoModelForCausalLM, AttentionInterface
     path = a.model if os.path.isdir(a.model) else snapshot_download(a.model)
-    m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, attn_implementation="sdpa").cuda().eval()
+    from bench_offload import load                                              # YaRN beyond the native length, no math SDPA
+    m = load(path, a.ctx)
     for p_ in m.parameters():
         p_.requires_grad_(False)
     AttentionInterface.register(NAME, collect_attention)
