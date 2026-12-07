@@ -50,3 +50,19 @@ def unpack_bounds(lc, hc, base, step, bits):
     for c in (lc, hc):
         out.append((c.float().unflatten(-1, (-1, group)) * step[..., None] + base[..., None]).flatten(-2))
     return out
+
+
+def quest_scores_packed(query, lc, hc, base, step, bits):
+    """`quest_scores` straight from packed bounds, without materializing float bounds.
+
+    Per group of channels: sum_d q+ hi + q- lo = base * sum_d q + step * sum_d (q+ hc + q- lc), so the codes enter
+    one small matmul per group. query [B, G, R, T, D]."""
+    if bits == 4:
+        lc, hc = (torch.stack([c & 15, c >> 4], -1).flatten(-2) for c in (lc, hc))
+    k = base.shape[-1]
+    dtype = torch.bfloat16 if query.is_cuda else torch.float32                  # codes <= 255 are exact in bf16
+    q = query.float().unflatten(-1, (k, -1))                                    # [B, G, R, T, K, Gs]
+    hi = torch.einsum("bgrtkd,bgnkd->bgrtnk", q.clamp_min(0).to(dtype), hc.unflatten(-1, (k, -1)).to(dtype))
+    lo = torch.einsum("bgrtkd,bgnkd->bgrtnk", q.clamp_max(0).to(dtype), lc.unflatten(-1, (k, -1)).to(dtype))
+    codes = (hi.float() + lo.float()) * step[:, :, None, None]
+    return (codes + q.sum(-1)[..., None, :] * base[:, :, None, None]).sum(-1)

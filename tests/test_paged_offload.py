@@ -295,3 +295,14 @@ def test_packed_summaries_select_like_full_precision(bits):
             prefill(model, ids[:, :-1], cache, step=200)
             out[sb] = model(ids[:, -1:], **cache_argument(model, cache)).logits[0, -1]
     torch.testing.assert_close(out[0], out[bits], atol=1e-4, rtol=1e-4)      # all chunks chosen either way
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+def test_packed_scores_equal_unpacked(bits):
+    from engram.kv_chunks import pack_bounds, quest_scores, quest_scores_packed, unpack_bounds
+    torch.manual_seed(bits)
+    keys = torch.randn(1, 2, 9, 32, 64)
+    packed = pack_bounds(keys.amin(3), keys.amax(3), bits)
+    q = torch.randn(1, 2, 3, 2, 64)
+    torch.testing.assert_close(quest_scores_packed(q, *packed, bits),
+                               quest_scores(q, *unpack_bounds(*packed, bits)), atol=1e-3, rtol=1e-4)

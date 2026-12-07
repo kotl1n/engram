@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 from transformers.cache_utils import Cache, DynamicLayer
 
-from engram.kv_chunks import pack_bounds, pool_reps, quest_scores, unpack_bounds
+from engram.kv_chunks import pack_bounds, pool_reps, quest_scores, quest_scores_packed, unpack_bounds
 from engram.kv_pages import KVPages, SlotCache
 
 
@@ -296,7 +296,7 @@ class OffloadLayer(DynamicLayer):
         q = query.unflatten(1, (groups, -1))
         if self.cfg.score == "quest":
             if self.cfg.summary_bits:
-                parts = unpack_bounds(*parts, self.cfg.summary_bits)
+                return quest_scores_packed(q, *parts, self.cfg.summary_bits).sum(2)
             return quest_scores(q, *parts).sum(2)
         q = q.to(parts[0].dtype)
         if self.cfg.score == "mean":
