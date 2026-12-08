@@ -104,8 +104,9 @@ def dense_reference(m, seq, t):
     reset(m)
     torch.cuda.empty_cache()
     lg = m(seq, use_cache=False, logits_to_keep=t + 1).logits[0].float()
-    c = m.config
-    kv = c.num_hidden_layers * c.num_key_value_heads * getattr(c, "head_dim", c.hidden_size // c.num_attention_heads) * 2 * 2
+    c = m.config.get_text_config()
+    attn = sum(t in ("full_attention", "indexed_attention") for t in getattr(c, "layer_types", None) or ["full_attention"] * c.num_hidden_layers)
+    kv = attn * c.num_key_value_heads * (getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads) * 2 * 2
     return lg, dict(gpu_bytes_per_token=float(kv), ram_bytes_per_token=0.0, disk_bytes_per_token=0.0)
 
 
