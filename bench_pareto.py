@@ -171,7 +171,9 @@ def main():
     import ruler_eval
     from hf_kvsel_eval import haystack
     m = load(a.model, max(a.ctx))
-    tok = Tokenizer.from_file(os.path.join(snapshot_download(a.model), "tokenizer.json"))
+    root = snapshot_download(a.model)
+    tf = os.path.join(root, "tokenizer.json")
+    tok = Tokenizer.from_file(tf if os.path.exists(tf) else os.path.join(root, "tokenizer-compat", "tokenizer.json"))
     data = haystack(tok, max(6_000_000, 2 * max(a.ctx) * a.docs), a.hay_dir, split="validation")
     spill = tempfile.mkdtemp(dir=a.spill_dir)
     for ctx in a.ctx:
