@@ -20,6 +20,50 @@ Project page: **[lindot.xyz](https://lindot.xyz)**
 
 ![Long context](docs/long_context_en.svg)
 
+## Long context for stock Hugging Face models (no training)
+
+`engram/hf_offload.py` is a drop-in KV cache for Hugging Face Transformers models. It keeps a short
+window on the GPU, moves older keys/values to paged host RAM (optionally 4-bit), and on each decoding
+step reads back only the chunks that matter. It works with full-attention models (Qwen3 tested) and
+hybrids: Qwen3.5 (Gated DeltaNet + attention) and Qwen4 (DeltaNet + its own token indexer, whose
+selection is used as is). Measured on one RTX PRO 6000 (95 GB), PG19, KL to an exact reference:
+
+| model, context | KV memory per token (GPU + RAM) | full bf16 KV | KL | passkey | decode |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B, 128k | 2.4 KB + 6.4 KB | 20 KB | 0.026 | 4/4 | 71 ms/token (exact: 85) |
+| Qwen4-35B-A3B, 1M | 0.8 KB + 6.4 KB | 20 KB (does not fit next to the weights) | 0.014 | 2/2 | 69 ms/token |
+| Qwen3.5-2B, 128k | ≤ 2.7 KB + 3.8 KB | 12 KB | 0.012 | 6/6 | 28 ms/token |
+
+Small samples (2 texts, 2–8 passkeys). The Qwen3.5 GPU figure still includes ~1 KB/token of benchmark logits
+(measured before that was excluded). Details and caveats: `RESULTS.md`, sections 12–15.
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+from engram.hf_offload import OffloadCache, cache_argument, prefill
+
+name = "Qwen/Qwen3.5-2B"
+model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).cuda().eval()
+tok = AutoTokenizer.from_pretrained(name)
+ids = tok(long_text, return_tensors="pt").input_ids.cuda()
+
+cache = OffloadCache(model, mode="sparse", sel_k=256, gpu_slots=512, kv_bits=4, mapped_decode=True,
+                     dense_tail_layers=1, capacity=ids.shape[1] + 512)
+with torch.inference_mode():
+    next_id = prefill(model, ids, cache).argmax(-1, keepdim=True)   # exact attention, streamed in steps
+    out = []
+    for _ in range(256):
+        out.append(int(next_id))
+        logits = model(next_id, **cache_argument(model, cache), use_cache=True, logits_to_keep=1).logits
+        next_id = logits[:, -1].argmax(-1, keepdim=True)
+print(tok.decode(out))
+```
+
+Main options: `sel_k` chunks of 32 tokens read per step, `kv_bits` (0/2/4/8) for the RAM pages,
+`gpu_slots` GPU cache of recently read chunks, `mapped_decode` reads 4-bit chunks straight from pinned
+RAM with a Triton kernel, `dense_tail_layers` lets the last attention layers read everything,
+`spill_directory` moves pages to disk. Benchmarks: `bench_pareto.py`.
+
 ## Highlights
 
 All measurements were taken on a single NVIDIA L4 (22 GiB). The model is
