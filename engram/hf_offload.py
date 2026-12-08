@@ -611,7 +611,9 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         if decode:
             chunks = torch.unique(positions // c)
             rows = b * g
-            if self.slots is not None and chunks.numel() <= self.slots.keys.shape[1]:
+            if self.store.mapped:
+                k, v = self._mapped_read(chunks, rows)
+            elif self.slots is not None and chunks.numel() <= self.slots.keys.shape[1]:
                 k, v = self.slots.read(self.store, chunks.expand(rows, -1))
             else:
                 ids = chunks.cpu()
@@ -624,6 +626,36 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         k = torch.cat([keys.reshape(b, g, -1, d) for _, keys, _ in blocks], -2)
         v = torch.cat([values.reshape(b, g, -1, d) for _, _, values in blocks], -2)
         return k, v, lambda p: p
+
+    def _mapped_read(self, chunks, rows):
+        """Gather chunks from mapped RAM pages with one kernel that unpacks on the GPU. The count is padded to a power
+        of two (repeating the first chunk) so the kernel compiles for a few shapes only."""
+        import math
+        import triton
+        from engram.mapped_decode import _fill_misses, _fill_misses_q4
+
+        n = chunks.numel()
+        count = max(64, triton.next_power_of_2(n))
+        padded = torch.cat((chunks, chunks[:1].expand(count - n))).expand(rows, -1).contiguous()
+        if self.slots is not None and count <= self.slots.keys.shape[1]:
+            dst, miss = self.slots.plan(padded, self.store.length)
+            keys, values = self.slots.keys, self.slots.values
+        else:                                                     # stream every chunk into scratch buffers
+            dst = torch.arange(count, device=chunks.device).expand(rows, -1).contiguous()
+            miss = torch.ones_like(dst, dtype=torch.bool)
+            keys = self._key.new_empty(rows, count, self.cfg.chunk, self.store.dim)
+            values = torch.empty_like(keys)
+        store, width = self.store, self.store.chunk * self.store.dim
+        if store.bits == 4:
+            _fill_misses_q4[(count, rows)](store.device_addresses, padded, dst, miss, keys, values, count,
+                                           keys.shape[1], store.page_chunks, store.chunk, store.dim,
+                                           math.gcd(32, store.dim), triton.next_power_of_2(width))
+        else:
+            _fill_misses[(count, rows)](store.device_addresses, padded, dst, miss, keys, values, count,
+                                        keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2)
+        store.record_mapped_read()
+        row = torch.arange(rows, device=chunks.device)[:, None]
+        return keys[row, dst[:, :n]], values[row, dst[:, :n]]
 
     def _indexed(self, q, k, v, scale, indices, block=512):
         """Softmax over exactly the selected tokens of each query. `indices` holds absolute positions, -1 unused."""

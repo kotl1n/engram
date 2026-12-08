@@ -42,3 +42,25 @@ def test_indexed_offload_matches_dynamic_cache(slots, bits):
         assert cache.layers[1].prefix_length > 200                # most of the context really sits in the archive
     tol = 2e-4 if not bits else 0.15
     torch.testing.assert_close(torch.cat(got), torch.cat(ref), atol=tol, rtol=tol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="mapped pages need CUDA")
+@pytest.mark.parametrize("slots", [0, 64])
+@pytest.mark.parametrize("bits", [0, 4])
+def test_indexed_mapped_decode_matches_dynamic_cache(slots, bits):
+    model = _qwen4().cuda()
+    ids = torch.randint(0, 128, (1, 330), device="cuda")
+    with torch.no_grad():
+        ref_cache = DynamicCache(config=model.config)
+        ref = [model(ids[:, :300], past_key_values=ref_cache, use_cache=True).logits[:, -1]]
+        for i in range(300, 330):
+            ref.append(model(ids[:, i:i + 1], past_key_values=ref_cache, use_cache=True).logits[:, -1])
+        cache = OffloadCache(model, chunk=8, window_chunks=2, mode="sparse", sel_k=4, gpu_slots=slots or 4,                 # 4 slots < 64: chunks stream each step
+                            
+                             kv_bits=bits, mapped_decode=True, capacity=340)
+        got = [prefill(model, ids[:, :300], cache, step=96)]
+        for i in range(300, 330):
+            got.append(model(ids[:, i:i + 1], **cache_argument(model, cache), use_cache=True).logits[:, -1])
+        assert cache.layers[1].store.mapped
+    tol = 2e-4 if not bits else 0.15
+    torch.testing.assert_close(torch.cat(got), torch.cat(ref), atol=tol, rtol=tol)
