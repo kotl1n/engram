@@ -585,6 +585,77 @@ class OffloadCache(Cache):
         super().__init__(layers=_layers(cfg, config))
 
 
+try:                                                              # Transformers with indexed attention (Qwen4)
+    from transformers.cache_utils import DynamicCompressedLayer as _Compressed
+except ImportError:
+    _Compressed = DynamicLayer
+
+
+class IndexedOffloadLayer(OffloadLayer, _Compressed):
+    """Offload for attention whose model picks keys itself (Qwen4 QSA): the native indexer keeps its compressed keys
+    on the GPU (DynamicCompressedLayer streams), and attention reads exactly the tokens it selects, from GPU slots
+    or from the RAM pages."""
+
+    def _append_summaries(self, key):
+        return                                                    # the native indexer replaces chunk summaries
+
+    def _init_buffers(self, key, value):
+        super()._init_buffers(key, value)
+        if self.slots is None and self.cfg.gpu_slots:
+            self.slots = SlotCache(key, self.cfg.gpu_slots, self.cfg.chunk, "cpu")
+
+    def _table(self, positions, decode):
+        """Archived keys and values that cover `positions`, and where each archived position lands in them."""
+        b, g = self._key.shape[:2]
+        c, d = self.cfg.chunk, self._key.shape[-1]
+        if decode:
+            chunks = torch.unique(positions // c)
+            rows = b * g
+            if self.slots is not None and chunks.numel() <= self.slots.keys.shape[1]:
+                k, v = self.slots.read(self.store, chunks.expand(rows, -1))
+            else:
+                ids = chunks.cpu()
+                k, v = self.store.read(torch.arange(rows).repeat_interleave(ids.numel()), ids.repeat(rows))
+            lut = torch.full((self.store.length,), -1, dtype=torch.long, device=positions.device)
+            lut[chunks] = torch.arange(chunks.numel(), device=positions.device)
+            shape = (b, g, -1, d)
+            return k.reshape(shape), v.reshape(shape), lambda p: lut[p // c] * c + p % c
+        blocks = list(self.store.blocks())
+        k = torch.cat([keys.reshape(b, g, -1, d) for _, keys, _ in blocks], -2)
+        v = torch.cat([values.reshape(b, g, -1, d) for _, _, values in blocks], -2)
+        return k, v, lambda p: p
+
+    def _indexed(self, q, k, v, scale, indices, block=512):
+        """Softmax over exactly the selected tokens of each query. `indices` holds absolute positions, -1 unused."""
+        b, h, t, d = q.shape
+        g = k.shape[1]
+        prefix = self.prefix_length
+        idx = indices.long().reshape(b, t, -1)
+        valid = idx >= 0
+        pos = idx.clamp_min(0)
+        archived = valid & (pos < prefix)
+        if archived.any():
+            ak, av, place = self._table(pos[archived], decode=t == 1 and not self.prefilling)
+            table_k, table_v = torch.cat((ak.to(k.dtype), k), -2), torch.cat((av.to(v.dtype), v), -2)
+            local = torch.where(archived, place(torch.where(archived, pos, 0)), pos - prefix + ak.shape[-2])
+        else:
+            table_k, table_v, local = k, v, pos - prefix
+        local = local.masked_fill(~valid, 0)
+        qg = q.view(b, g, h // g, t, d)
+        out = q.new_empty(b, g, h // g, t, d)
+        batch = torch.arange(b, device=q.device)[:, None, None]
+        for start in range(0, t, block):
+            stop = min(start + block, t)
+            sel = local[:, start:stop]
+            kb = table_k.transpose(1, 2)[batch, sel].permute(0, 3, 1, 2, 4)            # [b, g, queries, K, d]
+            vb = table_v.transpose(1, 2)[batch, sel].permute(0, 3, 1, 2, 4)
+            scores = torch.einsum("bgrtd,bgtkd->bgrtk", qg[..., start:stop, :], kb).float() * scale
+            scores = scores.masked_fill(~valid[:, None, None, start:stop], -torch.inf)
+            weights = scores.softmax(-1).nan_to_num(0).to(vb.dtype)
+            out[..., start:stop, :] = torch.einsum("bgrtk,bgtkd->bgrtd", weights, vb)
+        return out.reshape(b, h, t, d)
+
+
 def _layers(cfg, config):
     """Paged offload for full-attention layers; hybrid models keep the stock state for their linear-attention layers."""
     from transformers.cache_utils import LinearAttentionLayer
@@ -592,14 +663,15 @@ def _layers(cfg, config):
     import dataclasses
 
     kinds = getattr(config, "layer_types", None) or ["full_attention"] * config.num_hidden_layers
-    full = [i for i, kind in enumerate(kinds) if kind == "full_attention"]
+    full = [i for i, kind in enumerate(kinds) if kind == "full_attention"]          # indexed layers select natively
     if cfg.dense_tail_layers > len(full):
         raise ValueError("dense_tail_layers exceeds the number of full-attention layers")
     # Reading everything in a few late layers is cheap next to their share of quality, and those layers need no
     # summaries or slots.
     tail = set(full[len(full) - cfg.dense_tail_layers:]) if cfg.dense_tail_layers else set()
     dense = dataclasses.replace(cfg, mode="full", gpu_slots=0, prefill_block=0, mapped_decode=False)
-    return [OffloadLayer(dense if i in tail else cfg, i) if kind == "full_attention" else
+    return [IndexedOffloadLayer(cfg, i) if kind == "indexed_attention" else
+            OffloadLayer(dense if i in tail else cfg, i) if kind == "full_attention" else
             LinearAttentionLayer(number_of_states=getattr(config, "number_of_conv_states", 1))
             for i, kind in enumerate(kinds)]
 
@@ -609,12 +681,32 @@ def _register(model):
     from transformers.masking_utils import AttentionMaskInterface
 
     cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
-    if any(kind not in ("full_attention", "linear_attention") for kind in (getattr(cfg, "layer_types", None) or ())):
-        raise ValueError("paged offload supports full-attention layers, optionally mixed with linear attention")
+    if any(kind not in ("full_attention", "linear_attention", "indexed_attention")
+           for kind in (getattr(cfg, "layer_types", None) or ())):
+        raise ValueError("paged offload supports full or indexed attention layers, optionally mixed with linear attention")
+    _skip_topk_masks(model)
     AttentionInterface.register(NAME, offload_attention)
     AttentionMaskInterface.register(NAME, _offload_mask)
     model.set_attn_implementation(NAME)
     return cfg
+
+
+def _skip_topk_masks(model):
+    """Models with a native token indexer (Qwen4 QSA) turn its selection into a dense [queries, keys] mask before
+    attention. Offload attends from the indices themselves, so skip the mask: at 1M keys it would not fit."""
+    import sys
+
+    for module in model.modules():
+        source = sys.modules.get(type(module).__module__)
+        build = getattr(source, "build_attention_mask_from_topk", None)
+        if build is None or getattr(build, "_engram", False):
+            continue
+
+        def skip(config, *args, _build=build, **kwargs):
+            return None if config._attn_implementation == NAME else _build(config, *args, **kwargs)
+
+        skip._engram = True
+        source.build_attention_mask_from_topk = skip
 
 
 def _offload_mask(*args, **kwargs):
@@ -641,6 +733,8 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
         )
     elif dropout:
         raise ValueError("paged offload is an inference cache")
+    elif isinstance(layer, IndexedOffloadLayer) and kwargs.get("indices") is not None:
+        result = layer._indexed(query, key, value, scale, kwargs["indices"])
     elif attention_mask is not None or layer.cfg.mode == "full":
         result = layer._dense(query, key, value, scale, attention_mask)
     elif t == 1 and not (layer.prefilling or kwargs.get("engram_prefill", False)):
