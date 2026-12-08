@@ -378,6 +378,17 @@ class OffloadLayer(DynamicLayer):
         k, v = self.store.read(rows, ids.reshape(-1).cpu())
         return k.reshape(b, g, -1, k.shape[-1]), v.reshape(b, g, -1, v.shape[-1])
 
+    def _exact_sink(self, offset, keys, values):
+        """The sink also stays in full precision outside the archive: use it in place of its lossy copy."""
+        n = self.sink_key.shape[-2] - offset
+        if not self.store.bits or n <= 0:
+            return keys, values
+        n = min(n, keys.shape[-2])
+        keys, values = keys.clone(), values.clone()
+        keys[..., :n, :] = self.sink_key[..., offset:offset + n, :].to(keys.dtype)
+        values[..., :n, :] = self.sink_value[..., offset:offset + n, :].to(values.dtype)
+        return keys, values
+
     def _dense(self, q, k, v, scale, mask):
         b, h, t, d = q.shape
         g = k.shape[1]
@@ -402,8 +413,8 @@ class OffloadLayer(DynamicLayer):
             for offset, keys, values in self.store.blocks():
                 end = offset + keys.shape[1]
                 local_mask = None if mask is None else mask[..., start:stop, offset:end]
-                merged = _merge(merged, _part(qq, keys.reshape(b, g, -1, d), values.reshape(b, g, -1, d),
-                                             scale, mask=local_mask))
+                keys, values = self._exact_sink(offset, keys.reshape(b, g, -1, d), values.reshape(b, g, -1, d))
+                merged = _merge(merged, _part(qq, keys, values, scale, mask=local_mask))
             if mask is None:
                 merged = _merge(merged, _part(qq, k[..., :z, :], v[..., :z, :], scale, causal=True))
             else:
@@ -620,11 +631,14 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
                 k, v = self.store.read(torch.arange(rows).repeat_interleave(ids.numel()), ids.repeat(rows))
             lut = torch.full((self.store.length,), -1, dtype=torch.long, device=positions.device)
             lut[chunks] = torch.arange(chunks.numel(), device=positions.device)
-            shape = (b, g, -1, d)
-            return k.reshape(shape), v.reshape(shape), lambda p: lut[p // c] * c + p % c
-        blocks = list(self.store.blocks())
-        k = torch.cat([keys.reshape(b, g, -1, d) for _, keys, _ in blocks], -2)
-        v = torch.cat([values.reshape(b, g, -1, d) for _, _, values in blocks], -2)
+            k, v = k.reshape(b, g, -1, d), v.reshape(b, g, -1, d)
+            if int(chunks[0]) == 0:                               # chunks are sorted: the sink chunk leads the table
+                k, v = self._exact_sink(0, k, v)
+            return k, v, lambda p: lut[p // c] * c + p % c
+        blocks = [self._exact_sink(o, keys.reshape(b, g, -1, d), values.reshape(b, g, -1, d))
+                  for o, keys, values in self.store.blocks()]
+        k = torch.cat([keys for keys, _ in blocks], -2)
+        v = torch.cat([values for _, values in blocks], -2)
         return k, v, lambda p: p
 
     def _mapped_read(self, chunks, rows, use_slots=True):
