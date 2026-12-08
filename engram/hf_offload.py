@@ -36,6 +36,7 @@ class Options:
     kv_int8: bool = False
     summary_bits: int = 0                                                       # 0 = sum_dtype; 8 or 4 = packed Quest bounds
     kv_bits: int = 0                                                            # 0 native, 8, 4 (Q4_1-like), 2 (KIVI-like)
+    value_bits: int = 0                                                         # 0: same as kv_bits; else 2 or 4 (K4/V2)
     summary_group: int = 0
     summary_top_groups: int = 8
     spill_directory: str | None = None
@@ -160,7 +161,7 @@ class OffloadLayer(DynamicLayer):
         page = math.ceil(max(1, hint) / math.ceil(max(1, hint) / cfg.page_chunks))
         self.summary_group = max(1, math.isqrt(hint)) if cfg.summary_group == -1 else cfg.summary_group
         self.store = KVPages(key, page, cfg.chunk, cfg.kv_bits or (8 if cfg.kv_int8 else 0), cfg.spill_directory, cfg.ram_pages,
-                             mapped=cfg.mapped_decode)
+                             mapped=cfg.mapped_decode, value_bits=cfg.value_bits)
         self.summaries = SummaryBuffer(hint)
         self.coarse = SummaryBuffer(math.ceil(hint / self.summary_group)) if self.summary_group else None
         self.sink_key, self.sink_value = self._key, self._value

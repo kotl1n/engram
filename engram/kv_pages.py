@@ -80,7 +80,8 @@ def _to_device(src, device):
 
 
 class KVPages:
-    def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False):
+    def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False,
+                 value_bits=0):
         self.page_chunks = page_chunks
         self.rows = keys.shape[0] * keys.shape[1]
         self.chunk, self.dim = chunk, keys.shape[-1]
@@ -88,6 +89,12 @@ class KVPages:
         self.bits = 8 if quantized is True else int(quantized or 0)                # 0 native, 8 int8, 4 or 2 low-bit
         if self.bits not in (0, 2, 4, 8):
             raise ValueError("kv bits must be 0, 2, 4 or 8")
+        # Values usually tolerate fewer bits than keys (whose outliers sit in fixed channels): e.g. K4/V2.
+        self.value_bits = value_bits or self.bits
+        if self.value_bits != self.bits and (self.bits not in (2, 4) or self.value_bits not in (2, 4)):
+            raise ValueError("separate value bits need 2- or 4-bit pages")
+        if mapped and self.value_bits != self.bits:
+            raise ValueError("mapped pages need the same bits for keys and values")
         if mapped and self.bits not in (0, 4):
             raise ValueError("mapped pages support native or 4-bit KV")
         if self.bits in (2, 4) and (_group(self.dim) * self.bits % 8 or chunk * self.bits % 8):
@@ -101,6 +108,10 @@ class KVPages:
         self.length = 0
         self.ram_pages = ram_pages
         self.directory = None if spill_directory is None else tempfile.TemporaryDirectory(dir=spill_directory)
+
+    def bits_of(self, i):
+        """Bits of the keys (i = 0) or the values (i = 1)."""
+        return self.value_bits if i else self.bits
 
     def record_mapped_read(self):
         stream = torch.cuda.current_stream(self.device)
@@ -128,8 +139,8 @@ class KVPages:
         shape = (self.rows, self.page_chunks, self.chunk, self.dim)
         if self.bits in (2, 4):
             rows, p = shape[:2]
-            nb = self.chunk * self.dim * self.bits // 8
-            page = [self._allocate(name, (rows, p, nb), torch.uint8) for name in ("key", "value")]
+            page = [self._allocate(name, (rows, p, self.chunk * self.dim * bits // 8), torch.uint8)
+                    for name, bits in (("key", self.bits), ("value", self.value_bits))]
             groups = {"key": self.dim, "value": self.chunk * self.dim // _group(self.dim)}
             for part in ("scale", "min"):
                 page.extend(self._allocate(f"{name}-{part}", (rows, p, groups[name]), torch.float16)
@@ -167,7 +178,7 @@ class KVPages:
             for i, tensor in enumerate((key, value)):
                 data = tensor[:, source]
                 if self.bits in (2, 4):
-                    codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits, i == 0)
+                    codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits_of(i), i == 0)
                     page = self.pages[-1]
                     _copy_rows(page[i][:, target], codes.view(self.rows, count, -1))
                     _copy_rows(page[i + 2][:, target], scale.view(self.rows, count, -1))
@@ -197,7 +208,7 @@ class KVPages:
             for i, target in enumerate((keys, values)):
                 if self.bits in (2, 4):
                     target[positions] = unpack_chunks(page[i][row, offset], page[i + 2][row, offset],
-                                                      page[i + 4][row, offset], self.bits, i == 0,
+                                                      page[i + 4][row, offset], self.bits_of(i), i == 0,
                                                       self.chunk, self.dim, self.dtype)
                     continue
                 data = page[i][row, offset]
@@ -217,7 +228,7 @@ class KVPages:
                 if self.bits in (2, 4):
                     parts = [_to_device(page[j][:, start:stop], self.device) for j in (i, i + 2, i + 4)]
                     n = parts[0].shape[0] * parts[0].shape[1]
-                    data = unpack_chunks(*(t.reshape(n, -1) for t in parts), self.bits, i == 0, self.chunk,
+                    data = unpack_chunks(*(t.reshape(n, -1) for t in parts), self.bits_of(i), i == 0, self.chunk,
                                          self.dim, self.dtype).view(self.rows, -1, self.chunk, self.dim)
                     tensors.append(data.flatten(1, 2))
                     continue
