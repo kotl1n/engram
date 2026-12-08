@@ -64,3 +64,41 @@ def test_indexed_mapped_decode_matches_dynamic_cache(slots, bits):
         assert cache.layers[1].store.mapped
     tol = 2e-4 if not bits else 0.15
     torch.testing.assert_close(torch.cat(got), torch.cat(ref), atol=tol, rtol=tol)
+
+
+def test_blocked_indexer_matches_native_selection():
+    from engram.hf_offload import _block_indexers
+
+    model = _qwen4()
+    ids = torch.randint(0, 128, (1, 150))
+    picks = {}
+
+    def record(name):
+        def hook(module, args, kwargs, out):
+            picks.setdefault(name, []).append(out)
+        return hook
+
+    def run():
+        picks.clear()
+        hooks = [m.register_forward_hook(record(n), with_kwargs=True) for n, m in model.named_modules()
+                 if type(m).__name__.endswith("QSAIndexer")]
+        cache = DynamicCache(config=model.config)
+        with torch.no_grad():
+            logits = [model(ids[:, :70], past_key_values=cache, use_cache=True).logits,
+                      model(ids[:, 70:], past_key_values=cache, use_cache=True).logits]
+        for h in hooks:
+            h.remove()
+        return torch.cat(logits, 1), {k: [x.clone() for x in v] for k, v in picks.items()}
+
+    ref, ref_picks = run()
+    _block_indexers(model, score_bytes=1)                         # smallest blocks: one compression group each
+    got, got_picks = run()
+    # Blocks see the cache exactly as smaller prefill steps would. In this random tiny model a few queries have
+    # near-tied group scores, which flip with the matmul shape (native stepwise prefill flips them too).
+    same = total = 0
+    for name in ref_picks:
+        for a, b in zip(ref_picks[name], got_picks[name]):
+            rows = (a.sort(-1).values == b.sort(-1).values).all(-1)
+            same, total = same + int(rows.sum()), total + rows.numel()
+    assert same >= 0.9 * total
+    torch.testing.assert_close(got, ref, atol=0.05, rtol=0.05)

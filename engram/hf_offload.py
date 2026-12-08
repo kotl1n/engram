@@ -717,6 +717,7 @@ def _register(model):
            for kind in (getattr(cfg, "layer_types", None) or ())):
         raise ValueError("paged offload supports full or indexed attention layers, optionally mixed with linear attention")
     _skip_topk_masks(model)
+    _block_indexers(model)
     AttentionInterface.register(NAME, offload_attention)
     AttentionMaskInterface.register(NAME, _offload_mask)
     model.set_attn_implementation(NAME)
@@ -739,6 +740,36 @@ def _skip_topk_masks(model):
 
         skip._engram = True
         source.build_attention_mask_from_topk = skip
+
+
+def _block_indexers(model, score_bytes=2 << 30):
+    """Qwen4's indexer scores every query against every compressed key in fp32 ([queries, heads, groups]): a 8k-token
+    prefill step at 1M context would need 34 GB. Run it over query blocks instead, each block seeing the cache as a
+    smaller prefill step would; the selection is identical and the prefill step can stay large."""
+    for module in model.modules():
+        if not type(module).__name__.endswith("QSAIndexer") or getattr(module.forward, "_engram", False):
+            continue
+        native = module.forward
+
+        def forward(hidden_states, position_embeddings, attention_mask, cache=None, _native=native, _m=module,
+                    **kwargs):
+            t = hidden_states.shape[1]
+            groups = max(1, attention_mask.shape[-1] // _m.compress_ratio)
+            per_query = _m.index_n_heads * groups * 4 * 3                  # scores, relu and the head sum, fp32
+            block = max(_m.compress_ratio, score_bytes // per_query // _m.compress_ratio * _m.compress_ratio)
+            if t <= block or attention_mask.dim() != 2:
+                return _native(hidden_states, position_embeddings, attention_mask, cache, **kwargs)
+            cos, sin = position_embeddings
+            end = attention_mask.shape[-1] - t
+            out = []
+            for s0 in range(0, t, block):
+                s1 = min(s0 + block, t)
+                out.append(_native(hidden_states[:, s0:s1], (cos[:, s0:s1], sin[:, s0:s1]),
+                                   attention_mask[:, :end + s1], cache, **kwargs))
+            return torch.cat(out, -2)
+
+        forward._engram = True
+        module.forward = forward
 
 
 def _offload_mask(*args, **kwargs):
@@ -765,7 +796,9 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
         )
     elif dropout:
         raise ValueError("paged offload is an inference cache")
-    elif isinstance(layer, IndexedOffloadLayer) and kwargs.get("indices") is not None:
+    elif isinstance(layer, IndexedOffloadLayer):
+        if kwargs.get("indices") is None:          # never fall back to chunk selection with empty summaries
+            raise RuntimeError("indexed attention layer called without the model's token indices")
         result = layer._indexed(query, key, value, scale, kwargs["indices"])
     elif attention_mask is not None or layer.cfg.mode == "full":
         result = layer._dense(query, key, value, scale, attention_mask)

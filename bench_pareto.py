@@ -65,6 +65,7 @@ def run(m, ids, cont, spec, a, spill):
     reset(m)
     torch.cuda.empty_cache()
     base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
     cache = OffloadCache(
         m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"],
         capacity=ids.shape[1] + cont.shape[1], score="pool" if c["pool"] else "quest",
@@ -88,7 +89,9 @@ def run(m, ids, cont, spec, a, spill):
     ram, disk = storage(cache, n)
     res = dict(prefill_s=round(pre_s, 1),
                ms_per_token=round((time.perf_counter() - t1) / (cont.shape[1] - a.warm) * 1000, 1) if t1 else None,
-               gpu_bytes_per_token=round((torch.cuda.memory_allocated() - base) / n, 1),
+               # the teacher-forced logits are bench state, not cache: leave them out
+               gpu_bytes_per_token=round((torch.cuda.memory_allocated() - base - sum(x.nbytes for x in logits)) / n, 1),
+               peak_gpu_gib=round((torch.cuda.max_memory_allocated() - base) / 2**30, 2),
                ram_bytes_per_token=round(ram, 1), disk_bytes_per_token=round(disk, 1))
     rate = slot_miss_rate(cache)
     if rate is not None:
