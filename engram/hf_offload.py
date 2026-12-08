@@ -608,11 +608,11 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         """Archived keys and values that cover `positions`, and where each archived position lands in them."""
         b, g = self._key.shape[:2]
         c, d = self.cfg.chunk, self._key.shape[-1]
-        if decode:
+        if decode or self.store.mapped:
             chunks = torch.unique(positions // c)
             rows = b * g
-            if self.store.mapped:
-                k, v = self._mapped_read(chunks, rows)
+            if self.store.mapped:                                 # prefill too: only the chunks the indexer picked
+                k, v = self._mapped_read(chunks, rows, use_slots=decode)
             elif self.slots is not None and chunks.numel() <= self.slots.keys.shape[1]:
                 k, v = self.slots.read(self.store, chunks.expand(rows, -1))
             else:
@@ -627,7 +627,7 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         v = torch.cat([values.reshape(b, g, -1, d) for _, _, values in blocks], -2)
         return k, v, lambda p: p
 
-    def _mapped_read(self, chunks, rows):
+    def _mapped_read(self, chunks, rows, use_slots=True):
         """Gather chunks from mapped RAM pages with one kernel that unpacks on the GPU. The count is padded to a power
         of two (repeating the first chunk) so the kernel compiles for a few shapes only."""
         import math
@@ -637,7 +637,7 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         n = chunks.numel()
         count = max(64, triton.next_power_of_2(n))
         padded = torch.cat((chunks, chunks[:1].expand(count - n))).expand(rows, -1).contiguous()
-        if self.slots is not None and count <= self.slots.keys.shape[1]:
+        if use_slots and self.slots is not None and count <= self.slots.keys.shape[1]:
             dst, miss = self.slots.plan(padded, self.store.length)
             keys, values = self.slots.keys, self.slots.values
         else:                                                     # stream every chunk into scratch buffers
