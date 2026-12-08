@@ -210,7 +210,7 @@ def main():
         for spec in a.configs:
             rows = acc[spec]
             mean = {k: round(float(np.mean([r[k] for r in rows if r.get(k) is not None])), 5)
-                    for k in rows[0] if any(r.get(k) is not None for r in rows)}
+                    for k in (rows[0] if rows else ()) if any(r.get(k) is not None for r in rows)}
             pk = passkey(m, b, np.random.default_rng([a.seed, ctx, 2]), ctx, spec, a, spill, a.passkey) if a.passkey else None
             print(json.dumps(dict(kind="summary", ctx=ctx, cfg=spec, passkey=pk, **mean)), flush=True)
 
