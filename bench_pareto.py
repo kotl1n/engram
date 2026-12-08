@@ -186,9 +186,12 @@ def main():
         for d, s0 in enumerate(starts):
             seq = torch.tensor(data[s0:s0 + ctx + a.cont].astype(np.int64), device="cuda")[None]
             ids, cont = seq[:, :ctx], seq[:, ctx:]
+            ref = None
             try:
                 ref, ref_res = dense_reference(m, seq, cont.shape[1])
-            except torch.OutOfMemoryError:                                      # long context: exact streamed attention
+            except torch.OutOfMemoryError:
+                pass                                # leave the except block first: its traceback pins the failed tensors
+            if ref is None:                                                     # long context: exact streamed attention
                 torch.cuda.empty_cache()
                 ref, ref_res = run(m, ids, cont, "full:b16", a, spill)
             lr = ref.log_softmax(-1)
