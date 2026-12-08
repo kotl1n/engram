@@ -120,8 +120,10 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
             reset(m)
             from transformers import DynamicCache
             cache = DynamicCache(config=m.config)
-            nxt = m(torch.tensor(seq[:a0], device="cuda")[None], past_key_values=cache, use_cache=True,
-                    logits_to_keep=1).logits[:, -1].argmax(-1, keepdim=True)
+            prompt = torch.tensor(seq[:a0], device="cuda")[None]
+            for s0 in range(0, a0, a.step):                             # stepwise: Qwen4's indexer scores are O(step * T)
+                logits = m(prompt[:, s0:s0 + a.step], past_key_values=cache, use_cache=True, logits_to_keep=1).logits
+            nxt = logits[:, -1].argmax(-1, keepdim=True)
             out = []
             for _ in range(spans[-1][1]):
                 out.append(int(nxt))
