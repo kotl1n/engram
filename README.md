@@ -32,10 +32,9 @@ selection is used as is). Measured on one RTX PRO 6000 (95 GB), PG19, KL to an e
 |---|---|---|---|---|---|
 | Qwen4-35B-A3B, 128k | 2.4 KB + 6.4 KB | 20 KB | 0.026 | 4/4 | 71 ms/token (exact: 85) |
 | Qwen4-35B-A3B, 1M | 0.8 KB + 6.4 KB | 20 KB (does not fit next to the weights) | 0.014 | 2/2 | 69 ms/token |
-| Qwen3.5-2B, 128k | ≤ 2.7 KB + 3.8 KB | 12 KB | 0.012 | 6/6 | 28 ms/token |
+| Qwen3.5-2B, 128k | 1.9 KB + 3.8 KB | 12 KB | 0.012 | 6/6 | 26 ms/token |
 
-Small samples (2 texts, 2–8 passkeys). The Qwen3.5 GPU figure still includes ~1 KB/token of benchmark logits
-(measured before that was excluded). Details and caveats: `RESULTS.md`, sections 12–15.
+Small samples (2 texts, 2–8 passkeys); details and caveats in `RESULTS.md`, sections 12–15.
 
 ```python
 import torch
