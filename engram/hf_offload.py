@@ -156,7 +156,8 @@ class OffloadLayer(DynamicLayer):
         self._key = key.new_empty(*key.shape[:-2], 0, key.shape[-1])
         self._value = value.new_empty(*value.shape[:-2], 0, value.shape[-1])
         hint = math.ceil((cfg.capacity or key.shape[-2]) / cfg.chunk)
-        page = min(cfg.page_chunks, max(1, hint))
+        # Equal pages that just cover the hint: 70k tokens in two 64k-token pages would pin 1.9x the RAM it needs.
+        page = math.ceil(max(1, hint) / math.ceil(max(1, hint) / cfg.page_chunks))
         self.summary_group = max(1, math.isqrt(hint)) if cfg.summary_group == -1 else cfg.summary_group
         self.store = KVPages(key, page, cfg.chunk, cfg.kv_bits or (8 if cfg.kv_int8 else 0), cfg.spill_directory, cfg.ram_pages,
                              mapped=cfg.mapped_decode)
