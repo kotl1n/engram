@@ -168,7 +168,7 @@ def main():
     ap.add_argument("--passkey", type=int, default=10)
     ap.add_argument("--step", type=int, default=32768); ap.add_argument("--warm", type=int, default=16)
     ap.add_argument("--chunk", type=int, default=32); ap.add_argument("--window", type=int, default=32)
-    ap.add_argument("--slots_mult", type=int, default=2)
+    ap.add_argument("--slots_mult", type=int, default=1)
     ap.add_argument("--hay_dir", default="/root/w"); ap.add_argument("--spill_dir", default=None)
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
