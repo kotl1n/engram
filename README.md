@@ -46,7 +46,7 @@ model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).cuda().
 tok = AutoTokenizer.from_pretrained(name)
 ids = tok(long_text, return_tensors="pt").input_ids.cuda()
 
-cache = OffloadCache(model, mode="sparse", sel_k=2048, gpu_slots=0, kv_bits=4, summary_bits=8, mapped_decode=True,
+cache = OffloadCache(model, mode="sparse", sel_k=2048, gpu_slots=0, kv_bits=2, value_bits=4, summary_bits=8, mapped_decode=True,
                      dense_tail_layers=1, capacity=ids.shape[1] + 512)
 prefill(model, ids[:, :-1], cache)        # long prompt: exact attention, streamed in bounded steps
 out = model.generate(ids, **cache_argument(model, cache), max_new_tokens=256, do_sample=False)
@@ -54,14 +54,14 @@ print(tok.decode(out[0, ids.shape[1]:]))
 ```
 
 `engram.plan.plan(config, context, ram_gib)` picks these options for a model, context and RAM budget and
-estimates the archive size. KV memory at 1M tokens (4-bit pages; weights not included):
+estimates the archive size. KV memory at 1M tokens (Qwen3.5: 2-bit keys and 4-bit values; others 4-bit; weights not included):
 
 | model | stock bf16 KV | Engram archive (RAM) | default mode at 1M |
 |---|---|---|---|
-| Qwen3.5-2B | 12 GiB | 3.6 GiB | select 2048 chunks, streamed |
-| Qwen3.5-9B | 32 GiB | 9.5 GiB | select 2048 chunks, streamed |
-| Qwen3.5-27B | 64 GiB | 19 GiB | select 2048 chunks, streamed |
-| Qwen3.5-35B-A3B | 20 GiB | 5.9 GiB | select 2048 chunks, streamed |
+| Qwen3.5-2B | 12 GiB | 2.8 GiB | select 2048 chunks, streamed |
+| Qwen3.5-9B | 32 GiB | 7.5 GiB | select 2048 chunks, streamed |
+| Qwen3.5-27B | 64 GiB | 15 GiB | select 2048 chunks, streamed |
+| Qwen3.5-35B-A3B | 20 GiB | 4.7 GiB | select 2048 chunks, streamed |
 | Qwen4-35B-A3B | 20 GiB | 6.0 GiB | model's own indexer, streamed |
 | Qwen3-4B (all layers attend) | 144 GiB | 43 GiB (37 with 2-bit values) | select 1024 chunks; SSD below ~40 GiB RAM |
 
