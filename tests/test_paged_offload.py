@@ -211,6 +211,26 @@ def test_mapped_cuda_matches_portable_decode():
             torch.testing.assert_close(out, ref, atol=0.012, rtol=0.025)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and mapped pinned memory")
+@pytest.mark.parametrize("bits", [(4, 4), (4, 2), (2, 2)])
+def test_mapped_low_bit_matches_portable_decode(bits):
+    pytest.importorskip("triton")
+    torch.manual_seed(46)
+    model = _model().cuda().eval()                                       # fp32: both paths dequantize the same codes
+    ids = torch.randint(0, 128, (2, 320), device="cuda")
+    options = dict(chunk=16, window_chunks=2, sel_k=4, gpu_slots=6, page_chunks=4, kv_bits=bits[0],
+                   value_bits=bits[1])
+    with torch.inference_mode():
+        portable = OffloadCache(model, **options)
+        mapped = OffloadCache(model, **options, mapped_decode=True)
+        for cache in (portable, mapped):
+            prefill(model, ids[:, :303], cache, step=101)
+        for i in range(303, ids.shape[1]):
+            out, ref = (model(ids[:, i:i + 1], **cache_argument(model, cache)).logits
+                        for cache in (mapped, portable))
+            torch.testing.assert_close(out, ref, atol=2e-3, rtol=2e-3)
+
+
 def test_grouped_quest_decode_matches_resident_cache():
     from engram.hf_kvsel import enable
     from engram.hf_offload import offload

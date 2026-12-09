@@ -93,10 +93,8 @@ class KVPages:
         self.value_bits = value_bits or self.bits
         if self.value_bits != self.bits and (self.bits not in (2, 4) or self.value_bits not in (2, 4)):
             raise ValueError("separate value bits need 2- or 4-bit pages")
-        if mapped and self.value_bits != self.bits:
-            raise ValueError("mapped pages need the same bits for keys and values")
-        if mapped and self.bits not in (0, 4):
-            raise ValueError("mapped pages support native or 4-bit KV")
+        if mapped and self.bits not in (0, 2, 4):
+            raise ValueError("mapped pages support native, 4-bit or 2-bit KV")
         if self.bits in (2, 4) and (_group(self.dim) * self.bits % 8 or chunk * self.bits % 8):
             raise ValueError("low-bit pages need chunk and value groups whose codes fill whole bytes")
         self.quantized = self.bits == 8

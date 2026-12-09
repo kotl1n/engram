@@ -60,7 +60,7 @@ class Options:
             raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest or pool summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
-        if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 4) or self.spill_directory or self.summary_group or not self.gpu_slots
+        if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 2, 4) or self.spill_directory or self.summary_group or not self.gpu_slots
                                    or not self.sel_k or self.mode != "sparse"):
             raise ValueError("mapped decode requires GPU slots and native RAM pages with flat summaries")
 
@@ -662,10 +662,11 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
             keys = self._key.new_empty(rows, count, self.cfg.chunk, self.store.dim)
             values = torch.empty_like(keys)
         store, width = self.store, self.store.chunk * self.store.dim
-        if store.bits == 4:
+        if store.bits in (2, 4):
             _fill_misses_q4[(count, rows)](store.device_addresses, padded, dst, miss, keys, values, count,
                                            keys.shape[1], store.page_chunks, store.chunk, store.dim,
-                                           math.gcd(32, store.dim), triton.next_power_of_2(width))
+                                           math.gcd(32, store.dim), triton.next_power_of_2(width), store.bits,
+                                           store.value_bits)
         else:
             _fill_misses[(count, rows)](store.device_addresses, padded, dst, miss, keys, values, count,
                                         keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2)

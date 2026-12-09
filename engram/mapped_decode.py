@@ -52,11 +52,12 @@ def _fill_misses(
 def _fill_misses_q4(
     PAGES, CHUNKS, SLOTS, MISSES, KEYS, VALUES,
     COUNT: tl.constexpr, CAP: tl.constexpr, PAGE: tl.constexpr,
-    C: tl.constexpr, D: tl.constexpr, G: tl.constexpr, TILE: tl.constexpr,
+    C: tl.constexpr, D: tl.constexpr, G: tl.constexpr, TILE: tl.constexpr, KB: tl.constexpr, VB: tl.constexpr,
 ):
-    """Copy missed 4-bit chunks from mapped RAM into bf16 slots, unpacking on the GPU.
+    """Copy missed low-bit chunks (KB-bit keys, VB-bit values; 2 or 4) from mapped RAM into bf16 slots, unpacking
+    on the GPU.
 
-    Page tensors: key codes, value codes [rows, PAGE, C*D/2] uint8, then key/value scales and key/value minima
+    Page tensors: key codes [rows, PAGE, C*D*KB/8], value codes [rows, PAGE, C*D*VB/8] uint8, then key/value scales and key/value minima
     (fp16): keys per channel [rows, PAGE, D], values per group of G channels [rows, PAGE, C*D/G]."""
     request, row = tl.program_id(0), tl.program_id(1)
     offset = row * COUNT + request
@@ -75,8 +76,8 @@ def _fill_misses_q4(
         scales = tl.load(ptr + 2).to(tl.pointer_type(tl.float16))
         minima = tl.load(ptr + 4).to(tl.pointer_type(tl.float16))
         logical = d * C + c
-        byte = tl.load(codes + local * (C * D // 2) + logical // 2, ok, 0).to(tl.int32)
-        code = (byte >> ((logical % 2) * 4)) & 15
+        byte = tl.load(codes + local * (C * D * KB // 8) + logical // (8 // KB), ok, 0).to(tl.int32)
+        code = (byte >> ((logical % (8 // KB)) * KB)) & ((1 << KB) - 1)
         sc = tl.load(scales + local * D + d, ok, 0).to(tl.float32)
         mn = tl.load(minima + local * D + d, ok, 0).to(tl.float32)
         tl.store(KEYS + dst, (code.to(tl.float32) * sc + mn).to(KEYS.dtype.element_ty), ok)
@@ -84,8 +85,8 @@ def _fill_misses_q4(
         codes = tl.load(ptr + 1).to(tl.pointer_type(tl.uint8))
         scales = tl.load(ptr + 3).to(tl.pointer_type(tl.float16))
         minima = tl.load(ptr + 5).to(tl.pointer_type(tl.float16))
-        byte = tl.load(codes + local * (C * D // 2) + e // 2, ok, 0).to(tl.int32)
-        code = (byte >> ((e % 2) * 4)) & 15
+        byte = tl.load(codes + local * (C * D * VB // 8) + e // (8 // VB), ok, 0).to(tl.int32)
+        code = (byte >> ((e % (8 // VB)) * VB)) & ((1 << VB) - 1)
         sc = tl.load(scales + local * (C * D // G) + e // G, ok, 0).to(tl.float32)
         mn = tl.load(minima + local * (C * D // G) + e // G, ok, 0).to(tl.float32)
         tl.store(VALUES + dst, (code.to(tl.float32) * sc + mn).to(VALUES.dtype.element_ty), ok)
@@ -180,12 +181,12 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
     chunks = selected.reshape(rows, -1).contiguous()
     dst, miss = slots.plan(chunks, store.length)
     width = store.chunk * store.dim
-    if store.bits == 4:
+    if store.bits in (2, 4):
         import math
         _fill_misses_q4[(chunks.shape[-1], rows)](
             store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
             chunks.shape[-1], slots.keys.shape[1], store.page_chunks, store.chunk, store.dim,
-            math.gcd(32, store.dim), triton.next_power_of_2(width),
+            math.gcd(32, store.dim), triton.next_power_of_2(width), store.bits, store.value_bits,
         )
     else:
         _fill_misses[(chunks.shape[-1], rows)](
