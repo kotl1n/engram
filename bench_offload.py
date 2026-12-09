@@ -32,6 +32,13 @@ def load(name, ctx):
     # With GQA, PyTorch's default SDPA dispatch can pick the math backend, which materializes the full attention
     # matrix (>93 GiB for a 64k prefill on Qwen3-4B). Flash/memory-efficient kernels need 12 GiB there.
     torch.backends.cuda.enable_math_sdp(False)
+    if not getattr(tc, "ple_layer_ids", None):
+        # Load straight onto the GPU: a 70 GB model staged in host RAM first got the whole job killed.
+        try:
+            return AutoModelForCausalLM.from_pretrained(name, config=cfg, dtype=torch.bfloat16, attn_implementation="sdpa",
+                                                        device_map={"": 0}).eval()
+        except ImportError:                                                     # no accelerate
+            pass
     m = AutoModelForCausalLM.from_pretrained(name, config=cfg, dtype=torch.bfloat16, attn_implementation="sdpa")
     # Qwen4: the per-layer n-gram embedding table (~41 GB) is only gathered from and runs on its weight's device;
     # keep it in host RAM and move everything else to the GPU.
