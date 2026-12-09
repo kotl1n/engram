@@ -61,9 +61,9 @@ class Options:
             raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest or pool summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
-        if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 2, 4) or self.spill_directory or self.summary_group or not self.gpu_slots
+        if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 2, 4) or self.spill_directory or self.summary_group
                                    or not self.sel_k or self.mode != "sparse"):
-            raise ValueError("mapped decode requires GPU slots and native RAM pages with flat summaries")
+            raise ValueError("mapped decode requires sparse mode and native RAM pages with flat summaries")
 
 
 def _options(**kwargs):
@@ -167,7 +167,8 @@ class OffloadLayer(DynamicLayer):
         self.summaries = SummaryBuffer(hint)
         self.coarse = SummaryBuffer(math.ceil(hint / self.summary_group)) if self.summary_group else None
         self.sink_key, self.sink_value = self._key, self._value
-        if cfg.gpu_slots and cfg.sel_k and cfg.mode == "sparse":
+        # Mapped decode with fewer slots than sel_k streams the selection each step instead of caching it.
+        if cfg.gpu_slots and cfg.sel_k and cfg.mode == "sparse" and not (cfg.mapped_decode and cfg.gpu_slots < cfg.sel_k):
             self.slots = SlotCache(key, max(cfg.gpu_slots, cfg.sel_k), cfg.chunk,
                                    key.device if cfg.mapped_decode else "cpu")
         if cfg.score == "pool" and cfg.mode == "sparse":
@@ -616,7 +617,7 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
 
     def _init_buffers(self, key, value):
         super()._init_buffers(key, value)
-        if self.slots is None and self.cfg.gpu_slots:
+        if self.slots is None and self.cfg.gpu_slots and not self.cfg.mapped_decode:     # mapped: stream instead
             self.slots = SlotCache(key, self.cfg.gpu_slots, self.cfg.chunk, "cpu")
 
     def _table(self, positions, decode):

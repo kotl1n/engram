@@ -179,19 +179,29 @@ def _slot_attention(q, key, value, sink_key, sink_value, slots, slot_keys, slot_
 def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
     rows = selected.shape[0] * selected.shape[1]
     chunks = selected.reshape(rows, -1).contiguous()
-    dst, miss = slots.plan(chunks, store.length)
+    if slots is not None and slots.keys.shape[1] >= chunks.shape[-1]:
+        dst, miss = slots.plan(chunks, store.length)
+        slot_keys, slot_values = slots.keys, slots.values
+    else:
+        # No slot cache: stream every selected chunk into a scratch buffer shared by all layers. Reads from mapped
+        # RAM are cheap, so a large budget k then costs no per-layer GPU memory.
+        count = chunks.shape[-1]
+        dst = torch.arange(count, device=chunks.device).expand(rows, -1).contiguous()
+        miss = torch.ones_like(dst, dtype=torch.bool)
+        slot_keys = key.new_empty(rows, count, store.chunk, store.dim)
+        slot_values = torch.empty_like(slot_keys)
     width = store.chunk * store.dim
     if store.bits in (2, 4):
         import math
         _fill_misses_q4[(chunks.shape[-1], rows)](
-            store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
-            chunks.shape[-1], slots.keys.shape[1], store.page_chunks, store.chunk, store.dim,
+            store.device_addresses, chunks, dst, miss, slot_keys, slot_values,
+            chunks.shape[-1], slot_keys.shape[1], store.page_chunks, store.chunk, store.dim,
             store.value_group, triton.next_power_of_2(width), store.bits, store.value_bits,
         )
     else:
         _fill_misses[(chunks.shape[-1], rows)](
-            store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
-            chunks.shape[-1], slots.keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2,
+            store.device_addresses, chunks, dst, miss, slot_keys, slot_values,
+            chunks.shape[-1], slot_keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2,
         )
     store.record_mapped_read()
-    return _slot_attention(q, key, value, sink_key, sink_value, dst, slots.keys, slots.values, scale)
+    return _slot_attention(q, key, value, sink_key, sink_value, dst, slot_keys, slot_values, scale)
