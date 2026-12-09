@@ -16,11 +16,11 @@ from engram.kv_pages import page_bytes
 
 
 def parse(spec):
-    """full[:bN][:vN] | sel:kK[:bN][:vN][:sN][:pN][:tN][:pool][:ssd][:mapped]   (vN — биты значений, если не как у ключей)
+    """full[:bN][:vN] | sel:kK[:bN][:vN][:sN][:pN][:tN][:pool][:ssd][:mapped]   (vN — биты значений, gN — каналов на масштаб значений)
     (sN — сводки в N битах, pN — разреженный префилл блоками по N, tN — N последних слоёв читают весь архив)"""
     parts = spec.split(":")
     cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0, pool=False,
-               pblock=0, tail=0, vbits=0)
+               pblock=0, tail=0, vbits=0, vgroup=32)
     for p in parts[1:]:
         if p.startswith("s") and p[1:].isdigit():
             cfg["sbits"] = int(p[1:])
@@ -28,6 +28,8 @@ def parse(spec):
             cfg["pblock"] = int(p[1:])
         elif p.startswith("t") and p[1:].isdigit():
             cfg["tail"] = int(p[1:])
+        elif p.startswith("g") and p[1:].isdigit():
+            cfg["vgroup"] = int(p[1:])
         elif p.startswith("v") and p[1:].isdigit():
             cfg["vbits"] = int(p[1:])
         elif p.startswith("b"):
@@ -72,7 +74,7 @@ def run(m, ids, cont, spec, a, spill):
         m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"],
         capacity=ids.shape[1] + cont.shape[1], score="pool" if c["pool"] else "quest",
         pool=a.pool if c["pool"] else None, sum_dtype=torch.bfloat16,
-        gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"], value_bits=c["vbits"], summary_bits=c["sbits"],
+        gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0, kv_bits=c["kv_bits"], value_bits=c["vbits"], value_group=c["vgroup"], summary_bits=c["sbits"],
         mapped_decode=c["mapped"], spill_directory=spill if c["ssd"] else None, ram_pages=0,
         prefill_block=c["pblock"], dense_tail_layers=c["tail"])
     kw = cache_argument(m, cache)
@@ -143,7 +145,7 @@ def passkey(m, b, g, ctx, spec, a, spill, n):
             m, chunk=a.chunk, window_chunks=a.window, sel_k=c["sel_k"] or 1, mode=c["mode"], capacity=a0 + 64,
             score="pool" if c["pool"] else "quest", pool=a.pool if c["pool"] else None,
             sum_dtype=torch.bfloat16, gpu_slots=a.slots_mult * c["sel_k"] if c["mode"] == "sparse" else 0,
-            kv_bits=c["kv_bits"], value_bits=c["vbits"], summary_bits=c["sbits"], mapped_decode=c["mapped"],
+            kv_bits=c["kv_bits"], value_bits=c["vbits"], value_group=c["vgroup"], summary_bits=c["sbits"], mapped_decode=c["mapped"],
             spill_directory=spill if c["ssd"] else None, ram_pages=0, prefill_block=c["pblock"],
             dense_tail_layers=c["tail"])
         kw = cache_argument(m, cache)

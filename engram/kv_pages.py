@@ -6,19 +6,19 @@ from pathlib import Path
 import torch
 
 
-def _group(d):
+def _group(d, size=32):
     import math
-    return math.gcd(32, d)
+    return math.gcd(size, d)
 
 
-def pack_chunks(x, bits, keys):
+def pack_chunks(x, bits, keys, group=32):
     """Low-bit codes for chunks x [N, C, D] with an asymmetric scale and minimum per group.
 
     Keys are grouped per channel across the chunk's C tokens (KIVI: key outliers sit in fixed channels);
     values per token across groups of up to 32 channels. Returns (codes uint8 [N, bytes], scale fp16 [N, groups], minimum)."""
     n, c, d = x.shape
     x = x.float()
-    vg = _group(d)
+    vg = _group(d, group)
     g = x.transpose(1, 2) if keys else x.reshape(n, c, d // vg, vg)             # [N, D, C] or [N, C, D/G, G]
     lo, hi = g.amin(-1, keepdim=True), g.amax(-1, keepdim=True)
     scale = (hi - lo) / (2 ** bits - 1)
@@ -30,7 +30,7 @@ def pack_chunks(x, bits, keys):
     return packed, scale.reshape(n, -1).half(), lo.reshape(n, -1).half()
 
 
-def unpack_chunks(packed, scale, lo, bits, keys, c, d, dtype):
+def unpack_chunks(packed, scale, lo, bits, keys, c, d, dtype, group=32):
     """Inverse of `pack_chunks`: [N, C, D] in `dtype`."""
     n = packed.shape[0]
     mask = 2 ** bits - 1
@@ -38,7 +38,7 @@ def unpack_chunks(packed, scale, lo, bits, keys, c, d, dtype):
     if keys:
         x = codes.view(n, d, c).float() * scale.float()[..., None] + lo.float()[..., None]
         return x.transpose(1, 2).to(dtype)
-    vg = _group(d)
+    vg = _group(d, group)
     x = codes.view(n, c, d // vg, vg).float() * scale.float().view(n, c, -1, 1) + lo.float().view(n, c, -1, 1)
     return x.reshape(n, c, d).to(dtype)
 
@@ -81,7 +81,7 @@ def _to_device(src, device):
 
 class KVPages:
     def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False,
-                 value_bits=0):
+                 value_bits=0, value_group=32):
         self.page_chunks = page_chunks
         self.rows = keys.shape[0] * keys.shape[1]
         self.chunk, self.dim = chunk, keys.shape[-1]
@@ -95,7 +95,8 @@ class KVPages:
             raise ValueError("separate value bits need 2- or 4-bit pages")
         if mapped and self.bits not in (0, 2, 4):
             raise ValueError("mapped pages support native, 4-bit or 2-bit KV")
-        if self.bits in (2, 4) and (_group(self.dim) * self.bits % 8 or chunk * self.bits % 8):
+        self.value_group = _group(self.dim, value_group)          # channels per value scale/minimum
+        if self.bits in (2, 4) and (self.value_group * self.value_bits % 8 or chunk * self.bits % 8):
             raise ValueError("low-bit pages need chunk and value groups whose codes fill whole bytes")
         self.quantized = self.bits == 8
         self.mapped = mapped
@@ -139,7 +140,7 @@ class KVPages:
             rows, p = shape[:2]
             page = [self._allocate(name, (rows, p, self.chunk * self.dim * bits // 8), torch.uint8)
                     for name, bits in (("key", self.bits), ("value", self.value_bits))]
-            groups = {"key": self.dim, "value": self.chunk * self.dim // _group(self.dim)}
+            groups = {"key": self.dim, "value": self.chunk * self.dim // self.value_group}
             for part in ("scale", "min"):
                 page.extend(self._allocate(f"{name}-{part}", (rows, p, groups[name]), torch.float16)
                             for name in ("key", "value"))
@@ -176,7 +177,8 @@ class KVPages:
             for i, tensor in enumerate((key, value)):
                 data = tensor[:, source]
                 if self.bits in (2, 4):
-                    codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits_of(i), i == 0)
+                    codes, scale, lo = pack_chunks(data.reshape(-1, self.chunk, self.dim), self.bits_of(i), i == 0,
+                                                    self.value_group)
                     page = self.pages[-1]
                     _copy_rows(page[i][:, target], codes.view(self.rows, count, -1))
                     _copy_rows(page[i + 2][:, target], scale.view(self.rows, count, -1))
@@ -207,7 +209,7 @@ class KVPages:
                 if self.bits in (2, 4):
                     target[positions] = unpack_chunks(page[i][row, offset], page[i + 2][row, offset],
                                                       page[i + 4][row, offset], self.bits_of(i), i == 0,
-                                                      self.chunk, self.dim, self.dtype)
+                                                      self.chunk, self.dim, self.dtype, self.value_group)
                     continue
                 data = page[i][row, offset]
                 if self.quantized:
@@ -227,7 +229,7 @@ class KVPages:
                     parts = [_to_device(page[j][:, start:stop], self.device) for j in (i, i + 2, i + 4)]
                     n = parts[0].shape[0] * parts[0].shape[1]
                     data = unpack_chunks(*(t.reshape(n, -1) for t in parts), self.bits_of(i), i == 0, self.chunk,
-                                         self.dim, self.dtype).view(self.rows, -1, self.chunk, self.dim)
+                                         self.dim, self.dtype, self.value_group).view(self.rows, -1, self.chunk, self.dim)
                     tensors.append(data.flatten(1, 2))
                     continue
                 data = _to_device(page[i][:, start:stop], self.device)

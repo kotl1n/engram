@@ -277,15 +277,16 @@ def test_low_bit_pages_respect_group_bounds(tmp_path, bits):
     assert torch.allclose(dense_k[rows, chunks], got_k)
 
 
-@pytest.mark.parametrize("bits", [8, 4, 2, (4, 2)])
+@pytest.mark.parametrize("bits", [8, 4, 2, (4, 2), (4, 2, 64)])
 def test_low_bit_full_attention_stays_close(bits):
-    bits, value_bits = bits if isinstance(bits, tuple) else (bits, 0)
+    bits, value_bits, group = (*bits, 32)[:3] if isinstance(bits, tuple) else (bits, 0, 32)
     model = _model()
     model.set_attn_implementation("sdpa")
     ids = torch.randint(0, 128, (1, 300))
     with torch.inference_mode():
         reference = model(ids, use_cache=False).logits[0, -1].log_softmax(-1)
-        cache = OffloadCache(model, mode="full", chunk=32, window_chunks=2, kv_bits=bits, value_bits=value_bits)
+        cache = OffloadCache(model, mode="full", chunk=32, window_chunks=2, kv_bits=bits, value_bits=value_bits,
+                             value_group=group)
         prefill(model, ids[:, :-1], cache, step=100)
         if value_bits:
             store = next(layer.store for layer in cache.layers if getattr(layer, "store", None) is not None)

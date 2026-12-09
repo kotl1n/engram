@@ -186,7 +186,7 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
         _fill_misses_q4[(chunks.shape[-1], rows)](
             store.device_addresses, chunks, dst, miss, slots.keys, slots.values,
             chunks.shape[-1], slots.keys.shape[1], store.page_chunks, store.chunk, store.dim,
-            math.gcd(32, store.dim), triton.next_power_of_2(width), store.bits, store.value_bits,
+            store.value_group, triton.next_power_of_2(width), store.bits, store.value_bits,
         )
     else:
         _fill_misses[(chunks.shape[-1], rows)](
