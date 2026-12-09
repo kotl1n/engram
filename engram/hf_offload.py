@@ -37,7 +37,7 @@ class Options:
     summary_bits: int = 0                                                       # 0 = sum_dtype; 8 or 4 = packed Quest bounds
     kv_bits: int = 0                                                            # 0 native, 8, 4 (Q4_1-like), 2 (KIVI-like)
     value_bits: int = 0                                                         # 0: same as kv_bits; else 2 or 4 (K4/V2)
-    value_group: int = 32                                                       # channels sharing a value scale/minimum
+    value_group: int = 0                                                        # channels per value scale; 0: 64 at 4 bits, 32 at 2
     summary_group: int = 0
     summary_top_groups: int = 8
     spill_directory: str | None = None

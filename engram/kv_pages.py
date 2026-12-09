@@ -81,7 +81,7 @@ def _to_device(src, device):
 
 class KVPages:
     def __init__(self, keys, page_chunks, chunk, quantized=False, spill_directory=None, ram_pages=0, mapped=False,
-                 value_bits=0, value_group=32):
+                 value_bits=0, value_group=0):
         self.page_chunks = page_chunks
         self.rows = keys.shape[0] * keys.shape[1]
         self.chunk, self.dim = chunk, keys.shape[-1]
@@ -95,7 +95,9 @@ class KVPages:
             raise ValueError("separate value bits need 2- or 4-bit pages")
         if mapped and self.bits not in (0, 2, 4):
             raise ValueError("mapped pages support native, 4-bit or 2-bit KV")
-        self.value_group = _group(self.dim, value_group)          # channels per value scale/minimum
+        # Channels per value scale/minimum. 0 picks 64 for 4-bit values (5% less RAM, same KL on Qwen3/3.5) and 32 for
+        # 2-bit values, where 64 doubles the KL.
+        self.value_group = _group(self.dim, value_group or (64 if self.value_bits == 4 else 32))
         if self.bits in (2, 4) and (self.value_group * self.value_bits % 8 or chunk * self.bits % 8):
             raise ValueError("low-bit pages need chunk and value groups whose codes fill whole bytes")
         self.quantized = self.bits == 8

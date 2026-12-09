@@ -268,7 +268,7 @@ def test_low_bit_pages_respect_group_bounds(tmp_path, bits):
     ref_k, ref_v = (t.flatten(0, 1)[rows, chunks] for t in (k, v))
     step = 2 ** bits - 1
     k_bound = (ref_k.amax(-2, keepdim=True) - ref_k.amin(-2, keepdim=True)) / step / 2      # per channel over tokens
-    rv = ref_v.unflatten(-1, (-1, 32))
+    rv = ref_v.unflatten(-1, (-1, store.value_group if bits in (2, 4) else 32))
     v_bound = ((rv.amax(-1, keepdim=True) - rv.amin(-1, keepdim=True)) / step / 2).expand_as(rv).flatten(-2)
     assert torch.all((got_k - ref_k).abs() <= k_bound * 1.01 + 1e-2)        # fp16 scales add a little
     assert torch.all((got_v - ref_v).abs() <= v_bound * 1.01 + 1e-2)
@@ -279,7 +279,7 @@ def test_low_bit_pages_respect_group_bounds(tmp_path, bits):
 
 @pytest.mark.parametrize("bits", [8, 4, 2, (4, 2), (4, 2, 64)])
 def test_low_bit_full_attention_stays_close(bits):
-    bits, value_bits, group = (*bits, 32)[:3] if isinstance(bits, tuple) else (bits, 0, 32)
+    bits, value_bits, group = (*bits, 0)[:3] if isinstance(bits, tuple) else (bits, 0, 0)
     model = _model()
     model.set_attn_implementation("sdpa")
     ids = torch.randint(0, 128, (1, 300))

@@ -20,7 +20,7 @@ def parse(spec):
     (sN — сводки в N битах, pN — разреженный префилл блоками по N, tN — N последних слоёв читают весь архив)"""
     parts = spec.split(":")
     cfg = dict(mode="full" if parts[0] == "full" else "sparse", kv_bits=0, sel_k=0, ssd=False, mapped=False, sbits=0, pool=False,
-               pblock=0, tail=0, vbits=0, vgroup=32)
+               pblock=0, tail=0, vbits=0, vgroup=0)
     for p in parts[1:]:
         if p.startswith("s") and p[1:].isdigit():
             cfg["sbits"] = int(p[1:])
