@@ -53,6 +53,20 @@ out = model.generate(ids, **cache_argument(model, cache), max_new_tokens=256, do
 print(tok.decode(out[0, ids.shape[1]:]))
 ```
 
+`engram.plan.plan(config, context, ram_gib)` picks these options for a model, context and RAM budget and
+estimates the archive size. KV memory at 1M tokens (4-bit pages; weights not included):
+
+| model | stock bf16 KV | Engram archive (RAM) | default mode at 1M |
+|---|---|---|---|
+| Qwen3.5-2B | 12 GiB | 3.6 GiB | select 2048 chunks, streamed |
+| Qwen3.5-9B | 32 GiB | 9.5 GiB | select 2048 chunks, streamed |
+| Qwen3.5-27B | 64 GiB | 19 GiB | select 2048 chunks, streamed |
+| Qwen3.5-35B-A3B | 20 GiB | 5.9 GiB | select 2048 chunks, streamed |
+| Qwen4-35B-A3B | 20 GiB | 6.0 GiB | model's own indexer, streamed |
+| Qwen3-4B (all layers attend) | 144 GiB | 43 GiB (37 with 2-bit values) | select 1024 chunks; SSD below ~40 GiB RAM |
+
+Hybrid models keep few attention layers, so a 1M-token archive fits in ordinary desktop RAM.
+
 Main options: `sel_k` chunks of 32 tokens read per step, `kv_bits` (0/2/4/8) for the RAM pages,
 `mapped_decode` reads 4/2-bit chunks straight from pinned RAM with a Triton kernel (with `gpu_slots=0` it
 streams them every step and keeps no per-layer GPU cache; `gpu_slots >= sel_k` caches recent chunks instead),
