@@ -46,7 +46,7 @@ model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).cuda().
 tok = AutoTokenizer.from_pretrained(name)
 ids = tok(long_text, return_tensors="pt").input_ids.cuda()
 
-cache = OffloadCache(model, mode="sparse", sel_k=256, gpu_slots=256, kv_bits=4, summary_bits=8, mapped_decode=True,
+cache = OffloadCache(model, mode="sparse", sel_k=2048, gpu_slots=0, kv_bits=4, summary_bits=8, mapped_decode=True,
                      dense_tail_layers=1, capacity=ids.shape[1] + 512)
 with torch.inference_mode():
     next_id = prefill(model, ids, cache).argmax(-1, keepdim=True)   # exact attention, streamed in steps
@@ -59,8 +59,9 @@ print(tok.decode(out))
 ```
 
 Main options: `sel_k` chunks of 32 tokens read per step, `kv_bits` (0/2/4/8) for the RAM pages,
-`gpu_slots` GPU cache of recently read chunks, `mapped_decode` reads 4-bit chunks straight from pinned
-RAM with a Triton kernel, `dense_tail_layers` lets the last attention layers read everything,
+`mapped_decode` reads 4/2-bit chunks straight from pinned RAM with a Triton kernel (with `gpu_slots=0` it
+streams them every step and keeps no per-layer GPU cache; `gpu_slots >= sel_k` caches recent chunks instead),
+`value_bits=2` stores values in 2 bits (keys stay 4), `dense_tail_layers` lets the last attention layers read everything,
 `spill_directory` moves pages to disk. Benchmarks: `bench_pareto.py`.
 
 ## Highlights
