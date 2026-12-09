@@ -48,14 +48,9 @@ ids = tok(long_text, return_tensors="pt").input_ids.cuda()
 
 cache = OffloadCache(model, mode="sparse", sel_k=2048, gpu_slots=0, kv_bits=4, summary_bits=8, mapped_decode=True,
                      dense_tail_layers=1, capacity=ids.shape[1] + 512)
-with torch.inference_mode():
-    next_id = prefill(model, ids, cache).argmax(-1, keepdim=True)   # exact attention, streamed in steps
-    out = []
-    for _ in range(256):
-        out.append(int(next_id))
-        logits = model(next_id, **cache_argument(model, cache), use_cache=True, logits_to_keep=1).logits
-        next_id = logits[:, -1].argmax(-1, keepdim=True)
-print(tok.decode(out))
+prefill(model, ids[:, :-1], cache)        # long prompt: exact attention, streamed in bounded steps
+out = model.generate(ids, **cache_argument(model, cache), max_new_tokens=256, do_sample=False)
+print(tok.decode(out[0, ids.shape[1]:]))
 ```
 
 Main options: `sel_k` chunks of 32 tokens read per step, `kv_bits` (0/2/4/8) for the RAM pages,

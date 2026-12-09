@@ -47,3 +47,16 @@ def test_dense_tail_layers_read_the_whole_archive():
         ref = model(ids[:, 280:281], past_key_values=ref_cache, use_cache=True).logits
         got = model(ids[:, 280:281], **cache_argument(model, cache), use_cache=True).logits
     assert torch.isfinite(got).all() and (got - ref).abs().max() < 1.0
+
+
+def test_generate_continues_from_a_stepwise_prefill():
+    from transformers import DynamicCache
+
+    model = _hybrid()
+    model.generation_config.pad_token_id = 0
+    ids = torch.randint(2, 100, (1, 300))
+    ref = model.generate(ids, max_new_tokens=8, do_sample=False, **cache_argument(model, DynamicCache(config=model.config)))
+    cache = OffloadCache(model, mode="full", chunk=8, window_chunks=2, capacity=320)
+    prefill(model, ids[:, :-1], cache, step=64)
+    out = model.generate(ids, max_new_tokens=8, do_sample=False, **cache_argument(model, cache))
+    assert out[0, 300:].tolist() == ref[0, 300:].tolist()
