@@ -62,8 +62,8 @@ class Options:
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
         if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 2, 4) or self.spill_directory or self.summary_group
-                                   or not self.sel_k or self.mode != "sparse"):
-            raise ValueError("mapped decode requires sparse mode and native RAM pages with flat summaries")
+                                   or (self.mode == "sparse" and not self.sel_k)):
+            raise ValueError("mapped decode requires native, 4-bit or 2-bit RAM pages with flat summaries")
 
 
 def _options(**kwargs):
@@ -382,6 +382,21 @@ class OffloadLayer(DynamicLayer):
         rows = torch.arange(b * g).repeat_interleave(count)
         k, v = self.store.read(rows, ids.reshape(-1).cpu())
         return k.reshape(b, g, -1, k.shape[-1]), v.reshape(b, g, -1, v.shape[-1])
+
+    def _mapped_dense(self, q, k, v, scale, bucket=1024):
+        """Decode over the whole archive with the mapped streaming kernel. The chunk list is padded to a multiple of
+        `bucket` (masked in the kernel), so the kernels compile once per `bucket` chunks, not once per chunk."""
+        from engram.mapped_decode import attend
+
+        b, g = k.shape[:2]
+        sink, n = self.cfg.sink_chunks, self.store.length
+        count = max(0, n - sink)
+        if not count:
+            return self._dense(q, k, v, scale, None)
+        width = -(-count // bucket) * bucket
+        ids = torch.arange(sink, sink + width, device=q.device).clamp_max(n - 1)
+        return attend(q, k, v, self.sink_key, self.sink_value, self.store, None, ids.expand(b, g, -1), scale,
+                      valid=count)
 
     def _exact_sink(self, offset, keys, values):
         """The sink also stays in full precision outside the archive: use it in place of its lossy copy."""
@@ -721,7 +736,7 @@ def _layers(cfg, config):
     # Reading everything in a few late layers is cheap next to their share of quality, and those layers need no
     # summaries or slots.
     tail = set(full[len(full) - cfg.dense_tail_layers:]) if cfg.dense_tail_layers else set()
-    dense = dataclasses.replace(cfg, mode="full", gpu_slots=0, prefill_block=0, mapped_decode=False)
+    dense = dataclasses.replace(cfg, mode="full", gpu_slots=0, prefill_block=0)
     return [IndexedOffloadLayer(cfg, i) if kind == "indexed_attention" else
             OffloadLayer(dense if i in tail else cfg, i) if kind == "full_attention" else
             LinearAttentionLayer(number_of_states=getattr(config, "number_of_conv_states", 1))
@@ -820,6 +835,9 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
         if kwargs.get("indices") is None:          # never fall back to chunk selection with empty summaries
             raise RuntimeError("indexed attention layer called without the model's token indices")
         result = layer._indexed(query, key, value, scale, kwargs["indices"])
+    elif (layer.cfg.mode == "full" and layer.cfg.mapped_decode and attention_mask is None and t == 1
+          and not layer.prefilling and layer.store is not None):
+        result = layer._mapped_dense(query, key, value, scale)
     elif attention_mask is not None or layer.cfg.mode == "full":
         result = layer._dense(query, key, value, scale, attention_mask)
     elif t == 1 and not (layer.prefilling or kwargs.get("engram_prefill", False)):

@@ -94,7 +94,7 @@ def _fill_misses_q4(
 
 # Tail length, tile count and the tail buffer strides change from token to token. As constexpr they made Triton
 # compile a new kernel for every decode step (300 ms/token at 1M), so they are plain runtime arguments.
-_RUNTIME = ["Q_B", "Q_H", "K_B", "K_G", "K_T", "V_B", "V_G", "V_T", "TAIL", "NP"]
+_RUNTIME = ["Q_B", "Q_H", "K_B", "K_G", "K_T", "V_B", "V_G", "V_T", "TAIL", "NP", "MN", "VALID"]
 
 
 @triton.jit(do_not_specialize=_RUNTIME)
@@ -103,7 +103,7 @@ def _decode_tiles(
     Q_B, Q_H, K_B, K_G, K_T, V_B, V_G, V_T,
     H: tl.constexpr, G: tl.constexpr, DIM: tl.constexpr, DD: tl.constexpr, BT: tl.constexpr,
     CHUNK: tl.constexpr, COUNT: tl.constexpr, CAP: tl.constexpr, SINK: tl.constexpr, TAIL,
-    SN: tl.constexpr, MN: tl.constexpr, NP, SCALE: tl.constexpr,
+    SN: tl.constexpr, MN, NP, SCALE: tl.constexpr, VALID,
 ):
     tile, query_row = tl.program_id(0), tl.program_id(1)
     batch, head = query_row // H, query_row % H
@@ -120,7 +120,7 @@ def _decode_tiles(
         v = tl.load(SINK_V + offset, good[:, None] & (d[None, :] < DIM), 0)
     elif tile < SN + MN:
         pos = (tile - SN) * BT + t
-        good = pos < COUNT * CHUNK
+        good = pos < VALID * CHUNK                                            # COUNT may be padded
         slot = tl.load(SLOTS + row * COUNT + pos // CHUNK, good, 0)
         offset = ((row * CAP + slot) * CHUNK + pos % CHUNK)[:, None] * DIM + d[None, :]
         k = tl.load(SLOT_K + offset, good[:, None] & (d[None, :] < DIM), 0)
@@ -156,13 +156,14 @@ def _decode_merge(PARTS, LSE, OUTPUT, NP, DIM: tl.constexpr, PN: tl.constexpr, D
     tl.store(OUTPUT + row * DIM + d, value, d < DIM)
 
 
-def _slot_attention(q, key, value, sink_key, sink_value, slots, slot_keys, slot_values, scale):
+def _slot_attention(q, key, value, sink_key, sink_value, slots, slot_keys, slot_values, scale, valid=None):
     b, h, _, d = q.shape
     g, tail = key.shape[1:3]
     cap, chunk = slot_keys.shape[1:3]
     count, sink = slots.shape[-1], sink_key.shape[-2]
+    valid = count if valid is None else valid
     tile = 32
-    sn, mn = triton.cdiv(sink, tile), triton.cdiv(count * chunk, tile)
+    sn, mn = triton.cdiv(sink, tile), triton.cdiv(valid * chunk, tile)
     np = sn + mn + triton.cdiv(tail, tile)
     out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
     parts = torch.empty((b * h, np, d), device=q.device, dtype=torch.float32)
@@ -170,13 +171,15 @@ def _slot_attention(q, key, value, sink_key, sink_value, slots, slot_keys, slot_
     _decode_tiles[(np, b * h)](
         q, key, value, sink_key, sink_value, slot_keys, slot_values, slots, parts, lse,
         q.stride(0), q.stride(1), *key.stride()[:3], *value.stride()[:3],
-        h, g, d, triton.next_power_of_2(d), tile, chunk, count, cap, sink, tail, sn, mn, np, scale,
+        h, g, d, triton.next_power_of_2(d), tile, chunk, count, cap, sink, tail, sn, mn, np, scale, valid,
     )
     _decode_merge[(triton.cdiv(d, 16), b * h)](parts, lse, out, np, d, triton.next_power_of_2(np), 16)
     return out
 
 
-def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
+def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale, valid=None):
+    """Attention over the sink, the selected archived chunks and the resident tail. `valid` counts the real chunks
+    when `selected` is padded to a fixed width (the padding is read but masked)."""
     rows = selected.shape[0] * selected.shape[1]
     chunks = selected.reshape(rows, -1).contiguous()
     if slots is not None and slots.keys.shape[1] >= chunks.shape[-1]:
@@ -204,4 +207,4 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale):
             chunks.shape[-1], slot_keys.shape[1], store.page_chunks, width, triton.next_power_of_2(width), 2,
         )
     store.record_mapped_read()
-    return _slot_attention(q, key, value, sink_key, sink_value, dst, slot_keys, slot_values, scale)
+    return _slot_attention(q, key, value, sink_key, sink_value, dst, slot_keys, slot_values, scale, valid)
