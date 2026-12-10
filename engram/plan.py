@@ -55,7 +55,7 @@ def plan(config, context, ram_gib=None, chunk=32):
     else:
         k = 2048 if hybrid else (1024 if context > 65536 else 512)
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
-                       dense_tail_layers=1 if hybrid else 0)
+                       dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
         notes.append(f"select {k} chunks of {chunk} tokens per step and stream them from pinned RAM")
     # Partial RoPE (Qwen3.5) leaves most key channels unrotated, and 2-bit keys cost little there (KL 0.004 vs 0.03
     # with full RoPE, RESULTS.md §16); its values are the sensitive part. Indexed models stay at 4 bits (untested).
