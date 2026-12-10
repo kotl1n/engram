@@ -450,7 +450,7 @@ class OffloadLayer(DynamicLayer):
             if not (cfg.kv_int8 or cfg.kv_bits):
                 return self._dense(q, k, v, scale, None)
         if count > 0:
-            limits = torch.tensor([n], device=q.device)
+            limits = torch.full((1,), n, device=q.device)              # torch.tensor(..., device) would sync the stream
             # Flat selection has no padding since all rows have the same prefix length.
             ids, valid = self.select(q, limits, scale)
             if self.coarse is None:
