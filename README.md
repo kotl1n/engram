@@ -53,6 +53,7 @@ out = model.generate(ids, **cache_argument(model, cache), max_new_tokens=256, do
 print(tok.decode(out[0, ids.shape[1]:]))
 ```
 
+Past the trained length, `engram.plan.extend_context(config, context)` sets static YaRN before loading.
 `engram.plan.plan(config, context, ram_gib)` picks these options for a model, context and RAM budget and
 estimates the archive size. KV memory at 1M tokens (4-bit pages; in brackets, 2-bit keys, which the planner uses only when RAM is short; weights not included):
 

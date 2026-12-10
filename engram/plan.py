@@ -19,6 +19,24 @@ def _layout(config):
     return attention, len(kinds), c.num_key_value_heads, head_dim, indexed
 
 
+def extend_context(config, context):
+    """Static YaRN for contexts past the trained length (the way Qwen documents it). Modifies and returns `config`;
+    pass it to `from_pretrained(..., config=config)`. Leaves the config alone when the context already fits."""
+    c = config.get_text_config() if hasattr(config, "get_text_config") else config
+    rope = dict(getattr(c, "rope_parameters", None) or getattr(c, "rope_scaling", None) or {})
+    trained = rope.get("original_max_position_embeddings",
+                       32768 if c.model_type == "qwen3" and c.max_position_embeddings == 40960 else c.max_position_embeddings)
+    if context > trained:
+        rope.update(rope_type="yarn", rope_theta=rope.get("rope_theta", getattr(c, "rope_theta", 1e6)),
+                    factor=context / trained, original_max_position_embeddings=trained)
+        if hasattr(c, "rope_parameters"):
+            c.rope_parameters = rope
+        else:
+            c.rope_scaling = rope
+        c.max_position_embeddings = context
+    return config
+
+
 def bytes_per_token(config, key_bits=4, value_bits=4, chunk=32):
     """RAM bytes per context token of the paged archive (fp16 scale and minimum per group, as stored)."""
     attention, _, heads, d, _ = _layout(config)
