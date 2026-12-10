@@ -57,23 +57,21 @@ def plan(config, context, ram_gib=None, chunk=32):
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
                        dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
         notes.append(f"select {k} chunks of {chunk} tokens per step and stream them from pinned RAM")
-    # Partial RoPE (Qwen3.5) leaves most key channels unrotated, and 2-bit keys cost little there (KL 0.004 vs 0.03
-    # with full RoPE, RESULTS.md §16); its values are the sensitive part. Indexed models stay at 4 bits (untested).
+    # 4-bit keys and values by default. Under RAM pressure, halve the cheaper half first: partial RoPE (Qwen3.5) keeps
+    # 2-bit keys cheap (KL 0.004 at 128k, RESULTS.md §16; but 0.010 -> 0.036 for 35B-A3B at 1M), full RoPE needs
+    # 4-bit keys and tolerates 2-bit values. Indexed models stay at 4 bits (untested).
     c = config.get_text_config() if hasattr(config, "get_text_config") else config
     rope = getattr(c, "rope_parameters", None) or {}
     partial = (rope.get("partial_rotary_factor") if isinstance(rope, dict) else None) or getattr(c, "partial_rotary_factor", 1.0)
-    key_bits = 2 if partial < 1 and not indexed else 4
-    if key_bits == 2:
-        options.update(kv_bits=2, value_bits=4)
-        notes.append("2-bit keys and 4-bit values: partial RoPE keeps keys easy to quantize")
-    ram = bytes_per_token(config, key_bits, 4, chunk) * context / 2**30
+    ram = bytes_per_token(config, 4, 4, chunk) * context / 2**30
     disk = False
     if ram_gib is not None and ram > ram_gib:
-        smaller = bytes_per_token(config, key_bits, 2, chunk) * context / 2**30
+        bits = (2, 4) if partial < 1 and not indexed else (4, 2)
+        smaller = bytes_per_token(config, *bits, chunk) * context / 2**30
         if smaller <= ram_gib:
-            options["value_bits"] = 2
+            options.update(kv_bits=bits[0], value_bits=bits[1])
             ram = smaller
-            notes.append("2-bit values to fit the RAM budget (costs quality on some models, see RESULTS.md)")
+            notes.append(f"{bits[0]}-bit keys and {bits[1]}-bit values to fit the RAM budget (costs some quality)")
         else:
             disk = True
             options.pop("mapped_decode", None)                  # mapped pages live in RAM; cache reads on the GPU
