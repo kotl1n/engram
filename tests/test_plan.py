@@ -30,3 +30,12 @@ def test_policy():
     tight = plan(dense, 1 << 20, ram_gib=plan(dense, 1 << 20).ram_gib * 0.9)
     assert tight.options["value_bits"] == 2 and tight.options["kv_bits"] == 4 and not tight.disk
     assert plan(dense, 1 << 20, ram_gib=0.01).disk
+
+
+def test_slot_cache_only_when_it_fits():
+    from engram.plan import slot_cache_gib
+
+    dense = _config(["full_attention"] * 4)
+    need = slot_cache_gib(dense, 1024)
+    assert plan(dense, 1 << 17, vram_gib=need).options["gpu_slots"] == 1024
+    assert plan(dense, 1 << 17, vram_gib=need / 2).options["gpu_slots"] == 0

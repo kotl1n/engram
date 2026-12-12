@@ -57,8 +57,16 @@ class Plan:
     notes: list = field(default_factory=list)
 
 
-def plan(config, context, ram_gib=None, chunk=32):
-    """Options for `OffloadCache(model, **plan(...).options)` at `context` tokens within `ram_gib` of host RAM."""
+def slot_cache_gib(config, sel_k, chunk=32):
+    """GPU bytes of a bf16 slot cache holding `sel_k` chunks per attention layer (independent of context length)."""
+    attention, _, heads, d, _ = _layout(config)
+    return attention * heads * sel_k * chunk * d * 2 * 2 / 2**30
+
+
+def plan(config, context, ram_gib=None, chunk=32, vram_gib=None):
+    """Options for `OffloadCache(model, **plan(...).options)` at `context` tokens within `ram_gib` of host RAM.
+    With `vram_gib` (GPU memory left after the weights), selected chunks are also cached on the GPU when the cache
+    fits: on PCIe-bound models that cuts decode time by about a third (RESULTS.md, Qwen3.5-9B at 256k)."""
     attention, layers, heads, d, indexed = _layout(config)
     full = attention * heads * d * 2 * 2 * context / 2**30
     notes = []
@@ -75,6 +83,9 @@ def plan(config, context, ram_gib=None, chunk=32):
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
                        dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
         notes.append(f"select {k} chunks of {chunk} tokens per step and stream them from pinned RAM")
+        if vram_gib is not None and slot_cache_gib(config, k, chunk) <= vram_gib:
+            options["gpu_slots"] = k
+            notes.append(f"cache the selection on the GPU ({slot_cache_gib(config, k, chunk):.1f} GiB)")
     # 4-bit keys and values by default. Under RAM pressure, halve the cheaper half first: partial RoPE (Qwen3.5) keeps
     # 2-bit keys cheap (KL 0.004 at 128k, RESULTS.md §16; but 0.010 -> 0.036 for 35B-A3B at 1M), full RoPE needs
     # 4-bit keys and tolerates 2-bit values. Indexed models stay at 4 bits (untested).
