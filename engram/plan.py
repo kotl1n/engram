@@ -85,7 +85,10 @@ def plan(config, context, ram_gib=None, chunk=32, vram_gib=None):
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
                        dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
         notes.append(f"select {k} chunks of {chunk} tokens per step and stream them from pinned RAM")
-        if vram_gib is not None:
+        # Reading the selection from RAM costs PCIe time; a GPU cache pays off only when that traffic dominates
+        # (above ~0.5 GB per token: Qwen3.5-9B/27B yes, 35B-A3B with its 20 KV rows no).
+        traffic = bytes_per_token(config, 4, 4, chunk) * k * chunk / 2**30
+        if vram_gib is not None and traffic > 0.5:
             for packed in (False, True):                   # bf16 is fastest; packed is 3.4x smaller and still faster
                 size = slot_cache_gib(config, k, chunk, packed)
                 if size <= vram_gib:

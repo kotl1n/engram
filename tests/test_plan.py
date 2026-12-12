@@ -35,8 +35,13 @@ def test_policy():
 def test_slot_cache_only_when_it_fits():
     from engram.plan import slot_cache_gib
 
-    dense = _config(["full_attention"] * 4)
+    dense = _config(["full_attention"] * 36)                      # enough KV rows that reading the selection dominates
     need = slot_cache_gib(dense, 1024)
     assert plan(dense, 1 << 17, vram_gib=need).options["gpu_slots"] == 1024
     assert plan(dense, 1 << 17, vram_gib=need / 2).options.get("packed_slots")
     assert plan(dense, 1 << 17, vram_gib=need / 5).options["gpu_slots"] == 0
+
+
+def test_no_slot_cache_when_reading_is_cheap():
+    small = _config(["linear_attention"] * 3 + ["full_attention"])
+    assert plan(small, 1 << 19, vram_gib=100).options["gpu_slots"] == 0
