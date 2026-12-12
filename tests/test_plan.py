@@ -25,7 +25,7 @@ def test_policy():
     hybrid = _config(["linear_attention"] * 3 + ["full_attention"])
     dense = _config(["full_attention"] * 4)
     assert plan(hybrid, 100_000).options["mode"] == "full"
-    assert plan(hybrid, 1 << 20).options["sel_k"] == 2048
+    assert plan(hybrid, 1 << 19).options["sel_k"] == 2048 and plan(hybrid, 1 << 20).options["sel_k"] == 4096
     assert plan(dense, 1 << 17).options["sel_k"] == 1024
     tight = plan(dense, 1 << 20, ram_gib=plan(dense, 1 << 20).ram_gib * 0.9)
     assert tight.options["value_bits"] == 2 and tight.options["kv_bits"] == 4 and not tight.disk
