@@ -11,7 +11,7 @@ from transformers.cache_utils import Cache, DynamicLayer
 
 from engram.kv_chunks import (pack_bounds, pack_reps, pool_reps, quest_scores, quest_scores_packed, rep_dots_packed,
                                unpack_bounds)
-from engram.kv_pages import KVPages, SlotCache
+from engram.kv_pages import KVPages, PackedSlotCache, SlotCache
 
 
 NAME = "engram_offload"
@@ -27,6 +27,7 @@ class Options:
     pool: object = None
     mode: str = "sparse"
     gpu_slots: int = 0
+    packed_slots: bool = False                                                  # keep the GPU slot cache packed (mapped low-bit)
     sum_dtype: torch.dtype = torch.float32
     capacity: int | None = None
     prefill_block: int = 0
@@ -61,6 +62,8 @@ class Options:
             raise ValueError("summary_bits must be 0, 4 or 8 and needs flat Quest or pool summaries")
         if self.kv_bits not in (0, 2, 4, 8) or (self.kv_int8 and self.kv_bits not in (0, 8)):
             raise ValueError("kv_bits must be 0, 2, 4 or 8")
+        if self.packed_slots and not (self.mapped_decode and self.kv_bits in (2, 4)):
+            raise ValueError("packed_slots needs mapped_decode with 2- or 4-bit pages")
         if self.mapped_decode and (self.kv_int8 or self.kv_bits not in (0, 2, 4) or self.spill_directory or self.summary_group
                                    or (self.mode == "sparse" and not self.sel_k)):
             raise ValueError("mapped decode requires native, 4-bit or 2-bit RAM pages with flat summaries")
@@ -169,8 +172,9 @@ class OffloadLayer(DynamicLayer):
         self.sink_key, self.sink_value = self._key, self._value
         # Mapped decode with fewer slots than sel_k streams the selection each step instead of caching it.
         if cfg.gpu_slots and cfg.sel_k and cfg.mode == "sparse" and not (cfg.mapped_decode and cfg.gpu_slots < cfg.sel_k):
-            self.slots = SlotCache(key, max(cfg.gpu_slots, cfg.sel_k), cfg.chunk,
-                                   key.device if cfg.mapped_decode else "cpu")
+            count = max(cfg.gpu_slots, cfg.sel_k)
+            self.slots = (PackedSlotCache(self.store, count) if cfg.packed_slots else
+                          SlotCache(key, count, cfg.chunk, key.device if cfg.mapped_decode else "cpu"))
         if cfg.score == "pool" and cfg.mode == "sparse":
             weights = cfg.pool[str(self.index)]
             self.probes = weights["P"].to(key.device)
@@ -631,6 +635,8 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
         return                                                    # the native indexer replaces chunk summaries
 
     def _init_buffers(self, key, value):
+        if self.cfg.packed_slots:
+            raise ValueError("packed_slots is not supported for indexed attention layers")
         super()._init_buffers(key, value)
         if self.slots is None and self.cfg.gpu_slots and not self.cfg.mapped_decode:     # mapped: stream instead
             self.slots = SlotCache(key, self.cfg.gpu_slots, self.cfg.chunk, "cpu")

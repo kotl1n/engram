@@ -256,6 +256,13 @@ class SlotCache:
         self.total = 0
         self.step = 0
 
+    @property
+    def capacity(self):
+        return self._count
+    @property
+    def capacity(self):
+        return self.keys.shape[1]
+
     def plan(self, selected, length):
         """Return destination slots and a miss mask. A selected resident slot cannot be evicted."""
         if length >= self.where.shape[1]:
@@ -300,3 +307,34 @@ class SlotCache:
 def page_bytes(store):
     """Bytes held by a store's pages (RAM or SSD), for bytes-per-token reports."""
     return sum(t.untyped_storage().nbytes() for page in store.pages for t in page)
+
+
+class PackedSlotCache(SlotCache):
+    """GPU slot cache that keeps chunks packed like the RAM pages (codes, scales, minima): ~3.4x smaller than bf16
+    slots at 4 bits. Hits are unpacked from it on the GPU, misses from the mapped RAM pages; both then attend from
+    a shared bf16 scratch. `table` holds the six tensor addresses as a one-page table for the unpacking kernel."""
+
+    def __init__(self, store, count):
+        if store.bits not in (2, 4) or not store.mapped:
+            raise ValueError("packed slots need mapped 2- or 4-bit pages")
+        rows, device = store.rows, store.device
+        nk, nv = store.chunk * store.dim * store.bits // 8, store.chunk * store.dim * store.value_bits // 8
+        groups = (store.dim, store.chunk * store.dim // store.value_group)
+        self.parts = [torch.empty(rows, count, nk, dtype=torch.uint8, device=device),
+                      torch.empty(rows, count, nv, dtype=torch.uint8, device=device)]
+        for _ in ("scale", "min"):
+            self.parts.extend(torch.empty(rows, count, n, dtype=torch.float16, device=device) for n in groups)
+        self.table = torch.tensor([[t.data_ptr() for t in self.parts]], dtype=torch.int64, device=device)
+        self.sizes = (nk, nv, *groups)
+        self._count = count
+        self.rows = torch.arange(rows, device=device)[:, None]
+        self.owner = torch.full((rows, count), -1, dtype=torch.long, device=device)
+        self.age = torch.zeros_like(self.owner)
+        self.where = self.owner.new_full((rows, 1), -1)
+        self.miss = self.owner.new_zeros(())
+        self.total = 0
+        self.step = 0
+
+    @property
+    def capacity(self):
+        return self._count

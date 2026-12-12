@@ -92,6 +92,46 @@ def _fill_misses_q4(
         tl.store(VALUES + dst, (code.to(tl.float32) * sc + mn).to(VALUES.dtype.element_ty), ok)
 
 
+@triton.jit
+def _copy_part(SRC_TABLE, DST_TABLE, PART: tl.constexpr, src, dst, N: tl.constexpr, TILE: tl.constexpr,
+               BYTES: tl.constexpr):
+    if BYTES:
+        a = tl.load(SRC_TABLE + PART).to(tl.pointer_type(tl.uint8))
+        b = tl.load(DST_TABLE + PART).to(tl.pointer_type(tl.uint8))
+    else:
+        a = tl.load(SRC_TABLE + PART).to(tl.pointer_type(tl.float16))
+        b = tl.load(DST_TABLE + PART).to(tl.pointer_type(tl.float16))
+    e = tl.arange(0, TILE)
+    for start in tl.static_range(0, N, TILE):
+        idx = start + e
+        ok = idx < N
+        tl.store(b + dst * N + idx, tl.load(a + src * N + idx, ok, 0), ok)
+
+
+@triton.jit
+def _copy_packed(
+    PAGES, CHUNKS, SLOTS, MISSES, CACHE,
+    COUNT: tl.constexpr, CAP: tl.constexpr, PAGE: tl.constexpr,
+    N0: tl.constexpr, N1: tl.constexpr, N2: tl.constexpr, N3: tl.constexpr, TILE: tl.constexpr,
+):
+    """Copy the packed bytes of missed chunks from mapped RAM pages into a packed GPU slot cache. Both sides hold six
+    tensors [rows, chunks, n]: key codes, value codes (uint8), key/value scales, key/value minima (fp16)."""
+    request, row = tl.program_id(0), tl.program_id(1)
+    offset = row * COUNT + request
+    if tl.load(MISSES + offset):
+        chunk = tl.load(CHUNKS + offset)
+        slot = tl.load(SLOTS + offset)
+        page = PAGES + (chunk // PAGE) * 6
+        src = row.to(tl.int64) * PAGE + chunk % PAGE
+        dst = row.to(tl.int64) * CAP + slot
+        _copy_part(page, CACHE, 0, src, dst, N0, TILE, True)
+        _copy_part(page, CACHE, 1, src, dst, N1, TILE, True)
+        _copy_part(page, CACHE, 2, src, dst, N2, TILE, False)
+        _copy_part(page, CACHE, 3, src, dst, N3, TILE, False)
+        _copy_part(page, CACHE, 4, src, dst, N2, TILE, False)
+        _copy_part(page, CACHE, 5, src, dst, N3, TILE, False)
+
+
 # Tail length, tile count and the tail buffer strides change from token to token. As constexpr they made Triton
 # compile a new kernel for every decode step (300 ms/token at 1M), so they are plain runtime arguments.
 _RUNTIME = ["Q_B", "Q_H", "K_B", "K_G", "K_T", "V_B", "V_G", "V_T", "TAIL", "NP", "MN", "VALID"]
@@ -182,7 +222,10 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale, v
     when `selected` is padded to a fixed width (the padding is read but masked)."""
     rows = selected.shape[0] * selected.shape[1]
     chunks = selected.reshape(rows, -1).contiguous()
-    if slots is not None and slots.keys.shape[1] >= chunks.shape[-1]:
+    from engram.kv_pages import PackedSlotCache
+    if isinstance(slots, PackedSlotCache) and slots.capacity >= chunks.shape[-1]:
+        return _attend_packed(q, key, value, sink_key, sink_value, store, slots, chunks, scale, valid)
+    if slots is not None and not isinstance(slots, PackedSlotCache) and slots.keys.shape[1] >= chunks.shape[-1]:
         dst, miss = slots.plan(chunks, store.length)
         slot_keys, slot_values = slots.keys, slots.values
     else:
@@ -208,3 +251,26 @@ def attend(q, key, value, sink_key, sink_value, store, slots, selected, scale, v
         )
     store.record_mapped_read()
     return _slot_attention(q, key, value, sink_key, sink_value, dst, slot_keys, slot_values, scale, valid)
+
+
+def _attend_packed(q, key, value, sink_key, sink_value, store, slots, chunks, scale, valid):
+    """Packed GPU slot cache: unpack hits from the cache and misses from mapped RAM into one bf16 scratch, then copy
+    the missed packed chunks into the cache for later steps."""
+    rows, count = chunks.shape
+    dst, miss = slots.plan(chunks, store.length)
+    order = torch.arange(count, device=chunks.device).expand(rows, -1).contiguous()
+    scratch_k = key.new_empty(rows, count, store.chunk, store.dim)
+    scratch_v = torch.empty_like(scratch_k)
+    tile = triton.next_power_of_2(store.chunk * store.dim)
+    common = (count, count)
+    _fill_misses_q4[(count, rows)](slots.table, dst, order, ~miss, scratch_k, scratch_v, *common, slots.capacity,
+                                   store.chunk, store.dim, store.value_group, tile, store.bits, store.value_bits)
+    _fill_misses_q4[(count, rows)](store.device_addresses, chunks, order, miss, scratch_k, scratch_v, *common,
+                                   store.page_chunks, store.chunk, store.dim, store.value_group, tile, store.bits,
+                                   store.value_bits)
+    n0, n1, n2, n3 = slots.sizes
+    _copy_packed[(count, rows)](store.device_addresses, chunks, dst, miss, slots.table, count, slots.capacity,
+                                store.page_chunks, n0, n1, n2, n3, min(1024, triton.next_power_of_2(max(n0, n1))))
+    store.record_mapped_read()
+    return _slot_attention(q, key, value, sink_key, sink_value, order, scratch_k, scratch_v, scale, valid)
+

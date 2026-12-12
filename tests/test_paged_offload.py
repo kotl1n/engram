@@ -212,7 +212,7 @@ def test_mapped_cuda_matches_portable_decode():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and mapped pinned memory")
-@pytest.mark.parametrize("bits", [(4, 4), (4, 2), (2, 2), (4, 4, "stream")])
+@pytest.mark.parametrize("bits", [(4, 4), (4, 2), (2, 2), (4, 4, "stream"), (4, 4, "packed"), (4, 2, "packed")])
 def test_mapped_low_bit_matches_portable_decode(bits):
     pytest.importorskip("triton")
     torch.manual_seed(46)
@@ -223,7 +223,8 @@ def test_mapped_low_bit_matches_portable_decode(bits):
     with torch.inference_mode():
         portable = OffloadCache(model, **options)
         # "stream": fewer slots than sel_k, so mapped decode streams the selection with no slot cache
-        mapped = OffloadCache(model, **{**options, "gpu_slots": 2 if len(bits) > 2 else 6}, mapped_decode=True)
+        extra = {"gpu_slots": 2} if bits[2:] == ("stream",) else {"packed_slots": True} if bits[2:] == ("packed",) else {}
+        mapped = OffloadCache(model, **{**options, **extra}, mapped_decode=True)
         for cache in (portable, mapped):
             prefill(model, ids[:, :303], cache, step=101)
         for i in range(303, ids.shape[1]):
