@@ -38,7 +38,8 @@ selection is used as is). Measured on one RTX PRO 6000 (95 GB), PG19, KL to an e
 | Qwen3.5-2B, 128k (dense 4-bit) | 0.3 KB + 3.7 KB | 12 KB | 0.0009 | 6/6 | 28 ms/token |
 
 Small samples (1–2 texts, 2–8 passkeys); details and caveats in `RESULTS.md`, sections 12–16. End to end
-(planner options, `prefill`, plain `model.generate`), Qwen3.5-9B found the passkey in 3/3 260k-token haystacks.
+(planner options, `prefill`, plain `model.generate`), Qwen3.5-9B found the passkey in 3/3 260k-token haystacks
+and Qwen3.5-35B-A3B in 3/3 one-million-token haystacks (7 min prefill, 1.3 GiB GPU over the weights, 5.7 GiB RAM).
 
 ```python
 import torch
