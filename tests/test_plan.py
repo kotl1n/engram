@@ -38,4 +38,5 @@ def test_slot_cache_only_when_it_fits():
     dense = _config(["full_attention"] * 4)
     need = slot_cache_gib(dense, 1024)
     assert plan(dense, 1 << 17, vram_gib=need).options["gpu_slots"] == 1024
-    assert plan(dense, 1 << 17, vram_gib=need / 2).options["gpu_slots"] == 0
+    assert plan(dense, 1 << 17, vram_gib=need / 2).options.get("packed_slots")
+    assert plan(dense, 1 << 17, vram_gib=need / 5).options["gpu_slots"] == 0

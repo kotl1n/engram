@@ -57,10 +57,12 @@ class Plan:
     notes: list = field(default_factory=list)
 
 
-def slot_cache_gib(config, sel_k, chunk=32):
-    """GPU bytes of a bf16 slot cache holding `sel_k` chunks per attention layer (independent of context length)."""
+def slot_cache_gib(config, sel_k, chunk=32, packed=False):
+    """GPU size of a slot cache holding `sel_k` chunks per attention layer (independent of context length): bf16, or
+    packed like the 4-bit RAM pages."""
     attention, _, heads, d, _ = _layout(config)
-    return attention * heads * sel_k * chunk * d * 2 * 2 / 2**30
+    per_token = bytes_per_token(config, 4, 4, chunk) / attention / heads / d if packed else 4.0   # K+V bytes per channel
+    return attention * heads * sel_k * chunk * d * per_token / 2**30
 
 
 def plan(config, context, ram_gib=None, chunk=32, vram_gib=None):
@@ -83,9 +85,15 @@ def plan(config, context, ram_gib=None, chunk=32, vram_gib=None):
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
                        dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
         notes.append(f"select {k} chunks of {chunk} tokens per step and stream them from pinned RAM")
-        if vram_gib is not None and slot_cache_gib(config, k, chunk) <= vram_gib:
-            options["gpu_slots"] = k
-            notes.append(f"cache the selection on the GPU ({slot_cache_gib(config, k, chunk):.1f} GiB)")
+        if vram_gib is not None:
+            for packed in (False, True):                   # bf16 is fastest; packed is 3.4x smaller and still faster
+                size = slot_cache_gib(config, k, chunk, packed)
+                if size <= vram_gib:
+                    options["gpu_slots"] = k
+                    if packed:
+                        options["packed_slots"] = True
+                    notes.append(f"cache the selection on the GPU ({'packed, ' if packed else ''}{size:.1f} GiB)")
+                    break
     # 4-bit keys and values by default. Under RAM pressure, halve the cheaper half first: partial RoPE (Qwen3.5) keeps
     # 2-bit keys cheap (KL 0.004 at 128k, RESULTS.md §16; but 0.010 -> 0.036 for 35B-A3B at 1M), full RoPE needs
     # 4-bit keys and tolerates 2-bit values. Indexed models stay at 4 bits (untested).
