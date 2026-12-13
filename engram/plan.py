@@ -81,8 +81,8 @@ def plan(config, context, ram_gib=None, chunk=32, vram_gib=None):
         options.update(mode="full", mapped_decode=True)
         notes.append("few attention layers: streaming the whole low-bit archive is nearly exact (KL ~0.001-0.003)")
     else:
-        # Hybrids: 2048 chunks up to 512k; at 1M a 2048-chunk budget (6% of the context) missed a passkey that
-        # 4096 or a dense tail layer found (RESULTS.md §15b), so keep ~1/8 of the chunks.
+        # Hybrids: 2048 chunks up to 512k, then 4096 (~1/8 of the chunks at 1M: KL 0.0018 vs 0.004 for Qwen3.5-9B
+        # at about the same speed, RESULTS.md §15b).
         k = (2048 if context <= 524288 else 4096) if hybrid else (1024 if context > 65536 else 512)
         options.update(mode="sparse", sel_k=k, gpu_slots=0, summary_bits=8, mapped_decode=True,
                        dense_tail_layers=1 if hybrid and context <= 262144 else 0)    # past 256k it only costs time
