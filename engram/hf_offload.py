@@ -663,6 +663,20 @@ class IndexedOffloadLayer(OffloadLayer, _Compressed):
     def _append_summaries(self, key):
         return                                                    # the native indexer replaces chunk summaries
 
+    def snapshot(self):
+        state = super().snapshot()
+        if state is not None:
+            copy = lambda d: {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in d.items()}
+            state["indexer"] = (copy(getattr(self, "compressed_states", {})), copy(getattr(self, "compression_tails", {})))
+        return state
+
+    def restore(self, state):
+        super().restore(state)
+        if state is not None and hasattr(self, "compressed_states"):
+            states, tails = state["indexer"]
+            self.compressed_states = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in states.items()}
+            self.compression_tails = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in tails.items()}
+
     def _init_buffers(self, key, value):
         if self.cfg.packed_slots:
             raise ValueError("packed_slots is not supported for indexed attention layers")
@@ -968,8 +982,6 @@ def snapshot(cache):
 
     states = []
     for layer in cache.layers:
-        if isinstance(layer, IndexedOffloadLayer):
-            raise ValueError("snapshots of indexed attention layers are not supported")
         if isinstance(layer, OffloadLayer):
             states.append(layer.snapshot())
         elif isinstance(layer, LinearAttentionLayer):

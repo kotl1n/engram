@@ -106,7 +106,9 @@ def main():
     from hf_kvsel_eval import haystack
 
     m = load(a.model, a.ctx + 256)
-    tok = Tokenizer.from_file(os.path.join(snapshot_download(a.model), "tokenizer.json"))
+    root = snapshot_download(a.model)
+    tf = os.path.join(root, "tokenizer.json")
+    tok = Tokenizer.from_file(tf if os.path.exists(tf) else os.path.join(root, "tokenizer-compat", "tokenizer.json"))
     vocab = m.config.get_text_config().vocab_size
     data = haystack(tok, max(6_000_000, 2 * a.ctx), a.hay_dir, split="validation")
     out = open(a.out, "a") if a.out else None

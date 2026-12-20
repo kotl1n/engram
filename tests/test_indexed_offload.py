@@ -102,3 +102,26 @@ def test_blocked_indexer_matches_native_selection():
             same, total = same + int(rows.sum()), total + rows.numel()
     assert same >= 0.9 * total
     torch.testing.assert_close(got, ref, atol=0.05, rtol=0.05)
+
+
+def test_indexed_snapshot_restore_answers_like_a_fresh_prefill():
+    from engram.hf_offload import restore, snapshot
+
+    model = _qwen4()
+    doc, q = torch.randint(2, 128, (1, 300)), torch.randint(2, 128, (1, 9))
+
+    def run(cache):
+        with torch.no_grad():
+            return model(q, **cache_argument(model, cache), use_cache=True).logits[:, -1]
+
+    def fresh():
+        cache = OffloadCache(model, chunk=8, window_chunks=2, kv_bits=4, capacity=340)
+        prefill(model, doc, cache, step=96)
+        return cache
+
+    cache = fresh()
+    state = snapshot(cache)
+    first = run(cache)
+    restore(cache, state)
+    torch.testing.assert_close(run(cache), first)
+    torch.testing.assert_close(first, run(fresh()))
