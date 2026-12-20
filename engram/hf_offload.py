@@ -223,6 +223,35 @@ class OffloadLayer(DynamicLayer):
     def reset(self):
         self.__init__(self.cfg, self.index)
 
+    def snapshot(self):
+        """State to return to later with `restore`, e.g. to ask several questions about one prefilled document."""
+        if self.store is None:
+            return None
+        if self.coarse is not None:
+            raise ValueError("snapshots need flat summaries (no summary_group)")
+        n = self.tail_length
+        return dict(tail=n, key=self._key[..., :n, :].clone(), value=self._value[..., :n, :].clone(),
+                    sink=(self.sink_key, self.sink_value), chunks=self.store.length, summaries=self.summaries.length)
+
+    def restore(self, state):
+        if state is None:
+            self.reset()
+            return
+        self.store.truncate(state["chunks"])
+        self.summaries.length = state["summaries"]
+        self.sink_key, self.sink_value = state["sink"]
+        n = state["tail"]
+        if self._key.shape[-2] < n:
+            self._key = self._key.new_empty(*self._key.shape[:-2], n, self._key.shape[-1])
+            self._value = torch.empty_like(self._key)
+        self._key[..., :n, :].copy_(state["key"])
+        self._value[..., :n, :].copy_(state["value"])
+        self.tail_length = n
+        self.failed = False
+        if self.slots is not None:
+            self.slots.clear()
+        self._publish()
+
     def crop(self, *args, **kwargs):
         raise ValueError("paged offload does not support cache cropping")
 
@@ -930,3 +959,46 @@ def slot_miss_rate(cache):
     slots = [layer.slots for layer in cache.layers if isinstance(layer, OffloadLayer) and layer.slots is not None]
     total = sum(slot.total for slot in slots)
     return sum(int(slot.miss) for slot in slots) / total if total else None
+
+
+def snapshot(cache):
+    """Capture a cache (OffloadCache or DynamicCache, hybrids included) after prefilling a document, so that several
+    questions can each start from it: `state = snapshot(cache)`, ask, `restore(cache, state)`, ask the next one."""
+    from transformers.cache_utils import LinearAttentionLayer
+
+    states = []
+    for layer in cache.layers:
+        if isinstance(layer, IndexedOffloadLayer):
+            raise ValueError("snapshots of indexed attention layers are not supported")
+        if isinstance(layer, OffloadLayer):
+            states.append(layer.snapshot())
+        elif isinstance(layer, LinearAttentionLayer):
+            states.append(dict(conv={i: None if t is None else t.clone() for i, t in layer.conv_states.items()},
+                               rec={i: None if t is None else t.clone() for i, t in layer.recurrent_states.items()},
+                               previous=dict(layer.has_previous_state),
+                               length=layer.cumulative_length_linear.clone()))
+        elif getattr(layer, "keys", None) is not None and getattr(layer, "is_initialized", False):
+            states.append(dict(length=layer.keys.shape[-2]))
+        else:
+            states.append(None)
+    return states
+
+
+def restore(cache, states):
+    from transformers.cache_utils import LinearAttentionLayer
+
+    for layer, state in zip(cache.layers, states):
+        if isinstance(layer, OffloadLayer):
+            layer.restore(state)
+        elif isinstance(layer, LinearAttentionLayer):
+            for saved, live in ((state["conv"], layer.conv_states), (state["rec"], layer.recurrent_states)):
+                for i, t in saved.items():
+                    if t is not None:
+                        live[i].copy_(t)
+            layer.has_previous_state.update(state["previous"])
+            layer.cumulative_length_linear.copy_(state["length"])
+        elif state is not None:
+            drop = layer.keys.shape[-2] - state["length"]                # newer HF crops by a negative count
+            if drop:
+                layer.keys, layer.values = layer.keys[..., :state["length"], :], layer.values[..., :state["length"], :]
+

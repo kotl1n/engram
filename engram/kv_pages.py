@@ -163,6 +163,20 @@ class KVPages:
             self.device_addresses = torch.tensor(self.addresses, dtype=torch.int64, device=self.device)
         self.pages.append(page)
 
+    def truncate(self, length):
+        """Drop chunks past `length` (for cache snapshots); later appends overwrite them."""
+        if not 0 <= length <= self.length:
+            raise ValueError("can only truncate to an earlier length")
+        if self.mapped and self.pages:
+            torch.cuda.synchronize(self.device)              # mapped reads of dropped pages may still be in flight
+        keep = -(-length // self.page_chunks)
+        self.pages = self.pages[:keep]
+        if self.mapped:
+            self.addresses = self.addresses[:keep]
+            self.device_addresses = (torch.tensor(self.addresses, dtype=torch.int64, device=self.device)
+                                     if self.addresses else None)
+        self.length = length
+
     def append(self, key, value):
         """Append complete chunks, with the chunk axis at -3."""
         remaining = key.shape[-3]
@@ -262,6 +276,12 @@ class SlotCache:
     @property
     def capacity(self):
         return self.keys.shape[1]
+
+    def clear(self):
+        """Forget every cached chunk (the slots' contents become unreachable)."""
+        self.owner.fill_(-1)
+        self.where.fill_(-1)
+        self.age.zero_()
 
     def plan(self, selected, length):
         """Return destination slots and a miss mask. A selected resident slot cannot be evicted."""

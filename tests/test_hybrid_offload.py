@@ -60,3 +60,48 @@ def test_generate_continues_from_a_stepwise_prefill():
     prefill(model, ids[:, :-1], cache, step=64)
     out = model.generate(ids, max_new_tokens=8, do_sample=False, **cache_argument(model, cache))
     assert out[0, 300:].tolist() == ref[0, 300:].tolist()
+
+
+@pytest.mark.parametrize("kind", ["dynamic", "full", "sparse"])
+def test_snapshot_restore_answers_like_a_fresh_prefill(kind):
+    from engram.hf_offload import restore, snapshot
+
+    model = _hybrid()
+    doc = torch.randint(2, 100, (1, 300))
+    questions = [torch.randint(2, 100, (1, 7)) for _ in range(2)]
+
+    def make():
+        if kind == "dynamic":
+            return DynamicCache(config=model.config)
+        return OffloadCache(model, mode=kind, sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=400)
+
+    def ask(cache, q):
+        with torch.no_grad():
+            first = model(q, **cache_argument(model, cache), use_cache=True).logits[:, -1]
+            nxt = first.argmax(-1, keepdim=True)
+            out = [first]
+            for _ in range(5):                                    # enough tokens to cross a chunk boundary
+                out.append(model(nxt, **cache_argument(model, cache), use_cache=True).logits[:, -1])
+                nxt = out[-1].argmax(-1, keepdim=True)
+        return torch.cat(out)
+
+    def fresh(q):
+        cache = make()
+        with torch.no_grad():
+            if kind == "dynamic":
+                model(doc, **cache_argument(model, cache), use_cache=True)
+            else:
+                prefill(model, doc, cache, step=64)
+        return ask(cache, q)
+
+    cache = make()
+    with torch.no_grad():
+        if kind == "dynamic":
+            model(doc, **cache_argument(model, cache), use_cache=True)
+        else:
+            prefill(model, doc, cache, step=64)
+    state = snapshot(cache)
+    for q in questions:
+        got = ask(cache, q)
+        restore(cache, state)
+        torch.testing.assert_close(got, fresh(q), atol=1e-4, rtol=1e-4)
