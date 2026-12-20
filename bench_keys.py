@@ -150,7 +150,8 @@ def main():
                     del c
                 else:
                     text, number = answer(m, tok, cache, q["ids"])
-                    restore(cache, state)
+                    with torch.inference_mode():                     # the tail may have grown in it
+                        restore(cache, state)
                     ranges, picked, cover = None, None, None
                 rec = dict(model=a.model, ctx=a.ctx, doc=seed, method=method, kind=q["kind"], question=q["question"],
                            depth=None if q["target"] is None else q["target"]["start"] / a.ctx,

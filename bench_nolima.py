@@ -150,11 +150,12 @@ def main():
                     del c
                 else:
                     text_out = answer(m, tok, cache, suf, stop)
-                    restore(cache, state)
+                    with torch.inference_mode():                     # the tail may have grown in it
+                        restore(cache, state)
                     ranges, picked, cover = None, None, None
                 rec = dict(model=a.model, ctx=a.ctx, method=method, set=it["set"], test=it["test"],
                            reasoning=it["reasoning"], kind=kind, depth=it["depth"], question=q, char=it["char"],
-                           answer=text_out, correct=it["char"].lower() in text_out.lower(), picked=picked,
+                           needle_at=at, answer=text_out, correct=it["char"].lower() in text_out.lower(), picked=picked,
                            coverage=None if cover is None else round(cover, 3), ranges=ranges, tokens=len(ctx_ids),
                            seconds=round(time.perf_counter() - t1, 2), prefill_s=round(pre, 1),
                            peak_gpu_gib=round((torch.cuda.max_memory_allocated() - base) / 2**30, 2))
