@@ -29,13 +29,13 @@ def test_routes_by_coverage_of_the_question_words():
     x = rng.integers(10, 1000, 50_000)
     x[30_000:30_004] = [6001, 6002, 7, 6003]
     lexical = np.array([6001, 6002, 6003, 500])                # every rare word sits in one window
-    latent = np.array([6001, 6100, 6101, 500])                 # linked only by meaning: two words never occur
+    latent = np.array([6001, 6100, 6101, 6102, 500])               # linked only by meaning: two words never occur
     bank = TokenBank(np.concatenate([x, lexical]), 8000)
     use, ids, ranges, c = bank.route(lexical, 512)
     assert use and c == 1.0 and ranges[0][0] <= 30_000 < ranges[0][1]
     bank = TokenBank(np.concatenate([x, latent]), 8000)
     use, _, _, c = bank.route(latent, 512)
-    assert not use and c < 0.5
+    assert not use and c < 0.4
     short = TokenBank(np.concatenate([x[:300], latent]), 8000)
     assert short.route(latent, 512)[0]                       # everything fits: replay is exact
 
@@ -55,3 +55,10 @@ def test_mixed_reads_the_lexical_and_the_voted_windows():
     assert any(lo <= 40_000 < hi for lo, hi in ranges[:-1])
     assert sum(b - a for a, b in ranges) <= 2048
     assert all(b <= c for (_, b), (c, _) in zip(ranges, ranges[1:]))
+
+
+def test_prefer_replay_needs_coverage_and_an_answer():
+    from engram.replay import prefer_replay
+    assert prefer_replay(0.8, " 58052.")
+    assert not prefer_replay(0.8, "None of the characters mentioned have been to Dresden.")
+    assert not prefer_replay(0.2, "Yuki")

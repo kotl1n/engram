@@ -6,7 +6,21 @@ the best historical window (half the budget) and the end of the history with the
 with compacted positions. Nothing is trained and the code to retrieve is never given to the selector.
 """
 
+import re
+
 import numpy as np
+
+# Answers that say the re-read window does not hold the answer (then ask the full cache instead).
+ABSTAIN = re.compile(r"\b(none|no character|no one|nobody|not mentioned|not specified|not stated|cannot be determined"
+                     r"|unknown|no information|not provided|doesn't|does not|there is no)\b", re.I)
+
+
+def prefer_replay(coverage, answer, threshold=0.4):
+    """Router: keep the replay answer when the question's rare words were found together in the re-read window
+    (`coverage` >= threshold) and the model did not say the answer is missing; otherwise answer from the full
+    (Engram) cache. Calibrated on key retrieval and NoLiMa (RESULTS.md §18): it keeps replay's 36/40 and 33/40 on
+    keys at 32k/128k and stays within 2 of the cache on NoLiMa at 32k, where replay alone scores 0."""
+    return coverage >= threshold and not ABSTAIN.search(answer)
 
 
 class TokenBank:
@@ -91,7 +105,7 @@ class TokenBank:
         lo = min(max(0, at - w // 3), stop - w)
         return [(lo, lo + w), (stop, n)]
 
-    def route(self, q, width=2048, threshold=0.75, select=None):
+    def route(self, q, width=2048, threshold=0.4, select=None):
         """Replay or full cache for question ids `q`: (use_replay, ids, ranges, coverage). `select` (default `q`)
         are the ids that drive window selection, e.g. the question with its prompt wrapper."""
         ranges = self.choose(q if select is None else select, width)
