@@ -23,6 +23,31 @@ class TokenBank:
     def nbytes(self):
         return self.x.nbytes + self.freq.nbytes
 
+    def _anchors(self, a):
+        """The question's rare ids (rarest first): seen at most max(8, 1% of the history) times."""
+        n = len(self.x)
+        anchors = [int(t) for t in np.unique(a) if 0 < self.freq[t] <= max(8, n // 100)]
+        anchors.sort(key=lambda t: self.freq[t])
+        return anchors
+
+    def coverage(self, q, ranges):
+        """Share of the question's rare-token weight (idf of its 16 rarest ids) that occurs in the selected
+        historical window, in [0, 1]. The last range (the tail, which holds the question itself) is not counted
+        unless it is the only one, i.e. the whole history is re-read. A question whose key words occur together in
+        one window scores near 1; one whose answer is linked only by meaning (NoLiMa) or names something absent
+        scores low. This is the router's signal: replay when high, the full (Engram) cache otherwise."""
+        if len(ranges) == 1 and ranges[0] == (0, len(self.x)):
+            return 1.0
+        anchors = self._anchors(np.asarray(q)[-128:].astype(self.x.dtype))[:16]
+        if not anchors:
+            return 0.0
+        n = len(self.x)
+        w = {t: np.log((n + 1) / (1 + int(self.freq[t]))) for t in anchors}
+        seen = set()
+        for lo, hi in ranges[:-1]:
+            seen.update(np.intersect1d(self.x[lo:hi], np.array(anchors, dtype=self.x.dtype)).tolist())
+        return float(sum(w[t] for t in anchors if t in seen) / sum(w.values()))
+
     def choose(self, q, width=512):
         """Ranges [(lo, hi), ...] to re-read for question ids `q` (the end of the history)."""
         x, n = self.x, len(self.x)
@@ -35,8 +60,7 @@ class TokenBank:
         stop = n - width // 2
         w = width - width // 2
         a = np.asarray(q)[-128:].astype(x.dtype)
-        anchors = [int(t) for t in np.unique(a) if 0 < self.freq[t] <= max(8, n // 100)]
-        anchors.sort(key=lambda t: self.freq[t])
+        anchors = self._anchors(a)
         if not anchors:
             return [(n - width, n)]
         # Score 64-token windows (two overlapping 32-token bins per hit) by rare shared ids and ordered neighbours.
@@ -66,6 +90,14 @@ class TokenBank:
         at = int(centers[scores.argmax()])
         lo = min(max(0, at - w // 3), stop - w)
         return [(lo, lo + w), (stop, n)]
+
+    def route(self, q, width=2048, threshold=0.75, select=None):
+        """Replay or full cache for question ids `q`: (use_replay, ids, ranges, coverage). `select` (default `q`)
+        are the ids that drive window selection, e.g. the question with its prompt wrapper."""
+        ranges = self.choose(q if select is None else select, width)
+        c = self.coverage(q, ranges)
+        ids = np.concatenate([self.x[a:b] for a, b in ranges]).astype(np.int64)
+        return c >= threshold, ids, ranges, c
 
     def window(self, q, width=512):
         """The token ids to re-read, and the ranges they come from."""

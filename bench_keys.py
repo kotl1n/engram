@@ -63,6 +63,7 @@ def questions(tok, records, n, seed):
                         target=None))
     for q in out:
         q["ids"] = tok.encode(f"\nQuestion: {q['question']}\nAnswer:").ids
+        q["qids"] = tok.encode(" " + q["question"]).ids
     r.shuffle(out)
     return out
 
@@ -140,7 +141,7 @@ def main():
                 t1 = time.perf_counter()
                 if method.startswith("replay"):
                     bank = TokenBank(np.concatenate([x, q["ids"]]), vocab)
-                    ids, ranges = bank.window(np.array(q["ids"]), int(method[6:]))
+                    _, ids, ranges, cover = bank.route(np.array(q["qids"]), int(method[6:]), select=np.array(q["ids"]))
                     from transformers import DynamicCache
                     c = DynamicCache(config=m.config)
                     text, number = answer(m, tok, c, ids.tolist())
@@ -150,11 +151,11 @@ def main():
                 else:
                     text, number = answer(m, tok, cache, q["ids"])
                     restore(cache, state)
-                    ranges, picked = None, None
+                    ranges, picked, cover = None, None, None
                 rec = dict(model=a.model, ctx=a.ctx, doc=seed, method=method, kind=q["kind"], question=q["question"],
                            depth=None if q["target"] is None else q["target"]["start"] / a.ctx,
                            code=None if q["target"] is None else q["target"]["code"], answer=text, number=number,
-                           label=label(q, number, codes), picked=picked, ranges=ranges,
+                           label=label(q, number, codes), picked=picked, ranges=ranges, coverage=cover,
                            seconds=round(time.perf_counter() - t1, 2), prefill_s=round(pre, 1),
                            peak_gpu_gib=round((torch.cuda.max_memory_allocated() - base) / 2**30, 2))
                 print(json.dumps(rec), flush=True)

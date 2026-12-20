@@ -22,3 +22,19 @@ def test_falls_back_to_the_tail_without_rare_tokens():
     bank = TokenBank(x, 100)
     assert bank.choose(np.array([11, 12]), 512) == [(len(x) - 512, len(x))]
     assert bank.x.dtype == np.uint16 and TokenBank(x, 100_000).x.dtype == np.uint32
+
+
+def test_routes_by_coverage_of_the_question_words():
+    rng = np.random.default_rng(1)
+    x = rng.integers(10, 1000, 50_000)
+    x[30_000:30_004] = [6001, 6002, 7, 6003]
+    lexical = np.array([6001, 6002, 6003, 500])                # every rare word sits in one window
+    latent = np.array([6001, 6100, 6101, 500])                 # linked only by meaning: two words never occur
+    bank = TokenBank(np.concatenate([x, lexical]), 8000)
+    use, ids, ranges, c = bank.route(lexical, 512)
+    assert use and c == 1.0 and ranges[0][0] <= 30_000 < ranges[0][1]
+    bank = TokenBank(np.concatenate([x, latent]), 8000)
+    use, _, _, c = bank.route(latent, 512)
+    assert not use and c < 0.5
+    short = TokenBank(np.concatenate([x[:300], latent]), 8000)
+    assert short.route(latent, 512)[0]                       # everything fits: replay is exact

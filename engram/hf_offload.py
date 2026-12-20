@@ -975,6 +975,36 @@ def slot_miss_rate(cache):
     return sum(int(slot.miss) for slot in slots) / total if total else None
 
 
+def _copy_state(v):
+    if isinstance(v, torch.Tensor):
+        return v.clone()
+    if isinstance(v, dict):
+        return {k: _copy_state(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_copy_state(x) for x in v]
+    return v
+
+
+def _put_state(live, v):
+    """Write a saved linear-attention state back, in place where shapes match (tensors stay at their static
+    addresses for CUDA graphs); the attributes differ between transformers versions, so all are handled alike."""
+    if isinstance(v, torch.Tensor):
+        if isinstance(live, torch.Tensor) and live.shape == v.shape and live.dtype == v.dtype:
+            return live.copy_(v)
+        return v.clone()
+    if isinstance(v, dict):
+        live = live if isinstance(live, dict) else {}
+        for k in list(live):
+            if k not in v:
+                del live[k]
+        for k, x in v.items():
+            live[k] = _put_state(live.get(k), x)
+        return live
+    if isinstance(v, list):
+        return [_put_state(live[i] if isinstance(live, list) and i < len(live) else None, x) for i, x in enumerate(v)]
+    return v
+
+
 def snapshot(cache):
     """Capture a cache (OffloadCache or DynamicCache, hybrids included) after prefilling a document, so that several
     questions can each start from it: `state = snapshot(cache)`, ask, `restore(cache, state)`, ask the next one."""
@@ -985,10 +1015,7 @@ def snapshot(cache):
         if isinstance(layer, OffloadLayer):
             states.append(layer.snapshot())
         elif isinstance(layer, LinearAttentionLayer):
-            states.append(dict(conv={i: None if t is None else t.clone() for i, t in layer.conv_states.items()},
-                               rec={i: None if t is None else t.clone() for i, t in layer.recurrent_states.items()},
-                               previous=dict(layer.has_previous_state),
-                               length=layer.cumulative_length_linear.clone()))
+            states.append({k: _copy_state(v) for k, v in vars(layer).items()})
         elif getattr(layer, "keys", None) is not None and getattr(layer, "is_initialized", False):
             states.append(dict(length=layer.keys.shape[-2]))
         else:
@@ -1003,12 +1030,8 @@ def restore(cache, states):
         if isinstance(layer, OffloadLayer):
             layer.restore(state)
         elif isinstance(layer, LinearAttentionLayer):
-            for saved, live in ((state["conv"], layer.conv_states), (state["rec"], layer.recurrent_states)):
-                for i, t in saved.items():
-                    if t is not None:
-                        live[i].copy_(t)
-            layer.has_previous_state.update(state["previous"])
-            layer.cumulative_length_linear.copy_(state["length"])
+            for k, v in state.items():
+                setattr(layer, k, _put_state(getattr(layer, k, None), v))
         elif state is not None:
             drop = layer.keys.shape[-2] - state["length"]                # newer HF crops by a negative count
             if drop:
