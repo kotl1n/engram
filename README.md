@@ -22,6 +22,27 @@ Project page: **[lindot.xyz](https://lindot.xyz)**
 
 ## Long context for stock Hugging Face models (no training)
 
+**Quickest way:** read a long file once, then ask questions about it. The memory planner, the paged 4-bit cache,
+one prefill shared by all questions and the replay/cache router are chosen automatically.
+
+```bash
+pip install -e .            # Qwen3.5 also needs flash-linear-attention
+python -m engram --model Qwen/Qwen3.5-9B --file book.txt -q "What is the combination for the strongbox?"
+```
+
+```python
+from engram.session import Session
+s = Session.load("Qwen/Qwen3.5-9B", context=300_000)    # optional: ram_gib=, vram_gib=
+s.read(open("book.txt").read())
+r = s.ask("What is the combination for the strongbox?")
+print(r.text, r.path)       # "replay": exact re-read of one window; "engram": the whole cached document
+```
+
+Questions whose rare words occur in the text (codes, names, log lines) are answered by re-reading one window
+exactly, without touching the cache (V13 replay: 33/36 keys at 1M on Qwen4-35B-A3B);
+everything else, and anything replay says it cannot find, is answered from the whole
+cached document (RESULTS.md §17-18).
+
 `engram/hf_offload.py` is a drop-in KV cache for Hugging Face Transformers models. It keeps a short
 window on the GPU, moves older keys/values to paged host RAM (optionally 4-bit), and on each decoding
 step reads back only the chunks that matter. It works with full-attention models (Qwen3 tested) and

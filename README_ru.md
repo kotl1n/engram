@@ -22,6 +22,26 @@ Engram — архитектура памяти для трансформеров
 
 ## Длинный контекст для готовых моделей Hugging Face (без обучения)
 
+**Быстрее всего:** один раз прочитать длинный файл и задавать вопросы. Планировщик памяти, 4-битный кэш в RAM,
+один префилл на все вопросы и выбор между Replay и кэшем включаются сами.
+
+```bash
+pip install -e .            # для Qwen3.5 нужен ещё flash-linear-attention
+python -m engram --model Qwen/Qwen3.5-9B --file book.txt -q "What is the combination for the strongbox?"
+```
+
+```python
+from engram.session import Session
+s = Session.load("Qwen/Qwen3.5-9B", context=300_000)    # по желанию: ram_gib=, vram_gib=
+s.read(open("book.txt").read())
+r = s.ask("What is the combination for the strongbox?")
+print(r.text, r.path)       # "replay" — точное перечитывание одного окна; "engram" — весь документ из кэша
+```
+
+Вопросы, редкие слова которых есть в тексте (коды, имена, строки логов), отвечаются точным перечитыванием одного
+окна без кэша (V13 Replay: 33/36 ключей на 1M у Qwen4-35B-A3B); остальные — и те, где Replay говорит «нет
+ответа», — по всему документу из кэша (RESULTS.md §17–18).
+
 `engram/hf_offload.py` — подменяемый KV-кэш для моделей Transformers. Короткое окно остаётся на GPU,
 старые ключи и значения уходят в страницы в RAM (по желанию в 4 битах), и на каждом шаге декода
 читаются обратно только нужные куски. Работает с моделями полного внимания (проверено на Qwen3) и с
