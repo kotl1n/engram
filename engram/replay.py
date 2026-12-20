@@ -99,6 +99,44 @@ class TokenBank:
         ids = np.concatenate([self.x[a:b] for a, b in ranges]).astype(np.int64)
         return c >= threshold, ids, ranges, c
 
+    def attention_ranges(self, votes, budget, chunk=32, offset=0, span=256, stop=None, avoid=()):
+        """Disjoint history ranges, `span` tokens each and `budget` in total, around the chunks with the most
+        `votes` (from `engram.hf_offload.attention_votes`; chunk c holds cached positions [c*chunk, (c+1)*chunk),
+        i.e. bank positions shifted by `offset`), below `stop` and outside the `avoid` ranges."""
+        stop = len(self.x) if stop is None else stop
+        taken = list(avoid)
+        out = []
+        for c in np.argsort(-np.asarray(votes), kind="stable"):
+            if budget < span or votes[c] <= 0:
+                break
+            mid = int(c) * chunk + chunk // 2 - offset
+            lo = min(max(0, mid - span // 2), stop - span)
+            if lo < 0 or any(lo < b and a < lo + span for a, b in taken):
+                continue
+            out.append((lo, lo + span))
+            taken.append((lo, lo + span))
+            budget -= span
+        return sorted(out)
+
+    def mixed(self, q, width=2048, votes=None, chunk=32, offset=0, lexical=0.5, span=256):
+        """Ranges to re-read: the tail (half of `width`), the best lexical window (`lexical` of the rest) and
+        windows around the chunks the model's attention voted for (the remainder). Without votes, `choose`."""
+        n = len(self.x)
+        if votes is None or n <= width:
+            return self.choose(q, width)
+        stop = n - width // 2
+        budget = width - width // 2
+        ranges = []
+        lex = int(budget * lexical) // 2 * 2
+        if lex >= 128:
+            r = self.choose(q, max(256, 2 * lex))
+            if len(r) == 2 and r[0][1] - r[0][0] >= lex:
+                lo = min(r[0][0], stop - lex)
+                ranges.append((lo, lo + lex))
+        budget -= sum(b - a for a, b in ranges)
+        ranges += self.attention_ranges(votes, budget, chunk, offset, span, stop, ranges)
+        return sorted(ranges) + [(stop, n)]
+
     def window(self, q, width=512):
         """The token ids to re-read, and the ranges they come from."""
         ranges = self.choose(q, width)

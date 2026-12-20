@@ -38,3 +38,20 @@ def test_routes_by_coverage_of_the_question_words():
     assert not use and c < 0.5
     short = TokenBank(np.concatenate([x[:300], latent]), 8000)
     assert short.route(latent, 512)[0]                       # everything fits: replay is exact
+
+
+def test_mixed_reads_the_lexical_and_the_voted_windows():
+    rng = np.random.default_rng(2)
+    x = rng.integers(10, 1000, 50_000)
+    x[10_000:10_003] = [7001, 7002, 7003]                     # lexical match
+    question = np.array([7001, 7002, 7003, 500])
+    bank = TokenBank(np.concatenate([x, question]), 8000)
+    votes = np.zeros(50_100 // 32)
+    votes[(40_000 + 100) // 32] = 3.0                          # attention points elsewhere (offset 100)
+    votes[5] = 1.0
+    ranges = bank.mixed(question, 2048, votes, chunk=32, offset=100)
+    assert ranges[-1] == (len(bank.x) - 1024, len(bank.x))
+    assert any(lo <= 10_000 < hi for lo, hi in ranges[:-1])
+    assert any(lo <= 40_000 < hi for lo, hi in ranges[:-1])
+    assert sum(b - a for a, b in ranges) <= 2048
+    assert all(b <= c for (_, b), (c, _) in zip(ranges, ranges[1:]))

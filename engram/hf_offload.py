@@ -147,6 +147,7 @@ class OffloadLayer(DynamicLayer):
         self.cfg, self.index = cfg, index
         self.store = self.slots = None
         self.prefilling = False
+        self.probe = None                        # a list while `attention_votes` collects chunk choices
         self.coarse = self.coarse_tail = None
         self.tail_length = 0
         self.failed = False
@@ -383,6 +384,20 @@ class OffloadLayer(DynamicLayer):
             return None, None
         values, order = score.topk(min(self.cfg.sel_k, score.shape[-1]))
         return ids.gather(-1, order), values.isfinite()
+
+    def votes(self, query, scale, top=8):
+        """Chunk votes [store.length] for `query` [b, heads, t, d]: every KV group's `top` summary-scored archived
+        chunks for every query token, normalized so that the layer casts one vote in total."""
+        n = self.store.length
+        limits = torch.full((1,), n, device=query.device)
+        score, ids = self._candidates(query, limits, scale)
+        score = score[..., :n] if self.coarse is None else score
+        m = min(top, score.shape[-1])
+        best = score.topk(m).indices
+        picked = ids.gather(-1, best) if self.coarse is not None else best
+        ok = score.gather(-1, best).isfinite()
+        v = torch.bincount(picked[ok].flatten(), minlength=n)[:n].float()
+        return v / v.sum().clamp_min(1)
 
     def _candidates(self, query, limits, scale, tail_parts=()):
         """Scores [b, g, queries, chunks] of every candidate chunk, -inf outside [sink, limit), and their ids."""
@@ -870,6 +885,9 @@ def offload_attention(module, query, key, value, attention_mask, scaling=None, d
     layer = ref() if ref is not None else None
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
     t = query.shape[-2]
+    if layer is not None and layer.probe is not None and layer.store is not None and layer.store.length \
+            and layer.cfg.mode != "full" and not isinstance(layer, IndexedOffloadLayer):
+        layer.probe.append(layer.votes(query, scale))
     if layer is None:
         if attention_mask is None and 1 < t < key.shape[-2]:
             k = torch.arange(key.shape[-2], device=query.device)
@@ -967,6 +985,31 @@ def prefill(model, ids, cache, step=32768, **kwargs):
         for layer in layers:
             layer.prefilling = False
     return out.logits[:, -1]
+
+
+@torch.inference_mode()
+def attention_votes(model, cache, ids, top=8):
+    """Where the model looks for question `ids` (a token list continuing the cached history): per archived chunk
+    of `cache.layers[...].cfg.chunk` tokens, the summed votes of every sparse offload layer's top chunks for every
+    question token (see `OffloadLayer.votes`). The cache is returned to its state before the call. Only layers in
+    sparse mode have chunk summaries; indexed layers (Qwen4) are skipped."""
+    layers = [layer for layer in cache.layers if isinstance(layer, OffloadLayer)
+              and not isinstance(layer, IndexedOffloadLayer)]
+    state = snapshot(cache)
+    for layer in layers:
+        layer.probe = []
+    try:
+        model(torch.tensor([list(ids)], device=model.device), **cache_argument(model, cache), use_cache=True,
+              logits_to_keep=1)
+        votes = [v for layer in layers for v in layer.probe]
+    finally:
+        for layer in layers:
+            layer.probe = None
+        restore(cache, state)
+    if not votes:
+        return None
+    n = min(len(v) for v in votes)
+    return torch.stack([v[:n] for v in votes]).sum(0).cpu().numpy()
 
 
 def slot_miss_rate(cache):

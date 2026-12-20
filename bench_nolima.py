@@ -18,7 +18,7 @@ import numpy as np
 import torch
 
 from bench_offload import load, reset
-from engram.hf_offload import OffloadCache, cache_argument, prefill, restore, snapshot
+from engram.hf_offload import OffloadCache, attention_votes, cache_argument, prefill, restore, snapshot
 from engram.plan import plan
 from engram.replay import TokenBank
 
@@ -125,7 +125,7 @@ def main():
             base = torch.cuda.memory_allocated()
             t0 = time.perf_counter()
             ctx_ids = np.array(head_ids + hay, dtype=np.int64)
-            if method in ("kv", "engram"):
+            if method in ("kv", "engram", "esparse"):
                 if method == "kv":
                     from transformers import DynamicCache
                     cache = DynamicCache(config=m.config)
@@ -134,35 +134,55 @@ def main():
                             m(torch.tensor(ctx_ids[None, s0:s0 + a.step], device="cuda"), **cache_argument(m, cache),
                               use_cache=True, logits_to_keep=1)
                 else:
-                    cache = OffloadCache(m, **plan(m.config, a.ctx + 64).options)
+                    # esparse: the planner's long-context (sparse, chunk-selecting) settings at this length too.
+                    opts = plan(m.config, a.ctx + 64 if method == "engram" else 1 << 20).options
+                    if method == "esparse":                   # select 1/8 of the context, no dense tail
+                        opts.update(dense_tail_layers=0, capacity=a.ctx + 64, sel_k=max(32, a.ctx // 32 // 8))
+                    cache = OffloadCache(m, **opts)
                     prefill(m, torch.tensor(ctx_ids[None], device="cuda"), cache, step=a.step)
                 state = snapshot(cache)
             pre = time.perf_counter() - t0
             for kind, q, suf, qids in suffixes:
-                t1 = time.perf_counter()
-                if method.startswith("replay"):
-                    from transformers import DynamicCache
-                    bank = TokenBank(np.array(hay + suf), vocab)
-                    _, ids, ranges, cover = bank.route(np.array(qids), int(method[6:]))
-                    c = DynamicCache(config=m.config)
-                    text_out = answer(m, tok, c, head_ids + ids.tolist(), stop)
-                    picked = at is not None and any(lo <= at and at + len(nd) <= hi for lo, hi in ranges)
-                    del c
-                else:
-                    text_out = answer(m, tok, cache, suf, stop)
-                    with torch.inference_mode():                     # the tail may have grown in it
-                        restore(cache, state)
-                    ranges, picked, cover = None, None, None
-                rec = dict(model=a.model, ctx=a.ctx, method=method, set=it["set"], test=it["test"],
-                           reasoning=it["reasoning"], kind=kind, depth=it["depth"], question=q, char=it["char"],
-                           needle_at=at, answer=text_out, correct=it["char"].lower() in text_out.lower(), picked=picked,
-                           coverage=None if cover is None else round(cover, 3), ranges=ranges, tokens=len(ctx_ids),
-                           seconds=round(time.perf_counter() - t1, 2), prefill_s=round(pre, 1),
-                           peak_gpu_gib=round((torch.cuda.max_memory_allocated() - base) / 2**30, 2))
-                print(json.dumps(rec), flush=True)
-                if out:
-                    out.write(json.dumps(rec) + "\n"); out.flush()
-            if method in ("kv", "engram"):
+                runs = [method]
+                votes = None
+                if method == "esparse":
+                    t1 = time.perf_counter()
+                    votes = attention_votes(m, cache, suf)
+                    vote_s = time.perf_counter() - t1
+                    runs += ["areplay2048", "hreplay2048"]
+                for run in runs:
+                    t1 = time.perf_counter()
+                    if run.startswith(("replay", "areplay", "hreplay")):
+                        from transformers import DynamicCache
+                        bank = TokenBank(np.array(hay + suf), vocab)
+                        width = int(run.split("replay")[1])
+                        if run.startswith("replay"):
+                            _, ids, ranges, cover = bank.route(np.array(qids), width)
+                        else:
+                            ranges = bank.mixed(np.array(qids), width, votes, chunk=32, offset=len(head_ids),
+                                                lexical=0.5 if run.startswith("h") else 0.0)
+                            ids = np.concatenate([bank.x[lo:hi] for lo, hi in ranges]).astype(np.int64)
+                            cover = bank.coverage(np.array(qids), ranges)
+                        c = DynamicCache(config=m.config)
+                        text_out = answer(m, tok, c, head_ids + ids.tolist(), stop)
+                        picked = at is not None and any(lo <= at and at + len(nd) <= hi for lo, hi in ranges)
+                        del c
+                    else:
+                        text_out = answer(m, tok, cache, suf, stop)
+                        with torch.inference_mode():                 # the tail may have grown in it
+                            restore(cache, state)
+                        ranges, picked, cover = None, None, None
+                    rec = dict(model=a.model, ctx=a.ctx, method=run, set=it["set"], test=it["test"],
+                               reasoning=it["reasoning"], kind=kind, depth=it["depth"], question=q, char=it["char"],
+                               needle_at=at, answer=text_out, correct=it["char"].lower() in text_out.lower(),
+                               picked=picked, coverage=None if cover is None else round(cover, 3), ranges=ranges,
+                               tokens=len(ctx_ids), seconds=round(time.perf_counter() - t1, 2), prefill_s=round(pre, 1),
+                               vote_s=None if votes is None else round(vote_s, 2),
+                               peak_gpu_gib=round((torch.cuda.max_memory_allocated() - base) / 2**30, 2))
+                    print(json.dumps(rec), flush=True)
+                    if out:
+                        out.write(json.dumps(rec) + "\n"); out.flush()
+            if method in ("kv", "engram", "esparse"):
                 del cache, state
     if out:
         out.close()

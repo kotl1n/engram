@@ -105,3 +105,24 @@ def test_snapshot_restore_answers_like_a_fresh_prefill(kind):
         got = ask(cache, q)
         restore(cache, state)
         torch.testing.assert_close(got, fresh(q), atol=1e-4, rtol=1e-4)
+
+
+def test_attention_votes_leave_the_cache_unchanged():
+    from engram.hf_offload import attention_votes
+
+    model = _hybrid()
+    doc = torch.randint(2, 100, (1, 300))
+    q = torch.randint(2, 100, (1, 7))
+    cache = OffloadCache(model, mode="sparse", sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=400)
+    with torch.no_grad():
+        prefill(model, doc, cache, step=64)
+    votes = attention_votes(model, cache, q[0].tolist())
+    chunks = cache.layers[1].store.length
+    assert votes.shape == (chunks,) and abs(votes.sum() - 2.0) < 1e-4   # two full-attention layers, one vote each
+    with torch.no_grad():
+        after = model(q, **cache_argument(model, cache), use_cache=True).logits
+    fresh = OffloadCache(model, mode="sparse", sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=400)
+    with torch.no_grad():
+        prefill(model, doc, fresh, step=64)
+        ref = model(q, **cache_argument(model, fresh), use_cache=True).logits
+    torch.testing.assert_close(after, ref)
