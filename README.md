@@ -48,7 +48,7 @@ answers `GET name` from `KEY name = value` lines exactly, without the model, and
 is none; `--semantic-dir` (after `python get_replay_models.py ./retrievers`, `pip install -e '.[semantic]'`) adds a
 sentence index (MiniLM + MS MARCO reranker on CPU, ~30 MB per 1M tokens) that is tried when the question's words
 are not found together. `--person-names` adds a heuristic for who/which-character questions that was tuned on
-NoLiMa (RESULTS.md §19). The semantic route is experimental: the answers it leads to are not yet measured on GPU.
+NoLiMa (RESULTS.md §19). The semantic route is experimental: on NoLiMa it answers in 0.3 s instead of 2-13 s, with no significant accuracy gain over the whole cache (17 vs 10 of 174 at 128k, 32 vs 31 at 32k).
 
 Read a document once and reopen it later without a second prefill (~7 minutes for 1M tokens): `--file book.txt
 --save book.engram`, then `--open book.engram -q "..."` (or `Session.save` / `Session.open`). The file is the RAM
