@@ -132,11 +132,19 @@ class Evidence:
         self.models = models
         self.person_names = person_names
         self.parts = []
+        self.pending = []            # read but not yet embedded: the index is built on the first search
 
     def append(self, text):
-        lines = sentences(text)
-        if lines:
-            self.add_lines(lines, self.models.embed(lines))
+        """Queue text; embedding (~150 s per 1M tokens on CPU) waits until a question needs it, or `build()`."""
+        if text:
+            self.pending.append(text)
+
+    def build(self):
+        """Embed everything queued (each read stays its own block, as before)."""
+        while self.pending:
+            lines = sentences(self.pending.pop(0))
+            if lines:
+                self.add_lines(lines, self.models.embed(lines))
 
     def add_lines(self, lines, vectors):
         raw = [s.encode("utf-8") for s in lines]
@@ -145,9 +153,11 @@ class Evidence:
         self.parts.append((b"".join(raw), offsets, codes, scale, person_flags(lines)))
 
     def nbytes(self):
-        return sum(len(p[0]) + sum(x.nbytes for x in p[1:]) for p in self.parts)
+        return (sum(len(p[0]) + sum(x.nbytes for x in p[1:]) for p in self.parts)
+                + sum(len(t.encode("utf-8")) for t in self.pending))
 
     def search(self, q, lexical="", limit=64, k=3):
+        self.build()
         if not self.parts or not q.strip():
             return [], "empty", None
         query = self.models.embed([q])[0]

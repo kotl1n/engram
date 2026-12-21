@@ -101,6 +101,7 @@ def main():
         ev = Evidence(models, person_names=a.person_names)
         t0 = time.perf_counter()
         ev.append(text)
+        ev.build()
         index_s = time.perf_counter() - t0
         for (f, d), code in r.sample(list(zip(keys, codes)), 12):
             record = f"The secret tracking code for the {f} {d} lantern is {code}."
@@ -134,6 +135,7 @@ def main():
                         ev = Evidence(models, person_names=a.person_names)
                         t0 = time.perf_counter()
                         ev.append(text)
+                        ev.build()
                         index_s = time.perf_counter() - t0
                     x = route(tok, ev, text, q, template)
                     joined = "\n".join(x["parts"])

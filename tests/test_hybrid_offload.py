@@ -126,3 +126,25 @@ def test_attention_votes_leave_the_cache_unchanged():
         prefill(model, doc, fresh, step=64)
         ref = model(q, **cache_argument(model, fresh), use_cache=True).logits
     torch.testing.assert_close(after, ref)
+
+
+@pytest.mark.parametrize("mode", ["full", "sparse"])
+def test_saved_cache_answers_like_a_fresh_prefill(mode, tmp_path):
+    from engram.hf_offload import cache_state, load_cache
+
+    model = _hybrid()
+    doc = torch.randint(2, 100, (1, 300))
+    q = torch.randint(2, 100, (1, 7))
+    make = lambda: OffloadCache(model, mode=mode, sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=400)
+    cache = make()
+    with torch.no_grad():
+        prefill(model, doc, cache, step=64)
+    torch.save(cache_state(cache), tmp_path / "doc.pt")
+    with torch.no_grad():
+        ref = model(q, **cache_argument(model, cache), use_cache=True).logits
+    loaded = load_cache(make(), torch.load(tmp_path / "doc.pt", weights_only=True, mmap=True), "cpu")
+    with torch.no_grad():
+        out = model(q, **cache_argument(model, loaded), use_cache=True).logits
+        nxt = model(out[:, -1:].argmax(-1), **cache_argument(model, loaded), use_cache=True).logits
+    torch.testing.assert_close(out, ref)
+    assert nxt.isfinite().all()

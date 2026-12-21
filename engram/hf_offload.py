@@ -1057,6 +1057,77 @@ def _put_state(live, v):
     return v
 
 
+def _to(v, device):
+    if isinstance(v, torch.Tensor):
+        return v.to(device)
+    if isinstance(v, dict):
+        return {k: _to(x, device) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_to(x, device) for x in v]
+    return v
+
+
+def cache_state(cache):
+    """Everything a prefilled cache holds, as CPU tensors and plain values, for `torch.save` (see `load_cache`).
+    RAM pages are referenced, not copied; offload layers with coarse summaries are not supported."""
+    out = []
+    for layer in cache.layers:
+        if isinstance(layer, OffloadLayer):
+            if layer.store is None:
+                out.append(None)
+                continue
+            if layer.coarse is not None:
+                raise ValueError("saving needs flat summaries (no summary_group)")
+            if layer.store.mapped:
+                torch.cuda.synchronize(layer.device)
+            st, n = layer.store, layer.tail_length
+            state = dict(kind="offload", shape=(*layer._key.shape[:2], layer._key.shape[-1]), dtype=layer.dtype,
+                         chunks=st.length, pages=list(st.pages), summaries=[x.cpu() for x in layer.summaries.views()],
+                         tail_key=layer._key[..., :n, :].cpu(), tail_value=layer._value[..., :n, :].cpu(),
+                         sink=(layer.sink_key.cpu(), layer.sink_value.cpu()))
+            if isinstance(layer, IndexedOffloadLayer):
+                state["indexer"] = (_to(dict(getattr(layer, "compressed_states", {})), "cpu"),
+                                    _to(dict(getattr(layer, "compression_tails", {})), "cpu"))
+            out.append(state)
+        else:                                                   # linear-attention and plain layers: every attribute
+            out.append(dict(kind="other", attrs={k: _to(_copy_state(v), "cpu") for k, v in vars(layer).items()}))
+    return out
+
+
+@torch.no_grad()                    # normal tensors: usable both in and out of inference mode afterwards
+def load_cache(cache, states, device):
+    """Fill a new, empty `OffloadCache` (built with the same options for the same model) from `cache_state`."""
+    if len(states) != len(cache.layers):
+        raise ValueError("the saved cache is for a model with a different number of layers")
+    for layer, state in zip(cache.layers, states):
+        if state is None:
+            continue
+        if state["kind"] == "other":
+            for k, v in state["attrs"].items():
+                setattr(layer, k, _put_state(getattr(layer, k, None), _to(v, device)))
+            continue
+        if not isinstance(layer, OffloadLayer):
+            raise ValueError("the saved cache was made with other offload options")
+        b, g, d = state["shape"]
+        empty = torch.empty(b, g, 0, d, dtype=state["dtype"], device=device)
+        layer._init_buffers(empty, empty)
+        st = layer.store
+        for saved in state["pages"]:
+            st._new_page()
+            for dst, src in zip(st.pages[-1], saved):
+                dst.copy_(src)
+        st.length = state["chunks"]
+        if state["summaries"] and state["summaries"][0].shape[2]:
+            layer.summaries.append(*(x.to(device) for x in state["summaries"]))
+        layer._key, layer._value = state["tail_key"].to(device), state["tail_value"].to(device)
+        layer.tail_length = layer._key.shape[-2]
+        layer.sink_key, layer.sink_value = (x.to(device) for x in state["sink"])
+        if "indexer" in state:
+            layer.compressed_states, layer.compression_tails = (_to(x, device) for x in state["indexer"])
+        layer._publish()
+    return cache
+
+
 def snapshot(cache):
     """Capture a cache (OffloadCache or DynamicCache, hybrids included) after prefilling a document, so that several
     questions can each start from it: `state = snapshot(cache)`, ask, `restore(cache, state)`, ask the next one."""

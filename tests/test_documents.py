@@ -77,3 +77,24 @@ def test_cross_and_fallback():
     assert e.search("Where?", k=1)[1] == "dense"
     m.logit = 2
     assert e.search("Where?", k=1)[:2] == (["Then Alice opened the door."], "cross")
+
+
+def test_sentence_index_is_built_on_the_first_search():
+    class Counting:
+        embedded = 0
+
+        def embed(self, lines):
+            Counting.embedded += len(lines)
+            return np.tile(np.array([1, 0], dtype="f"), (len(lines), 1))
+
+        def rank(self, q, lines):
+            return np.array([2.0 if "door" in x else -6 for x in lines])
+
+    e = Evidence(Counting())
+    e.append("A man waited. Then Alice opened the door.")
+    e.append("Rain fell.")
+    assert Counting.embedded == 0 and e.nbytes() > 0
+    assert e.search("Where?", k=1)[:2] == (["Then Alice opened the door."], "cross")
+    assert Counting.embedded == 4                          # 3 sentences + the question
+    e.search("Where?", k=1)
+    assert Counting.embedded == 5                          # only the question again

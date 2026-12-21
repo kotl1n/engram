@@ -50,6 +50,11 @@ sentence index (MiniLM + MS MARCO reranker on CPU, ~30 MB per 1M tokens) that is
 are not found together. `--person-names` adds a heuristic for who/which-character questions that was tuned on
 NoLiMa (RESULTS.md §19). The semantic route is experimental: the answers it leads to are not yet measured on GPU.
 
+Read a document once and reopen it later without a second prefill (~7 minutes for 1M tokens): `--file book.txt
+--save book.engram`, then `--open book.engram -q "..."` (or `Session.save` / `Session.open`). The file is the RAM
+cache on disk (Qwen3.5-9B: ~6 GB per 1M tokens) plus the token archive; it is opened with
+`torch.load(weights_only=True)`, which runs no code.
+
 `engram/hf_offload.py` is a drop-in KV cache for Hugging Face Transformers models. It keeps a short
 window on the GPU, moves older keys/values to paged host RAM (optionally 4-bit), and on each decoding
 step reads back only the chunks that matter. It works with full-attention models (Qwen3 tested) and

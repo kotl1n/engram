@@ -16,13 +16,14 @@ codebase, a chat log), then ask questions about it. Everything is chosen automat
 """
 
 import os
+import sys
 import time
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
-from engram.hf_offload import OffloadCache, cache_argument, prefill, restore, snapshot
+from engram.hf_offload import OffloadCache, cache_argument, cache_state, load_cache, prefill, restore, snapshot
 from engram.plan import extend_context, plan
 from engram.replay import prefer_replay, ABSTAIN
 from engram.fast_doc import ReplayDocument
@@ -84,11 +85,14 @@ class Answer:
 class Session:
     def __init__(self, model, tokenizer, context, ram_gib=None, vram_gib=None, replay=True, width=2048,
                  threshold=0.4, step=8192, system=None, options=None, *,
-                 semantic_dir=None, records=None, semantic_top_k=3, person_names=False):
+                 semantic_dir=None, records=None, semantic_top_k=3, person_names=False, verbose=False):
         self.model, self.tok, self.context = model, tokenizer, context
         self.replay, self.width, self.threshold, self.step = replay, width, threshold, step
+        self.verbose = verbose                # report prefill progress on stderr
         self.plan = plan(model.config, context + 1024, ram_gib=ram_gib, vram_gib=vram_gib)
-        self.cache = OffloadCache(model, **(self.plan.options if options is None else options))
+        self.options = dict(self.plan.options if options is None else options)
+        self.cache = OffloadCache(model, **self.options)
+        self.system = system
         self.head, self.between, self.tail = self._template(system)
         self.head_ids = self._encode(self.head)
         self.doc = ReplayDocument(model.config.get_text_config().vocab_size)
@@ -152,6 +156,48 @@ class Session:
             self.doc = Frozen(self.doc.data[:len(self.doc)], len(self.doc.freq))
         return self.doc.nbytes()
 
+    def save(self, path):
+        """Write the read document to `path` once it is in the cache (prefilling it now if needed), so that
+        `Session.open` can answer from it later without reading it again. About the cache's RAM size on disk
+        (Qwen3.5-9B: ~6 GB per 1M tokens), plus the token archive and, if built, the sentence index."""
+        self._sync()
+        ev = self.evidence
+        torch.save(dict(version=1, context=self.context, system=self.system, options=self.options,
+                        head=self.head_ids, doc=torch.tensor(self.doc.since(0), dtype=torch.int64),
+                        cache=cache_state(self.cache),
+                        records=None if self.records is None else {k: sorted(v) for k, v in self.records.values.items()},
+                        evidence=None if ev is None else dict(
+                            parts=[[torch.frombuffer(bytearray(x), dtype=torch.uint8) if isinstance(x, bytes)
+                                    else torch.as_tensor(x) for x in p] for p in ev.parts],
+                            pending=list(ev.pending))), path)
+
+    @classmethod
+    def open(cls, path, model, tokenizer, **kwargs):
+        """A Session over a document written by `save`, for the same model. Keyword arguments as for the
+        constructor (e.g. `semantic_dir=`, needed to search a saved sentence index); the context, the system
+        prompt and the cache options come from the file."""
+        saved = torch.load(path, weights_only=True, mmap=True)           # tensors and plain values only: no code runs
+        if saved.get("version") != 1:
+            raise ValueError("not a saved Engram session")
+        if saved["records"] is not None:
+            kwargs.setdefault("records", "kv")
+        s = cls(model, tokenizer, saved["context"], system=saved["system"], options=saved["options"], **kwargs)
+        if s.head_ids != saved["head"]:
+            raise ValueError("the tokenizer or chat template differs from the one the document was saved with")
+        load_cache(s.cache, saved["cache"], model.device)
+        s.doc.extend(saved["doc"].numpy())
+        s.fed = len(s.doc)
+        if s.records is not None and saved["records"]:
+            for k, v in saved["records"].items():
+                s.records.values[k].update(v)
+        if s.evidence is not None and saved["evidence"] is not None:
+            s.evidence.parts = [(p[0].numpy().tobytes(), *(x.numpy() for x in p[1:]))
+                                for p in saved["evidence"]["parts"]]
+            s.evidence.pending = list(saved["evidence"]["pending"])
+        with torch.inference_mode():
+            s.state = snapshot(s.cache)
+        return s
+
     def lookup(self, question):
         """Return (status, value) for the explicitly supplied record schema."""
         return self.records.ask(question) if self.records else ("fallback", None)
@@ -163,8 +209,16 @@ class Session:
         if self.state is not None:
             restore(self.cache, self.state)
         new = (self.head_ids if self.fed == 0 else []) + self.doc.since(self.fed)
-        if new:
-            prefill(self.model, torch.tensor([new], device=self.model.device), self.cache, step=self.step)
+        t0, block = time.perf_counter(), 1 << 16
+        for start in range(0, len(new), block):         # one prefill call per block, to report progress
+            prefill(self.model, torch.tensor([new[start:start + block]], device=self.model.device), self.cache,
+                    step=self.step)
+            if self.verbose:
+                done = min(start + block, len(new))
+                print(f"\r  prefill {done}/{len(new)} tokens, {time.perf_counter() - t0:.0f} s", end="",
+                      file=sys.stderr, flush=True)
+        if self.verbose and new:
+            print(file=sys.stderr)
         self.fed = len(self.doc)
         self.state = snapshot(self.cache)
 

@@ -66,6 +66,7 @@ def main():
                     ev = sess.evidence = Evidence(models, person_names=a.person_names)       # Session.read feeds the sentence index too
                     t0 = time.perf_counter()
                     n = sess.read(text)
+                    ev.build()
                     index_s = time.perf_counter() - t0
                     for kind, q in group:
                         for run in ("engram", "v13", "v14"):

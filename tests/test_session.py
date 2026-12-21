@@ -97,3 +97,18 @@ def test_lexical_replay_comes_before_sentence_retrieval():
     assert s.ask("vault qzx", max_new_tokens=4).path == "replay" and Evidence.calls == 0
     s.threshold = 1.1                            # no lexical window qualifies: the retrieved sentence is used
     assert s.ask("what is it", max_new_tokens=4).path == "semantic/cross" and Evidence.calls == 1
+
+
+def test_saved_session_answers_without_reading_again(tmp_path):
+    opts = dict(mode="sparse", sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=4096)
+    m = _model()
+    s = Session(m, CharTokenizer(), context=8000, options=opts, width=256, records="kv")
+    s.read("KEY door = 1234\n" + "lorem ipsum dolor " * 120)
+    s.replay = False
+    before = s.ask("what is it", max_new_tokens=4)
+    s.save(tmp_path / "doc.pt")
+    t = Session.open(tmp_path / "doc.pt", m, CharTokenizer(), width=256)
+    t.replay = False
+    after = t.ask("what is it", max_new_tokens=4)
+    assert after.path == "engram" and after.text == before.text and t.fed == len(t.doc) == len(s.doc)
+    assert t.lookup("GET door") == ("found", "1234")
