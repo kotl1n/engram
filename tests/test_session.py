@@ -54,3 +54,46 @@ def test_session_answers_through_both_paths_and_keeps_the_cache():
     assert a.path == b.path == "engram" and a.text == b.text   # restored to the document state between questions
     s.read(" more text")
     assert s.ask("what is it", max_new_tokens=4).path == "engram" and s.fed == len(s.doc)
+
+
+def test_v14_freeze_append_and_lookup():
+    opts = dict(mode="full", chunk=8, capacity=4096)
+    s = Session(_model(), CharTokenizer(), context=4000, options=opts, records="kv")
+    s.read("KEY x = 007\n" + "words " * 90)
+    assert s.ask("GET x").text == "007"
+    assert s.ask("GET y").path == "record/no_matching_record"
+    s.replay = False
+    original = s.ask("what?", max_new_tokens=3).text
+    s.freeze()
+    assert s.ask("what?", max_new_tokens=3).text == original
+    s.read("\nKEY x = 018")
+    assert s.lookup("GET x")[0] == "conflict"
+    s.ask("what?", max_new_tokens=3)
+    assert s.fed == len(s.doc)
+
+
+def test_lexical_replay_comes_before_sentence_retrieval():
+    class Evidence:                              # always offers an unrelated sentence with a confident logit
+        calls = 0
+
+        def append(self, text):
+            pass
+
+        def nbytes(self):
+            return 0
+
+        def search(self, q, context, k=3):
+            Evidence.calls += 1
+            return ["Nothing to see here."], "cross", 5.0
+
+    opts = dict(mode="sparse", sel_k=4, chunk=8, window_chunks=2, kv_bits=4, capacity=4096)
+    rng = np.random.default_rng(0)
+    words = ["lorem", "ipsum", "dolor", "amet", "sit"]
+    doc = " ".join(rng.choice(words, 600)) + " The vault code is qzx. " + " ".join(rng.choice(words, 200))
+    s = Session(_model(), CharTokenizer(), context=8000, options=opts, width=256)
+    s.evidence = Evidence()
+    s.read(doc)
+    s.threshold = 0.0                            # every question counts as lexical: replay answers, no retrieval
+    assert s.ask("vault qzx", max_new_tokens=4).path == "replay" and Evidence.calls == 0
+    s.threshold = 1.1                            # no lexical window qualifies: the retrieved sentence is used
+    assert s.ask("what is it", max_new_tokens=4).path == "semantic/cross" and Evidence.calls == 1

@@ -43,6 +43,13 @@ exactly, without touching the cache (V13 replay: 33/36 keys at 1M on Qwen4-35B-A
 everything else, and anything replay says it cannot find, is answered from the whole
 cached document (RESULTS.md §17-18).
 
+Options: `--compact` (or `Session.freeze()`) packs the token archive of a book that will not change; `--records kv`
+answers `GET name` from `KEY name = value` lines exactly, without the model, and says `no_matching_record` when there
+is none; `--semantic-dir` (after `python get_replay_models.py ./retrievers`, `pip install -e '.[semantic]'`) adds a
+sentence index (MiniLM + MS MARCO reranker on CPU, ~30 MB per 1M tokens) that is tried when the question's words
+are not found together. `--person-names` adds a heuristic for who/which-character questions that was tuned on
+NoLiMa (RESULTS.md §19). The semantic route is experimental: the answers it leads to are not yet measured on GPU.
+
 `engram/hf_offload.py` is a drop-in KV cache for Hugging Face Transformers models. It keeps a short
 window on the GPU, moves older keys/values to paged host RAM (optionally 4-bit), and on each decoding
 step reads back only the chunks that matter. It works with full-attention models (Qwen3 tested) and

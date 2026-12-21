@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 dependencies = ["torch>=2.3", "numpy", "transformers>=5.0", "accelerate", "huggingface_hub"]
 
 [project.optional-dependencies]
+semantic = ["onnxruntime>=1.20", "tokenizers>=0.21"]
 triton = ["triton"]
 qwen35 = ["flash-linear-attention"]
 test = ["pytest"]

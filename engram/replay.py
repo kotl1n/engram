@@ -105,11 +105,17 @@ class TokenBank:
         lo = min(max(0, at - w // 3), stop - w)
         return [(lo, lo + w), (stop, n)]
 
-    def route(self, q, width=2048, threshold=0.4, select=None):
+    def route(self, q, width=2048, threshold=0.4, select=None, *, document_end=None):
         """Replay or full cache for question ids `q`: (use_replay, ids, ranges, coverage). `select` (default `q`)
         are the ids that drive window selection, e.g. the question with its prompt wrapper."""
         ranges = self.choose(q if select is None else select, width)
         c = self.coverage(q, ranges)
+        if document_end is not None and ranges != [(0, len(self.x))]:
+            # Evaluate recent document text separately. Never count the prompt.
+            left, right = ranges[-1]
+            end = min(document_end, right)
+            if left < end:
+                c = max(c, self.coverage(q, [(left,end), (end,len(self.x))]))
         ids = np.concatenate([self.x[a:b] for a, b in ranges]).astype(np.int64)
         return c >= threshold, ids, ranges, c
 

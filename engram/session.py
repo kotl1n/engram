@@ -24,7 +24,10 @@ import torch
 
 from engram.hf_offload import OffloadCache, cache_argument, prefill, restore, snapshot
 from engram.plan import extend_context, plan
-from engram.replay import TokenBank, prefer_replay
+from engram.replay import prefer_replay, ABSTAIN
+from engram.fast_doc import ReplayDocument
+from engram.frozen_doc import Frozen
+from engram.records import Records
 
 _DOC, _QUESTION = "\x00ENGRAM_DOCUMENT\x00", "\x00ENGRAM_QUESTION\x00"
 
@@ -80,14 +83,25 @@ class Answer:
 
 class Session:
     def __init__(self, model, tokenizer, context, ram_gib=None, vram_gib=None, replay=True, width=2048,
-                 threshold=0.4, step=8192, system=None, options=None):
+                 threshold=0.4, step=8192, system=None, options=None, *,
+                 semantic_dir=None, records=None, semantic_top_k=3, person_names=False):
         self.model, self.tok, self.context = model, tokenizer, context
         self.replay, self.width, self.threshold, self.step = replay, width, threshold, step
         self.plan = plan(model.config, context + 1024, ram_gib=ram_gib, vram_gib=vram_gib)
         self.cache = OffloadCache(model, **(self.plan.options if options is None else options))
         self.head, self.between, self.tail = self._template(system)
         self.head_ids = self._encode(self.head)
-        self.doc = []                         # document token ids, in order
+        self.doc = ReplayDocument(model.config.get_text_config().vocab_size)
+        if not 1 <= semantic_top_k <= 16:
+            raise ValueError("semantic_top_k must be within [1,16]")
+        self.semantic_top_k = semantic_top_k
+        if not replay and (records or semantic_dir):
+            raise ValueError("semantic and record modes require replay")
+        self.evidence = None
+        self.records = Records(records) if records else None
+        if semantic_dir is not None:
+            from engram.semantic import Evidence, Models
+            self.evidence = Evidence(Models(semantic_dir), person_names=person_names)
         self.fed = 0                          # how many of them are in the cache
         self.state = None
         eos = model.generation_config.eos_token_id
@@ -122,8 +136,25 @@ class Session:
         ids = self._encode(text)
         if len(self.head_ids) + len(self.doc) + len(ids) > self.context:
             raise ValueError(f"the document would exceed context={self.context} tokens")
-        self.doc += ids
+        if isinstance(self.doc, Frozen):
+            self.doc = self.doc.thaw()
+        # Each read is a complete chunk for sentence and record boundaries.
+        if self.evidence is not None:
+            self.evidence.append(text)
+        if self.records is not None:
+            self.records.append(text)
+        self.doc.extend(ids)
         return len(ids)
+
+    def freeze(self):
+        """Compact the document's lexical archive. A later read expands it again."""
+        if len(self.doc) and not isinstance(self.doc, Frozen):
+            self.doc = Frozen(self.doc.data[:len(self.doc)], len(self.doc.freq))
+        return self.doc.nbytes()
+
+    def lookup(self, question):
+        """Return (status, value) for the explicitly supplied record schema."""
+        return self.records.ask(question) if self.records else ("fallback", None)
 
     @torch.inference_mode()                  # one mode for prefill, answers and restores: tensors may be swapped
     def _sync(self):
@@ -131,7 +162,7 @@ class Session:
             return
         if self.state is not None:
             restore(self.cache, self.state)
-        new = (self.head_ids if self.fed == 0 else []) + self.doc[self.fed:]
+        new = (self.head_ids if self.fed == 0 else []) + self.doc.since(self.fed)
         if new:
             prefill(self.model, torch.tensor([new], device=self.model.device), self.cache, step=self.step)
         self.fed = len(self.doc)
@@ -157,17 +188,34 @@ class Session:
         from transformers import DynamicCache
 
         t0 = time.perf_counter()
+        status, value = self.lookup(question)
+        if status != "fallback":
+            return Answer(value if status == "found" else status, "record/" + status,
+                          1.0 if status == "found" else 0.0, time.perf_counter()-t0)
         suffix = self._encode(self.between + question + self.tail)
         coverage, replay_text = 0.0, None
-        if self.replay and self.doc:
-            bank = TokenBank(np.array(self.doc + suffix), self.model.config.get_text_config().vocab_size)
+        if self.replay and self.doc and len(suffix) <= self.width // 2:
             q = np.array(self._encode(" " + question))
-            _, ids, ranges, coverage = bank.route(q, self.width, self.threshold)
+            _, ids, ranges, coverage = self.doc.route(suffix, q, self.width, self.threshold, include_tail=True)
+            # 1. Lexical replay: the question's rare words occur together in one window (codes, names, log lines).
             if coverage >= self.threshold:
                 replay_text = self._generate(DynamicCache(config=self.model.config), self.head_ids + ids.tolist(),
                                              max_new_tokens)
                 if prefer_replay(coverage, replay_text, self.threshold):
                     return Answer(replay_text, "replay", coverage, time.perf_counter() - t0)
+            # 2. Sentence retrieval (opt-in): only when the words were not found together, or replay said no answer.
+            if self.evidence is not None and len(self.doc) + len(suffix) > self.width:
+                history_size = sum(b - a for a, b in ranges[:-1])     # lexical history only, never the question
+                context = self.tok.decode(ids[:history_size].tolist(), skip_special_tokens=True) if history_size else ""
+                parts, method, score = self.evidence.search(question, context, k=self.semantic_top_k)
+                snippet = self._encode("\n".join(parts)) if parts else []
+                if (method in ("person", "cross") and snippet and
+                        len(snippet) + len(suffix) <= min(self.width, self.context - len(self.head_ids))):
+                    text = self._generate(DynamicCache(config=self.model.config), self.head_ids + snippet + suffix,
+                                          max_new_tokens)
+                    if text and not ABSTAIN.search(text):
+                        return Answer(text, "semantic/" + method, coverage, time.perf_counter() - t0)
+                    replay_text = replay_text or text
         self._sync()
         try:
             text = self._generate(self.cache, suffix, max_new_tokens)
@@ -179,4 +227,5 @@ class Session:
     def memory(self):
         """Host RAM of the paged archive (planner estimate), the stock bf16 KV for comparison, and the replay archive."""
         return dict(tokens=len(self.head_ids) + len(self.doc), cache_ram_gib=self.plan.ram_gib,
-                    full_kv_gib=self.plan.full_kv_gib, token_archive_mib=round(len(self.doc) * 6 / 2**20, 1))
+                    full_kv_gib=self.plan.full_kv_gib, token_archive_mib=round(self.doc.nbytes() / 2**20, 3),
+                    semantic_payload_mib=round(self.evidence.nbytes()/2**20,3) if self.evidence is not None else 0.0)

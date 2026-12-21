@@ -792,6 +792,15 @@ def _layers(cfg, config):
     from transformers.cache_utils import LinearAttentionLayer
 
     import dataclasses
+    import inspect
+
+    def linear():
+        states = getattr(config, "number_of_conv_states", 1)
+        if "number_of_states" in inspect.signature(LinearAttentionLayer).parameters:
+            return LinearAttentionLayer(number_of_states=states)
+        if states != 1:
+            raise ValueError("Installed transformers only supports one convolution state")
+        return LinearAttentionLayer()
 
     kinds = getattr(config, "layer_types", None) or ["full_attention"] * config.num_hidden_layers
     full = [i for i, kind in enumerate(kinds) if kind == "full_attention"]          # indexed layers select natively
@@ -803,7 +812,7 @@ def _layers(cfg, config):
     dense = dataclasses.replace(cfg, mode="full", gpu_slots=0, prefill_block=0)
     return [IndexedOffloadLayer(cfg, i) if kind == "indexed_attention" else
             OffloadLayer(dense if i in tail else cfg, i) if kind == "full_attention" else
-            LinearAttentionLayer(number_of_states=getattr(config, "number_of_conv_states", 1))
+            linear()
             for i, kind in enumerate(kinds)]
 
 
