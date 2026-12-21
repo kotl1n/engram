@@ -194,10 +194,13 @@ def test_resident_flex_plan_covers_exact_causal_attention_at_full_budget(mode):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and mapped pinned memory")
-def test_mapped_cuda_matches_portable_decode():
+@pytest.mark.parametrize("dtype,atol", [(torch.float32, 1e-5), (torch.bfloat16, 0.15)])
+def test_mapped_cuda_matches_portable_decode(dtype, atol):
+    """fp32 compares the kernels themselves. In bf16 each path is ~0.05 from the fp32 logits and rounding can also
+    flip a near-tie in chunk selection, so there only gross errors are checked."""
     pytest.importorskip("triton")
     torch.manual_seed(45)
-    model = _model().cuda().eval().to(torch.bfloat16)
+    model = _model().cuda().eval().to(dtype)
     ids = torch.randint(0, 128, (2, 320), device="cuda")
     options = dict(chunk=16, window_chunks=2, sel_k=4, gpu_slots=6, page_chunks=4)
     with torch.inference_mode():
@@ -208,7 +211,7 @@ def test_mapped_cuda_matches_portable_decode():
         for i in range(303, ids.shape[1]):
             out, ref = (model(ids[:, i:i + 1], **cache_argument(model, cache)).logits
                         for cache in (mapped, portable))
-            torch.testing.assert_close(out, ref, atol=0.012, rtol=0.025)
+            torch.testing.assert_close(out, ref, atol=atol, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and mapped pinned memory")
