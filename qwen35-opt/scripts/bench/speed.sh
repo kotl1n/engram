@@ -14,8 +14,5 @@ done
 echo "#### thread scaling"
 run scale-stock-f16 $STOCK $F16  -t $SCALE -p 512 -n 64 -r 2
 run scale-fork-ours $FORK  $OURS -t $SCALE -p 512 -n 64 -r 2
-echo "#### generation after 16384 tokens of context"
-run long-stock-f16 $STOCK $F16  -t $N -p 0 -n 0 -pg 16384,64 -r 1
-run long-fork-ours $FORK  $OURS -t $N -p 0 -n 0 -pg 16384,64 -r 1
-EG_KVSEL=16,8 run long-fork-ours-kvsel $FORK $OURS -t $N -p 0 -n 0 -pg 16384,64 -r 1
+bash "$HERE/long.sh"
 step speed-DONE
