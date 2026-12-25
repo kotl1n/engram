@@ -1,0 +1,6 @@
+stock prefill 16384 tokens: 0.3 s decode: 35.0 ms/token 
+fork prefill 16384 tokens: 0.3 s decode: 20.6 ms/token 
+stock prefill 16384 tokens: 0.3 s decode: 35.1 ms/token 
+fork prefill 16384 tokens: 0.3 s decode: 21.0 ms/token 
+stock prefill 16384 tokens: 0.3 s decode: 34.5 ms/token 
+fork prefill 16384 tokens: 0.3 s decode: 21.0 ms/token 
