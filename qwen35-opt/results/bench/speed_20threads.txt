@@ -1,0 +1,96 @@
+#### round 1, 20 threads
+== stock-f16 21:32:33
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |           pp512 |        226.74 ± 5.53 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |           tg128 |         12.00 ± 0.30 |
+peak_rss_mib=8365 wall_s=41.9 rc=0
+== fork-ours 21:33:15
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           pp512 |        495.64 ± 0.70 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           tg128 |         32.27 ± 0.17 |
+peak_rss_mib=3004 wall_s=16.8 rc=0
+== stock-bf16 21:33:32
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B BF16                 |   8.06 GiB |     4.33 B | CPU        |      20 |           pp512 |        228.81 ± 5.55 |
+| qwen35 4B BF16                 |   8.06 GiB |     4.33 B | CPU        |      20 |           tg128 |         11.34 ± 0.01 |
+peak_rss_mib=8431 wall_s=43.7 rc=0
+== stock-ours 21:34:15
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           pp512 |       427.91 ± 23.79 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           tg128 |         21.60 ± 0.02 |
+peak_rss_mib=3005 wall_s=23.3 rc=0
+#### round 2, 20 threads
+== stock-f16 21:34:39
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |           pp512 |        232.09 ± 1.00 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |           tg128 |         12.34 ± 0.08 |
+peak_rss_mib=8364 wall_s=40.8 rc=0
+== fork-ours 21:35:20
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           pp512 |        492.44 ± 3.57 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           tg128 |         31.46 ± 1.41 |
+peak_rss_mib=3001 wall_s=17.2 rc=0
+== stock-bf16 21:35:37
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B BF16                 |   8.06 GiB |     4.33 B | CPU        |      20 |           pp512 |        232.14 ± 1.12 |
+| qwen35 4B BF16                 |   8.06 GiB |     4.33 B | CPU        |      20 |           tg128 |         11.31 ± 0.03 |
+peak_rss_mib=8437 wall_s=43.7 rc=0
+== stock-ours 21:36:21
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           pp512 |        444.33 ± 4.74 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           tg128 |         21.16 ± 0.54 |
+peak_rss_mib=2996 wall_s=23.7 rc=0
+#### thread scaling
+== scale-stock-f16 21:36:44
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |       4 |           pp512 |         52.78 ± 0.03 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |       4 |            tg64 |          4.44 ± 0.05 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |       8 |           pp512 |        101.45 ± 0.58 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |       8 |            tg64 |          7.77 ± 0.07 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      12 |           pp512 |        146.18 ± 0.58 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      12 |            tg64 |          9.82 ± 0.03 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      16 |           pp512 |        190.74 ± 0.38 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      16 |            tg64 |         11.39 ± 0.09 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |           pp512 |        234.93 ± 0.33 |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |            tg64 |         12.22 ± 0.45 |
+peak_rss_mib=8363 wall_s=151.4 rc=0
+== scale-fork-ours 21:39:16
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |       4 |           pp512 |        125.70 ± 0.08 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |       4 |            tg64 |         12.12 ± 0.10 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |       8 |           pp512 |        229.00 ± 0.98 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |       8 |            tg64 |         20.29 ± 0.15 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      12 |           pp512 |        319.91 ± 0.23 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      12 |            tg64 |         25.99 ± 0.01 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      16 |           pp512 |        415.15 ± 5.66 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      16 |            tg64 |         30.65 ± 0.34 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |           pp512 |        495.95 ± 0.21 |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |            tg64 |         31.60 ± 1.17 |
+peak_rss_mib=3012 wall_s=62.3 rc=0
+#### generation after 16384 tokens of context
+== long-stock-f16 21:40:18
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B F16                  |   8.06 GiB |     4.33 B | CPU        |      20 |    pp16384+tg64 |        162.46 ± 0.00 |
+peak_rss_mib=8809 wall_s=197.6 rc=0
+== long-fork-ours 21:43:36
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |    pp16384+tg64 |        328.59 ± 0.00 |
+peak_rss_mib=3514 wall_s=98.7 rc=0
+== long-fork-ours-kvsel 21:45:15
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| qwen35 4B Q4_K - Medium        |   2.66 GiB |     4.33 B | CPU        |      20 |    pp16384+tg64 |        327.91 ± 0.00 |
+peak_rss_mib=3575 wall_s=98.9 rc=0
+#### 21:46:54 speed-DONE

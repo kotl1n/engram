@@ -1,0 +1,7 @@
+== long-stock-f16 21:46:54
+context 16000 tokens: reading 193.9 tok/s, generation 10.19 tok/s
+== long-fork-ours 21:48:25
+context 16000 tokens: reading 345.1 tok/s, generation 28.16 tok/s
+== long-fork-ours-kvsel 21:49:16
+context 16000 tokens: reading 345.6 tok/s, generation 27.58 tok/s
+#### 21:50:06 long-DONE
