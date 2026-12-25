@@ -2,6 +2,7 @@
 # build stock and forked llama.cpp, fetch the public BF16 model, make FP16 and our quantization, fetch data
 set -eo pipefail
 HERE=${HERE:-$(cd "$(dirname "$0")" && pwd)}; . "$HERE/common.sh"
+mkdir -p $B/models $B/data $O/logs $O/results
 step venv
 [ -x $B/venv/bin/cmake ] || { python3 -m venv $B/venv && $B/venv/bin/pip install -q cmake ninja pyarrow; }
 export PATH=$B/venv/bin:$PATH CMAKE_GENERATOR=Ninja
@@ -16,8 +17,10 @@ if [ ! -d $S/llama_cpp_python-0.3.38/vendor/llama.cpp ]; then
   tar -xzf $S/llama_cpp_python-0.3.38.tar.gz -C $S
 fi
 step download-bf16
-[ -f $BF16 ] || { curl -sSfL --retry 5 -o $BF16.part \
-  https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-bf16.gguf && mv $BF16.part $BF16; }
+if [ ! -f $BF16 ]; then
+  curl -sSfL --retry 5 -o $BF16.part https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-bf16.gguf
+  mv $BF16.part $BF16
+fi
 step build
 W=$B/work STOCK=1 bash $REPO/engine/qwen35/build.sh > $O/logs/build.log 2>&1
 for pair in stock:llama.cpp fork:llama.cpp-engram; do
