@@ -1,0 +1,42 @@
+== llama-bench, 7 alternating rounds
+pp512: stock 90.58  fork 228.60  x2.52   (stock 68.0-92.8, fork 175.7-233.1)
+tg48: stock 6.82  fork 12.98  x1.90   (stock 5.9-7.5, fork 11.1-13.8)
+== llama-server
+== stock gsm8k
+plain tok/s 6.57 tokens 770 wall 122s
+mtp6 tok/s 8.69 tokens 780 wall 96s
+== fork gsm8k
+plain tok/s 12.07 tokens 800 wall 69s
+mtp6 tok/s 15.00 tokens 778 wall 55s
+== stock humaneval
+plain tok/s 5.82 tokens 632 wall 117s
+mtp6 tok/s 11.53 tokens 632 wall 65s
+== fork humaneval
+plain tok/s 10.18 tokens 632 wall 67s
+mtp6 tok/s 15.33 tokens 632 wall 48s
+DONE
+== decode after 16384 tokens of context
+prefill: prefill 16384 tokens: 0.3 s decode: 127.3 ms/token 
+round 1 stock: prefill 16384 tokens: 0.3 s decode: 279.4 ms/token 
+round 1 fork: prefill 16384 tokens: 0.3 s decode: 171.2 ms/token 
+round 1 kvsel: prefill 16384 tokens: 0.3 s decode: 103.0 ms/token 
+round 2 stock: prefill 16384 tokens: 0.3 s decode: 308.1 ms/token 
+round 2 fork: prefill 16384 tokens: 0.2 s decode: 128.0 ms/token 
+round 2 kvsel: prefill 16384 tokens: 0.3 s decode: 103.0 ms/token 
+round 3 stock: prefill 16384 tokens: 0.2 s decode: 312.9 ms/token 
+round 3 fork: prefill 16384 tokens: 0.2 s decode: 108.9 ms/token 
+round 3 kvsel: prefill 16384 tokens: 0.2 s decode: 90.2 ms/token 
+== decode after 32768 tokens of context
+prefill: prefill 32768 tokens: 768.3 s decode: 164.4 ms/token 
+round 1 stock: prefill 32768 tokens: 0.7 s decode: 538.0 ms/token 
+round 1 fork: prefill 32768 tokens: 0.7 s decode: 152.1 ms/token 
+round 1 kvsel: prefill 32768 tokens: 0.6 s decode: 117.9 ms/token 
+round 2 stock: prefill 32768 tokens: 0.7 s decode: 577.4 ms/token 
+round 2 fork: prefill 32768 tokens: 0.7 s decode: 157.9 ms/token 
+round 2 kvsel: prefill 32768 tokens: 0.7 s decode: 122.0 ms/token 
+round 3 stock: prefill 32768 tokens: 0.7 s decode: 598.5 ms/token 
+round 3 fork: prefill 32768 tokens: 0.7 s decode: 164.5 ms/token 
+round 3 kvsel: prefill 32768 tokens: 0.7 s decode: 117.4 ms/token 
+DONE
+
+[exited with code 0]

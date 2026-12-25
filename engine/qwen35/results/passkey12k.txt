@@ -1,0 +1,53 @@
+== exact
+prompt 1: 12847 tokens, prefill 145 s, 89 ms/token, OK: " 34877."
+prompt 2: 14247 tokens, prefill 152 s, 94 ms/token, OK: " 27636."
+prompt 3: 13607 tokens, prefill 140 s, 92 ms/token, OK: " 36341."
+prompt 4: 13216 tokens, prefill 136 s, 112 ms/token, OK: " 71205."
+prompt 5: 13437 tokens, prefill 144 s, 96 ms/token, OK: " 19634."
+prompt 6: 12602 tokens, prefill 136 s, 103 ms/token, OK: " 67800."
+prompt 7: 14138 tokens, prefill 181 s, 117 ms/token, OK: " 62353."
+prompt 8: 13390 tokens, prefill 196 s, 150 ms/token, OK: " 64020."
+retrieved 8/8
+== sel16_8
+prompt 1: 12847 tokens, prefill 0 s, 115 ms/token, OK: " 34877."
+prompt 2: 14247 tokens, prefill 0 s, 109 ms/token, OK: " 27636."
+prompt 3: 13607 tokens, prefill 0 s, 95 ms/token, OK: " 36341."
+prompt 4: 13216 tokens, prefill 0 s, 96 ms/token, OK: " 71205."
+prompt 5: 13437 tokens, prefill 0 s, 95 ms/token, MISS: " 1963."
+prompt 6: 12602 tokens, prefill 0 s, 84 ms/token, OK: " 67800."
+prompt 7: 14138 tokens, prefill 0 s, 110 ms/token, OK: " 62353."
+prompt 8: 13390 tokens, prefill 0 s, 135 ms/token, OK: " 64020."
+retrieved 7/8
+== sel16_2
+prompt 1: 12847 tokens, prefill 0 s, 88 ms/token, OK: " 34877."
+prompt 2: 14247 tokens, prefill 0 s, 115 ms/token, OK: " 27636."
+prompt 3: 13607 tokens, prefill 0 s, 89 ms/token, OK: " 36341."
+prompt 4: 13216 tokens, prefill 0 s, 100 ms/token, OK: " 71205."
+prompt 5: 13437 tokens, prefill 0 s, 69 ms/token, MISS: " 10."
+prompt 6: 12602 tokens, prefill 0 s, 76 ms/token, MISS: " 6789."
+prompt 7: 14138 tokens, prefill 0 s, 93 ms/token, OK: " 62353."
+prompt 8: 13390 tokens, prefill 0 s, 83 ms/token, OK: " 64020."
+retrieved 6/8
+== sel32_8
+prompt 1: 12847 tokens, prefill 0 s, 90 ms/token, OK: " 34877."
+prompt 2: 14247 tokens, prefill 0 s, 93 ms/token, OK: " 27636."
+prompt 3: 13607 tokens, prefill 0 s, 87 ms/token, OK: " 36341."
+prompt 4: 13216 tokens, prefill 0 s, 87 ms/token, OK: " 71205."
+prompt 5: 13437 tokens, prefill 0 s, 76 ms/token, MISS: " 1963."
+prompt 6: 12602 tokens, prefill 0 s, 86 ms/token, OK: " 67800."
+prompt 7: 14138 tokens, prefill 0 s, 86 ms/token, OK: " 62353."
+prompt 8: 13390 tokens, prefill 0 s, 98 ms/token, OK: " 64020."
+retrieved 7/8
+== sel16_0
+prompt 1: 12847 tokens, prefill 0 s, 76 ms/token, MISS: " 3829."
+prompt 2: 14247 tokens, prefill 0 s, 106 ms/token, MISS: " 123456."
+prompt 3: 13607 tokens, prefill 0 s, 86 ms/token, MISS: " 12345."
+prompt 4: 13216 tokens, prefill 0 s, 84 ms/token, MISS: " 12345."
+prompt 5: 13437 tokens, prefill 0 s, 82 ms/token, MISS: " 12345."
+prompt 6: 12602 tokens, prefill 0 s, 55 ms/token, MISS: " 64."
+prompt 7: 14138 tokens, prefill 0 s, 95 ms/token, MISS: " 123456."
+prompt 8: 13390 tokens, prefill 0 s, 73 ms/token, MISS: " 1234."
+retrieved 0/8
+DONE
+
+[exited with code 0]

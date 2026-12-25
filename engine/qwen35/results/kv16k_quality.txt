@@ -1,0 +1,8 @@
+exact: positions 256  KL mean 0.00744  median 0.00027  p99 0.1357  top1 98.05%  nll ref 1.2366 this 1.2323
+stock: positions 256  KL mean 0.02433  median 0.00024  p99 0.4223  top1 97.66%  nll ref 1.2366 this 1.2045
+sel16_8: positions 256  KL mean 0.01849  median 0.00092  p99 0.2271  top1 95.31%  nll ref 1.2366 this 1.2747
+sel16_2: positions 256  KL mean 0.04452  median 0.00327  p99 0.8404  top1 92.19%  nll ref 1.2366 this 1.2482
+sel32_8: positions 256  KL mean 0.03038  median 0.00093  p99 0.5071  top1 95.70%  nll ref 1.2366 this 1.3217
+   positions 256  KL mean 0.01273  median 0.00100  p99 0.2953  top1 96.88%  nll ref 1.2366 this 1.2588
+   positions 256  KL mean 0.03338  median 0.00313  p99 0.5409  top1 93.75%  nll ref 1.2366 this 1.2920
+   positions 256  KL mean 0.02085  median 0.00088  p99 0.4500  top1 95.70%  nll ref 1.2366 this 1.2831
