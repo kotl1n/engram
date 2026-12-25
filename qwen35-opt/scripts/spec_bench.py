@@ -6,7 +6,7 @@ is identical to the first (non-speculative) configuration.
 
 usage: spec_bench.py SERVER MODEL.gguf prompts.jsonl OUT.json [--n 12] [--max-new 200]
 """
-import argparse, json, subprocess, sys, time, urllib.request
+import argparse, json, os, subprocess, sys, time, urllib.request
 
 CONFIGS = [
     ("plain", []),
@@ -67,8 +67,11 @@ def main():
             if first is None:
                 first = texts
             results[name]["identical_to_first"] = sum(x == y for x, y in zip(first, texts))
+            # characters shared with the first configuration before the texts part ways
+            results[name]["common_prefix"] = [len(os.path.commonprefix([x, y])) for x, y in zip(first, texts)]
+            results[name]["texts"] = texts
             results[name]["n_prompts"] = len(prompts)
-            print(name, json.dumps(results[name]), flush=True)
+            print(name, json.dumps({k: v for k, v in results[name].items() if k != "texts"}), flush=True)
         except Exception as e:  # record the failure and go on with the next configuration
             results[name] = {"error": str(e)}
             print(name, "ERROR", e, flush=True)

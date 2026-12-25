@@ -1,0 +1,29 @@
+{
+ "plain": {
+  "tok_per_s": 5.899990698509401,
+  "tokens": 950,
+  "wall_s": 174.44330143928528,
+  "draft_n": 0,
+  "accepted": 0,
+  "identical_to_first": 6,
+  "n_prompts": 6
+ },
+ "mtp": {
+  "tok_per_s": 8.883624712639287,
+  "tokens": 950,
+  "wall_s": 123.05617237091064,
+  "draft_n": 742,
+  "accepted": 697,
+  "identical_to_first": 6,
+  "n_prompts": 6
+ },
+ "ngram": {
+  "tok_per_s": 10.418985804954392,
+  "tokens": 950,
+  "wall_s": 104.97368550300598,
+  "draft_n": 768,
+  "accepted": 523,
+  "identical_to_first": 6,
+  "n_prompts": 6
+ }
+}
