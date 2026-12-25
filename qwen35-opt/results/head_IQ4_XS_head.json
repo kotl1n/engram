@@ -228,6 +228,6 @@
    "top1": 0.9738219895287958
   }
  ],
- "model": "quants/_head.gguf",
+ "model": "_head.gguf",
  "tok_per_s": 48.55194288023213
 }

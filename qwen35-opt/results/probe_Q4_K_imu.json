@@ -228,6 +228,6 @@
    "top1": 0.9424083769633508
   }
  ],
- "model": "quants/Q4_K_imu.gguf",
+ "model": "Q4_K_imu.gguf",
  "tok_per_s": 78.61763400546654
 }
