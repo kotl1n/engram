@@ -14,6 +14,15 @@ kvsel для готовых моделей Hugging Face (Qwen3, Qwen3.5 / Ternar
     enable(model, chunk=64, window_chunks=16, sel_k=8)     # model — AutoModelForCausalLM
     model(ids)                                              # префилл/оценка параллельно
 
+parts (только score="mean"): 1 — чанк оценивается по среднему всех его ключей (по умолчанию, поведение прежнее);
+P>1 — чанк делится на P равных кусков, оценка чанка = максимум по кускам от q·mean(K куска) (для parts=4 и чанка 64 —
+куски по 16 токенов; chunk должен делиться на P). Короткий факт меньше тонет в среднем: на 12k токенов в CPU-движке
+(engine/qwen35, выбор у каждой головы) top-2 чанка находили его в 25 из 26 случаев против 21 из 26; для этого
+модуля замера нет. Сумма по головам (всем или KV-группы при per_group=True) берётся внутри куска, максимум — после.
+Сводки для выбора в parts раз больше.
+
+    enable(model, sel_k=8, parts=4)
+
 Длинные последовательности (T > (sink+window)·chunk) идут через kvsel; пошаговое декодирование по одному токену
 (B=1) — через _decode_step: читаются только sink, окно и выбранные чанки, сводки чанков кэшируются на модуле;
 короткие входы — через исходную реализацию (sdpa). Линейные слои гибридных моделей не трогаются.
@@ -70,10 +79,11 @@ def _summaries(module, cfg, key):
     sc = cfg.get("score", "mean")
     KV, Tk, dh = key.shape[1], key.shape[2], key.shape[3]
     nfull = Tk // C
+    np_ = cfg.get("parts", 1)
     st = getattr(module, "_kvsel_sum", None)
     # кэш годен только для продолжения той же генерации: ключей ровно на один больше, чем в прошлый раз
-    if st is None or Tk != st["Tk"] + 1 or st["sc"] != sc:
-        st = dict(n=0, sc=sc, parts=[])
+    if st is None or Tk != st["Tk"] + 1 or st["sc"] != sc or st["np"] != np_:
+        st = dict(n=0, sc=sc, np=np_, parts=[])
     st["Tk"] = Tk
     if st["n"] < nfull:
         kch = key[0, :, st["n"] * C:nfull * C].float().view(KV, nfull - st["n"], C, dh)
@@ -82,6 +92,8 @@ def _summaries(module, cfg, key):
         elif sc == "pool":
             P = cfg["pool"][str(module.layer_idx)]
             new = (pool_reps(kch[None], P["P"].to(key.device))[0],)
+        elif np_ > 1:
+            new = (kch.unflatten(2, (np_, C // np_)).mean(3),)                        # [KV,n,parts,dh]
         else:
             new = (kch.mean(2),)
         st["parts"] = [torch.cat([a, b], 1) for a, b in zip(st["parts"], new)] if st["parts"] else list(new)
@@ -119,12 +131,13 @@ def _decode_graph(module, cfg, query, key, value, scale, rep, sc, grp):
     C = cfg["chunk"]
     base_k, base_v = key._base, value._base                             # [1,KV,cap,dh] — буферы grow_cache
     Tk = key.shape[2]
+    np_ = cfg.get("parts", 1) if sc == "mean" else 1
     st = getattr(module, "_kvsel_g", None)
-    if st is None or st["bk"] is not base_k or Tk != st["Tk"] + 1:
+    if st is None or st["bk"] is not base_k or Tk != st["Tk"] + 1 or st["np"] != np_:
         cap = base_k.shape[2]
         KV, dh = base_k.shape[1], base_k.shape[3]
-        z = base_k.new_zeros(KV, cap // C, dh, dtype=torch.float32)
-        st = dict(bk=base_k, n=0, p0=z, p1=z.clone() if sc == "quest" else z, n_t=torch.zeros((), dtype=torch.long, device=key.device))
+        z = base_k.new_zeros(KV, cap // C, *((np_,) if np_ > 1 else ()), dh, dtype=torch.float32)
+        st = dict(bk=base_k, n=0, np=np_, p0=z, p1=z.clone() if sc == "quest" else z, n_t=torch.zeros((), dtype=torch.long, device=key.device))
         if key.is_cuda:
             for x in (st["p0"], st["p1"], st["n_t"], base_k, base_v):
                 torch._dynamo.mark_static_address(x)
@@ -135,6 +148,8 @@ def _decode_graph(module, cfg, query, key, value, scale, rep, sc, grp):
         kch = base_k[0, :, st["n"] * C:nf * C].float().view(base_k.shape[1], nf - st["n"], C, -1)
         if sc == "quest":
             st["p0"][:, st["n"]:nf] = kch.amax(2); st["p1"][:, st["n"]:nf] = kch.amin(2)
+        elif np_ > 1:
+            st["p0"][:, st["n"]:nf] = kch.unflatten(2, (np_, C // np_)).mean(3)
         else:
             st["p0"][:, st["n"]:nf] = kch.mean(2)
         st["n"] = nf
@@ -162,12 +177,15 @@ def _decode_static(q4, bk, bv, p0, p1, n, C, W, S, K, rep, scale, sc, grp):
     cand = (j >= S) & (j <= qc - W)
     if sc == "quest":
         g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), p0) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), p1)
+    elif p0.dim() == 4:                                                 # куски чанка: [KV,nC,parts,dh]
+        g = torch.einsum("grd,gnpd->grnp", qq, p0)
     else:
         g = torch.einsum("grd,gnd->grn", qq, p0)
-    if grp == "head":
-        g = g.reshape(H, nC)
-    else:
-        g = g.sum((1,) if grp else (0, 1), keepdim=True).expand(KV, rep, nC).reshape(H, nC)
+    if grp != "head":
+        g = g.sum((1,) if grp else (0, 1), keepdim=True)
+    if p0.dim() == 4:
+        g = g.amax(-1)                                                  # лучший кусок
+    g = g.reshape(H, nC) if grp == "head" else g.expand(KV, rep, nC).reshape(H, nC)
     g = g.masked_fill(~cand, float("-inf"))
     val, idx = g.topk(min(K, nC), -1)                                   # [H,K]
     pos = (idx[:, :, None] * C + torch.arange(C, device=dev)).reshape(H, -1)
@@ -199,14 +217,16 @@ def _decode_math(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale,
         g = torch.einsum("grd,gnd->grn", qq.clamp_min(0), parts[0]) + torch.einsum("grd,gnd->grn", qq.clamp_max(0), parts[1])
     elif sc == "pool":
         g = torch.logsumexp(torch.einsum("grd,gnmd->grnm", qq, parts[0]) * scale, -1) * t
+    elif parts[0].dim() == 4:                                     # куски чанка: [KV,nc,P,dh]
+        g = torch.einsum("grd,gnpd->grnp", qq, parts[0])
     else:
         g = torch.einsum("grd,gnd->grn", qq, parts[0])
-    if grp == "head":
-        g = g.reshape(H, ncand)
-    else:
+    if grp != "head":
         dims = (1,) if grp else (0, 1)
         g = g.logsumexp(dims, keepdim=True) if sc == "pool" else g.sum(dims, keepdim=True)
-        g = g.expand(KV, rep, ncand).reshape(H, ncand)
+    if sc == "mean" and parts[0].dim() == 4:
+        g = g.amax(-1)                                            # лучший кусок
+    g = g.reshape(H, ncand) if grp == "head" else g.expand(KV, rep, ncand).reshape(H, ncand)
     idx = g.topk(min(K, ncand), -1).indices + S                    # [H,K] номера чанков
     pos = (idx[:, :, None] * C + torch.arange(C, device=q.device)).reshape(H, -1)   # [H,K·C]
     hg = torch.arange(H, device=q.device) // rep
@@ -221,10 +241,19 @@ def _decode_math(query, key, value, parts, t, C, W, S, K, H, KV, rep, dh, scale,
     return y.to(query.dtype)[None, None], None
 
 
+def _dense(module, query, key, value, attention_mask, **kwargs):
+    """Обычное внимание transformers (sdpa)."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    T, Tk = query.shape[2], key.shape[2]
+    if attention_mask is None and 1 < T < Tk:
+        # несколько токенов поверх кэша: без маски is_causal выровнял бы треугольник по началу кэша, а не по концу
+        attention_mask = torch.ones(T, Tk, dtype=torch.bool, device=query.device).tril(Tk - T)[None, None]
+    return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
+
+
 def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kw):
     """query [B,H,T,dh], key/value [B,KV,Tk,dh] (с RoPE). -> ([B,T,H,dh], None)."""
     from torch.nn.attention.flex_attention import create_block_mask
-    from transformers.integrations.sdpa_attention import sdpa_attention_forward
     cfg = module.config.engram_kvsel
     C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
     B, H, T, dh = query.shape
@@ -232,14 +261,14 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
         # A new prompt may end at the same length as the previous generation.
         del module._kvsel_sum
     if (cfg.get("dense_prefill") and T > 1) or (T == 1 and key.shape[2] <= cfg.get("dense_decode_until", 0)):
-        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
+        return _dense(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     if getattr(module.config, "_attn_implementation", None) == HYBRID_NAME and attention_mask is not None:
-        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
+        return _dense(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     if T == 1 and B == 1 and key.shape[2] > (S + W + K) * C:      # пошаговое декодирование: читаем только выбранное
         return _decode_step(module, cfg, query, key, value, scaling)
     # декодирование по нескольку токенов / короткий вход / батч (возможен паддинг) — штатное внимание
     if T != key.shape[2] or T <= (S + W) * C or (B > 1 and attention_mask is not None):
-        return sdpa_attention_forward(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
+        return _dense(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     scale = scaling if scaling is not None else dh ** -0.5
     KV = key.shape[1]
     rep = H // KV
@@ -266,7 +295,11 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
             reps = pool_reps(kch, P["P"].to(q.device))
             tmp = P["t"].to(q.device).float().exp()
         else:
-            kc = kch.mean(3)                                                            # [B,KV,nC,dh]
+            np_ = cfg.get("parts", 1)
+            if np_ > 1:
+                kc = kch.unflatten(3, (np_, C // np_)).mean(4)                          # [B,KV,nC,parts,dh]
+            else:
+                kc = kch.mean(3)                                                        # [B,KV,nC,dh]
         del kch
         tq = torch.arange(Tp, device=q.device) // C
         n = torch.arange(nC, device=q.device)
@@ -274,12 +307,17 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
         grp = cfg.get("per_group", False)            # True: свой выбор у KV-группы; "head": у каждой головы (как Quest)
         G = H if grp == "head" else KV if grp else 1
         sel = torch.zeros(B, G, Tp, nC + 1, dtype=torch.bool, device=q.device)
-        st = 1024 if pool else 4096
+        split = not (quest or pool) and kc.dim() == 5                 # оценка по лучшему куску чанка
+        st = 1024 if pool else 4096 // kc.shape[3] if split else 4096
         for t0 in range(0, Tp, st):                                                      # по кускам: [B,G,st,nC]
             qq = q[:, :, t0:t0 + st].float().view(B, KV, rep, -1, dh)
             if pool:
                 g = pool_score(qq, reps, scale) * tmp                                       # [B,KV,rep,t,nC]
                 g = g.reshape(B, H, -1, nC) if grp == "head" else g.logsumexp(2) if grp else g.logsumexp((1, 2))[:, None]
+            elif split:
+                g = torch.einsum("bgrtd,bgnpd->bgrtnp", qq, kc)                             # [B,KV,rep,t,nC,parts]
+                g = g.flatten(1, 2) if grp == "head" else g.sum(2) if grp else g.sum((1, 2))[:, None]
+                g = g.amax(-1)
             else:
                 if quest:
                     g = torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_min(0), kmax) + torch.einsum("bgrtd,bgnd->bgrtn", qq.clamp_max(0), kmin)
@@ -309,9 +347,14 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
 
 
 def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mean", per_group=False, pool=None,
-           compile_decode=False, dense_prefill=False, dense_decode_until=0):
+           compile_decode=False, dense_prefill=False, dense_decode_until=0, parts=1):
     """Включить kvsel во всех слоях полного внимания модели (in place). Возвращает модель.
-    score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py)."""
+    score: mean | quest | pool (pool — путь к файлу или dict из engram/hf_selector.py).
+    parts: только для score="mean" — оценивать чанк по лучшему из `parts` равных кусков (1 — по среднему чанка; обычно 4)."""
+    if parts < 1 or chunk % parts:
+        raise ValueError(f"parts={parts}: нужен положительный делитель chunk={chunk}")
+    if parts > 1 and score != "mean":
+        raise ValueError('parts > 1 работает только со score="mean"')
     if isinstance(pool, str):
         pool = torch.load(pool, map_location="cpu")
     from transformers import AttentionInterface
@@ -322,7 +365,8 @@ def enable(model, chunk=64, window_chunks=16, sel_k=8, sink_chunks=1, score="mea
         AttentionMaskInterface.register(name, ALL_MASK_ATTENTION_FUNCTIONS["sdpa"])
     AttentionInterface.register(name, kvsel_attention)
     cfg = dict(chunk=chunk, window_chunks=window_chunks, sel_k=sel_k, sink_chunks=sink_chunks, score=score, per_group=per_group,
-               pool=pool, compile_decode=compile_decode, dense_prefill=dense_prefill, dense_decode_until=dense_decode_until)
+               pool=pool, compile_decode=compile_decode, dense_prefill=dense_prefill, dense_decode_until=dense_decode_until,
+               parts=parts)
     confs = {id(model.config): model.config}
     for mod in model.modules():
         if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
@@ -347,12 +391,12 @@ def disable(model, impl="sdpa"):
 
 
 def _grow_update(self, key_states, value_states, *args, **kwargs):
-    n, t = self._kvsel_n, key_states.shape[-2]
+    n, t = self.keys.shape[-2], key_states.shape[-2]           # не _kvsel_n: cache.crop() укорачивает только keys/values
     if n + t > self._kvsel_k.shape[-2]:                          # запас кончился — удвоить буфер
         cap = max(2 * self._kvsel_k.shape[-2], n + t)
         for name in ("_kvsel_k", "_kvsel_v"):
             old = getattr(self, name)
-            new = old.new_empty(*old.shape[:-2], cap, old.shape[-1])
+            new = old.new_zeros(*old.shape[:-2], cap, old.shape[-1])   # не new_empty: см. grow_cache
             new[..., :n, :] = old[..., :n, :]
             setattr(self, name, new)
     self._kvsel_k[..., n:n + t, :] = key_states
@@ -365,15 +409,17 @@ def _grow_update(self, key_states, value_states, *args, **kwargs):
 def grow_cache(cache, extra=1024):
     """HF DynamicCache на каждом шаге делает torch.cat всего кэша (копия K/V целиком — при 128k это больше половины
     времени шага). Перевести заполненный после префилла кэш на буфер с запасом `extra` позиций: новые K/V пишутся на
-    место, слои получают view. Слои без K/V (линейные слои гибридов) не трогаются."""
+    место, слои получают view. Слои без K/V (линейные слои гибридов) не трогаются.
+    Запас заполнен нулями: compile_decode="graph" читает буфер и за текущей длиной с весом 0, а 0·NaN из
+    неинициализированной памяти давал NaN на выходе."""
     import types
     for layer in getattr(cache, "layers", []):
         if not getattr(layer, "is_initialized", False) or not isinstance(getattr(layer, "keys", None), torch.Tensor):
             continue
         k, v = layer.keys, layer.values
         n = k.shape[-2]
-        layer._kvsel_k = k.new_empty(*k.shape[:-2], n + extra, k.shape[-1]); layer._kvsel_k[..., :n, :] = k
-        layer._kvsel_v = v.new_empty(*v.shape[:-2], n + extra, v.shape[-1]); layer._kvsel_v[..., :n, :] = v
+        layer._kvsel_k = k.new_zeros(*k.shape[:-2], n + extra, k.shape[-1]); layer._kvsel_k[..., :n, :] = k
+        layer._kvsel_v = v.new_zeros(*v.shape[:-2], n + extra, v.shape[-1]); layer._kvsel_v[..., :n, :] = v
         layer._kvsel_n = n
         layer.keys, layer.values = layer._kvsel_k[..., :n, :], layer._kvsel_v[..., :n, :]
         layer.update = types.MethodType(_grow_update, layer)
