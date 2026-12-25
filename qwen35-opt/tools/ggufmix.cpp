@@ -3,7 +3,9 @@
 //   ggufmix OUT.gguf BASE.gguf [MAP.txt]
 //
 // MAP.txt: one "tensor_name source.gguf" pair per line. Every tensor not listed is
-// taken from BASE.gguf; all metadata comes from BASE.gguf. Used to build mixed
+// taken from BASE.gguf; all metadata comes from BASE.gguf. If the environment variable
+// GGUFMIX_ONLY is set to a tensor name, only that tensor is written (with the metadata),
+// which makes single-tensor re-quantization with llama-quantize cheap. Used to build mixed
 // precision models out of pre-quantized uniform ones without re-quantizing.
 
 #include "ggml.h"
@@ -68,8 +70,10 @@ int main(int argc, char ** argv) {
     gguf_set_kv(out, base.g);
     const int64_t n = gguf_get_n_tensors(base.g);
     size_t used = 0;
+    const char * only = getenv("GGUFMIX_ONLY");
     for (int64_t i = 0; i < n; i++) {
         const char * name = gguf_get_tensor_name(base.g, i);
+        if (only && strcmp(only, name) != 0) continue;
         auto it = map.find(name);
         const Source & s = it == map.end() ? base : sources[it->second];
         const int64_t j = gguf_find_tensor(s.g, name);
@@ -87,6 +91,6 @@ int main(int argc, char ** argv) {
         }
     }
     if (!gguf_write_to_file(out, argv[1], false)) { fprintf(stderr, "write failed\n"); return 1; }
-    printf("%s: %lld tensors, %zu overridden\n", argv[1], (long long) n, used);
+    printf("%s: %lld tensors, %zu overridden\n", argv[1], (long long) gguf_get_n_tensors(out), used);
     return 0;
 }

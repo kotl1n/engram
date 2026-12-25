@@ -74,6 +74,7 @@ def main():
     ap.add_argument("--types", default="Q3_K,IQ4_XS,Q4_K,Q5_K,Q6_K,Q8_0")
     ap.add_argument("--budget-gb", type=float, required=True, help="total size of 2-D weights + rest, in 1e9 bytes")
     ap.add_argument("--fixed-mb", type=float, default=None, help="bytes not allocated (1-D tensors, metadata)")
+    ap.add_argument("--base-file", help="Q8_0 GGUF whose metadata the final model uses (sets the fixed part)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--recipe", help="also write a llama-quantize --tensor-type-file")
     a = ap.parse_args()
@@ -87,7 +88,7 @@ def main():
 
     fixed = a.fixed_mb * 1e6 if a.fixed_mb is not None else None
     if fixed is None:
-        total = os.path.getsize(os.path.join(a.quants, "Q8_0.gguf"))
+        total = os.path.getsize(a.base_file or os.path.join(a.quants, "Q8_0.gguf"))
         fixed = total - sum(v["Q8_0"][0] for k, v in mse.items() if k in group_of)
     budget = a.budget_gb * 1e9 - fixed
 
