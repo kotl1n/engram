@@ -12,6 +12,9 @@ CONFIGS = [
     ("plain", []),
     ("mtp", ["--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]),
     ("ngram", ["--spec-type", "ngram-mod"]),
+    ("mtp2", ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"]),
+    ("mtp6", ["--spec-type", "draft-mtp", "--spec-draft-n-max", "6"]),
+    ("mtp+ngram", ["--spec-type", "draft-mtp,ngram-mod", "--spec-draft-n-max", "3"]),
 ]
 
 
@@ -31,7 +34,7 @@ def main():
     ap.add_argument("--n", type=int, default=12)
     ap.add_argument("--max-new", type=int, default=200)
     ap.add_argument("--port", type=int, default=8791)
-    ap.add_argument("--configs", default=",".join(c for c, _ in CONFIGS))
+    ap.add_argument("--configs", default="plain,mtp,ngram")
     a = ap.parse_args()
     prompts = [json.loads(x)["prompt"] for x in open(a.prompts)][: a.n]
     results, first = {}, None
