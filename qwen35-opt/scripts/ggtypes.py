@@ -1,6 +1,7 @@
-"""Summarise tensor types/sizes of GGUF files: python types.py a.gguf b.gguf ..."""
-import sys, re, collections
-sys.path.insert(0, "/tmp/claude-0/s/213541828473/scratchpad/build/llama.cpp/gguf-py")
+"""Summarise tensor types/sizes of GGUF files: python ggtypes.py a.gguf b.gguf ..."""
+import os, sys, re, collections
+if os.environ.get("LLAMA_SRC"):  # else the installed gguf package
+    sys.path.insert(0, os.path.join(os.environ["LLAMA_SRC"], "gguf-py"))
 import gguf
 tables = []
 for path in sys.argv[1:]:

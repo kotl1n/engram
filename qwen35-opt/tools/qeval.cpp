@@ -50,7 +50,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 
 struct Args {
     std::string mode, model, docs, out, ref, tasks, prompts, json_out;
-    int max_tokens = 384, n_ctx = 4096, chunk = 128, threads = 4, parallel = 8, max_new = 400, limit = 0;
+    int max_tokens = 384, n_ctx = 4096, chunk = 128, threads = 4, parallel = 8, max_new = 400, limit = 0, repack = 1;
     std::string ctk = "f16", ctv = "f16";
 };
 
@@ -75,6 +75,7 @@ struct Model {
     Model(const Args & a, int n_seq, bool embeddings = false) {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
+        mp.use_extra_bufts = a.repack;  // 0: no weight repacking and no AMX kernels
         model = llama_model_load_from_file(a.model.c_str(), mp);
         if (!model) die("cannot load " + a.model);
         llama_context_params cp = llama_context_default_params();
@@ -553,6 +554,7 @@ int main(int argc, char ** argv) {
         else if (k == "--parallel") a.parallel = std::stoi(v);
         else if (k == "--max-new") a.max_new = std::stoi(v);
         else if (k == "--limit") a.limit = std::stoi(v);
+        else if (k == "--repack") a.repack = std::stoi(v);
         else if (k == "--ctk") a.ctk = v;
         else if (k == "--ctv") a.ctv = v;
         else die("unknown option " + k);
