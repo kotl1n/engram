@@ -257,9 +257,11 @@ def kvsel_attention(module, query, key, value, attention_mask, scaling=None, dro
     cfg = module.config.engram_kvsel
     C, W, S, K = cfg["chunk"], cfg["window_chunks"], cfg["sink_chunks"], cfg["sel_k"]
     B, H, T, dh = query.shape
-    if T > 1 and hasattr(module, "_kvsel_sum"):
-        # A new prompt may end at the same length as the previous generation.
-        del module._kvsel_sum
+    if T > 1:
+        # A new prompt (or tokens fed after cache.crop()) may end at the same length as before.
+        for name in ("_kvsel_sum", "_kvsel_g"):
+            if hasattr(module, name):
+                delattr(module, name)
     if (cfg.get("dense_prefill") and T > 1) or (T == 1 and key.shape[2] <= cfg.get("dense_decode_until", 0)):
         return _dense(module, query, key, value, attention_mask, scaling=scaling, dropout=dropout, **kw)
     if getattr(module.config, "_attn_implementation", None) == HYBRID_NAME and attention_mask is not None:

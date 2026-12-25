@@ -1,0 +1,7 @@
+Те же 8 запросов с одной подсказкой (passkey12k.txt), EG_KVSEL=window,topk,sinks,parts
+16,8,1,1: retrieved 7/8 (prompt 5 miss " 1963.")
+16,8,1,2: retrieved 8/8
+16,8,1,4: retrieved 8/8
+16,8,1,8: retrieved 8/8
+16,2,1,4: retrieved 8/8
+16,2,1,8: retrieved 8/8
