@@ -339,11 +339,25 @@ static int run_mc(const Args & a) {
     std::vector<json> detail;
     std::map<std::string, int> seen;
     std::vector<uint8_t> state;
+    // with -j, every item is also appended to <json>l as it is scored; a rerun continues after them
+    std::ofstream log;
+    size_t resume = 0, index = 0;
+    if (!a.json_out.empty()) {
+        std::ifstream prev(a.json_out + "l");
+        for (std::string line; std::getline(prev, line); resume++) {
+            json d = json::parse(line);
+            acc[d.at("task")].first += d.at("pred") == d.at("gold");
+            acc[d.at("task")].second++;
+            detail.push_back(std::move(d));
+        }
+        log.open(a.json_out + "l", std::ios::app);
+    }
     double t0 = now();
     for (auto & j : items) {
         const std::string task = j.at("task");
         if (a.limit && seen[task] >= a.limit) continue;
         seen[task]++;
+        if (index++ < resume) continue;
         auto ctx = m.tokenize(j.at("ctx"));
         std::vector<std::vector<llama_token>> ch;
         std::vector<std::string> chs;
@@ -392,7 +406,8 @@ static int run_mc(const Args & a) {
         const int gold = j.at("gold");
         acc[task].first += best == gold;
         acc[task].second++;
-        detail.push_back({{"task", task}, {"pred", best}, {"gold", gold}, {"score", final_score}});
+        detail.push_back({{"task", task}, {"pred", best}, {"gold", gold}, {"score", final_score}, {"n_tokens", ctx.size()}});
+        if (log.is_open()) log << detail.back().dump() << std::endl;
     }
     json out = {{"model", a.model}, {"seconds", now() - t0}, {"tasks", json::object()}, {"items", detail}};
     for (auto & kv : acc) {
