@@ -513,7 +513,8 @@ static int run_hstat(const Args & a) {
     gguf_context * out = gguf_init_empty();
     gguf_set_kv(out, in);
     for (ggml_tensor * t = ggml_get_first_tensor(in_ctx); t; t = ggml_get_next_tensor(in_ctx, t)) {
-        gguf_add_tensor(out, t);
+        // the context also holds the raw data blob of the file, which is not a tensor of it
+        if (gguf_find_tensor(in, ggml_get_name(t)) >= 0) gguf_add_tensor(out, t);
     }
     ggml_init_params cp = {(size_t) n_embd * 4 + 64 * 1024, nullptr, false};
     ggml_context * add = ggml_init(cp);

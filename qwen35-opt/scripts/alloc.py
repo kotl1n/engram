@@ -77,11 +77,23 @@ def main():
     ap.add_argument("--base-file", help="Q8_0 GGUF whose metadata the final model uses (sets the fixed part)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--recipe", help="also write a llama-quantize --tensor-type-file")
+    ap.add_argument("--embd-mse", help="tmse output for token_embd quantized with output-head statistics "
+                                       "(same columns as --mse-cols); replaces its row and sources")
+    ap.add_argument("--embd-src", default="embdH_{type}.gguf", help="file pattern of those sources")
+    ap.add_argument("--embd-probes", help="probes.jsonl entries (group embd) measured with those sources")
     a = ap.parse_args()
 
     cols = a.mse_cols.split(",")
     mse = load_mse(a.mse, cols)
     probes = [json.loads(x) for x in open(a.probes)]
+    if a.embd_mse:
+        mse["token_embd.weight"] = load_mse(a.embd_mse, cols)["token_embd.weight"]
+        probes = [p for p in probes if p["group"] != "embd"] + [json.loads(x) for x in open(a.embd_probes)]
+
+    def source(t, ty):
+        if a.embd_mse and t == "token_embd.weight":
+            return os.path.join(a.quants, a.embd_src.format(type=ty))
+        return os.path.join(a.quants, ty + ".gguf")
     base, sens = fit_sensitivity(probes, mse)
     group_of = {t: g for g, ts in groups().items() for t in ts}
     types = a.types.split(",")
@@ -122,7 +134,7 @@ def main():
         for t in KEEP_BF16:
             f.write(f"{t} {a.bf16}\n")
         for t in sorted(hulls):
-            f.write(f"{t} {os.path.join(a.quants, hulls[t][choice[t]][2] + '.gguf')}\n")
+            f.write(f"{t} {source(t, hulls[t][choice[t]][2])}\n")
     if a.recipe:
         # same choice in the format of `llama-quantize --tensor-type-file`
         with open(a.recipe, "w") as f:
