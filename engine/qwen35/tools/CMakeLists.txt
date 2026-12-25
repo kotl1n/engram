@@ -25,3 +25,6 @@ target_link_libraries(eg_attn_test ${GGML_LIB} ${GGML_BASE_LIB} ${GGML_CPU_LIB} 
 add_executable(eg_attn_bench eg_attn_bench.cpp)
 target_include_directories(eg_attn_bench PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/ggml/include)
 target_link_libraries(eg_attn_bench ${GGML_LIB} ${GGML_BASE_LIB} ${GGML_CPU_LIB} pthread)
+add_executable(eg_attn_seq_test eg_attn_seq_test.cpp)
+target_include_directories(eg_attn_seq_test PRIVATE ${LLAMA_DIR}/include ${LLAMA_DIR}/ggml/include)
+target_link_libraries(eg_attn_seq_test ${GGML_LIB} ${GGML_BASE_LIB} ${GGML_CPU_LIB} pthread)

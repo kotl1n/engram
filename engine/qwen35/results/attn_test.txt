@@ -1,4 +1,4 @@
 exact: 275456 values: relative RMS difference 6.32e-07, largest difference 4.17e-07
-window 1: 275456 values: relative RMS difference 3.56e-07, largest difference 5.96e-07
-window 3: 275456 values: relative RMS difference 4.82e-07, largest difference 4.17e-07
-window 8: 275456 values: relative RMS difference 5.69e-07, largest difference 4.17e-07
+window 1: 275456 values: relative RMS difference 3.66e-07, largest difference 5.36e-07
+window 3: 275456 values: relative RMS difference 4.95e-07, largest difference 4.17e-07
+window 8: 275456 values: relative RMS difference 5.90e-07, largest difference 4.17e-07

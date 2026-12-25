@@ -62,15 +62,19 @@ int main(int argc, char ** argv) {
                 else ((float *) base->data)[i] = nd(rng);
             }
         }
+        // cells the last position sees, in order: kvsel counts sinks and window over these
+        std::vector<int> seen(c.n_kv, -1);
+        int n_seen = 0;
+        for (int i = 0; i < c.n_valid; ++i) {
+            if (!(c.holes && (i % c.holes == 1 || i / 64 == 2))) seen[i] = n_seen++;
+        }
+        const int n_blk = (n_seen + 63) / 64;
         for (int p = 0; p < c.n_q; ++p) {
             const int end = c.n_valid - (c.n_q - 1 - p);   // causal: position p sees the cells before its own
             for (int i = 0; i < c.n_kv; ++i) {
                 const char * ew = getenv("EGT_WINDOW");   // hide what EG_KVSEL="W,0,1" would skip
-                int last = c.n_valid;   // one past the last visible cell, as the engine counts it
-                while (last > 0 && c.holes && ((last - 1) % c.holes == 1 || (last - 1) / 64 == 2)) --last;
-                const int n_blk = (last + 63) / 64;
-                const bool skipped = ew && c.n_q <= 8 && n_blk > 1 + atoi(ew) && i >= 64 && i < (n_blk - atoi(ew)) * 64;
-                const bool hidden = skipped || i >= end || (c.holes && i % c.holes == 1) || (c.holes && i / 64 == 2);
+                const bool skipped = ew && c.n_q <= 8 && n_blk > 1 + atoi(ew) && seen[i] >= 64 && seen[i] < (n_blk - atoi(ew)) * 64;
+                const bool hidden = skipped || i >= end || seen[i] < 0;
                 ((ggml_fp16_t *) m->data)[p * c.n_kv + i] = ggml_fp32_to_fp16(hidden ? -INFINITY : 0.0f);
             }
         }

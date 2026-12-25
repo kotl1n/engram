@@ -155,19 +155,20 @@ index 0000000..4ea28f4
 +
 +#endif // __AMX_BF16__ && __AVX512BF16__
 diff --git a/ggml/src/ggml-cpu/amx/mmq.cpp b/ggml/src/ggml-cpu/amx/mmq.cpp
-index 9f3a744..1bb8dd0 100644
+index 9f3a744..c34ad6e 100644
 --- a/ggml/src/ggml-cpu/amx/mmq.cpp
 +++ b/ggml/src/ggml-cpu/amx/mmq.cpp
-@@ -34,6 +34,8 @@
+@@ -34,6 +34,9 @@
  
  #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
  
 +inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64_t ne2);
++static inline int64_t eg_weight_offset(const ggml_tensor * t, int64_t batch_idx, int64_t ne2);
 +
  namespace {
  
  // Forced unrolling
-@@ -201,10 +203,10 @@ struct tile_config_t{
+@@ -201,10 +204,10 @@ struct tile_config_t{
  //    advanced-matrix-extensions-intrinsics-functions.html
  //
  
@@ -181,7 +182,7 @@ index 9f3a744..1bb8dd0 100644
          return;
      }
  
-@@ -221,7 +223,24 @@ inline void ggml_tile_config_init(void) {
+@@ -221,7 +224,24 @@ inline void ggml_tile_config_init(void) {
      tc.rows[7] = 16;  tc.colsb[7] = 64;
  
      _tile_loadconfig(&tc);
@@ -207,7 +208,16 @@ index 9f3a744..1bb8dd0 100644
  }
  
  // we need an extra 16 * 4B (TILE_N * int32_t) for each NB/KB block for compensation.
-@@ -1362,6 +1381,16 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
+@@ -1336,7 +1356,7 @@ struct tinygemm_kernel_avx<float, ggml_fp16_t, float, BLOCK_M, BLOCK_N, BLOCK_K>
+     tinygemm_kernel_avx<float, type, float, MB_SIZE, NB_SIZE, blck_size>::apply(    \
+         K, (const float *)src1->data + src1_offset + mb_start * K,                  \
+         (const type *)src0->data + src0_offset + nb_start * K,                      \
+-        (float *)dst->data + dst_offset + mb_start * ldc + nb_start, ldc)
++        (float *)((char *)dst->data + dst_offset) + mb_start * ldc + nb_start, ldc)
+ 
+ 
+ // re-organize in the format {NB, KB, TILE_SIZE}:
+@@ -1362,6 +1382,16 @@ void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, in
  template <typename TA, typename TB, typename TC, int BLOCK_M, int BLOCK_N, int BLOCK_K>
  struct tinygemm_kernel_vnni {};
  
@@ -224,7 +234,7 @@ index 9f3a744..1bb8dd0 100644
  template <int BLOCK_M, int BLOCK_N, int BLOCK_K>
  struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLOCK_K> {
      static void apply(int KB, const void * RESTRICT _A, const void * RESTRICT _B, float * RESTRICT C, int ldc) {
-@@ -1624,6 +1653,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q4_K, float, BLOCK_M, BLOCK_N, BLO
+@@ -1624,6 +1654,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q4_K, float, BLOCK_M, BLOCK_N, BLO
              // step 1: accumultate the quants
              __m512i acc = _mm512_setzero_si512();
              const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
@@ -232,7 +242,7 @@ index 9f3a744..1bb8dd0 100644
              const char * b_qs  = b_ptr;
              for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
                  __m512i vsum = _mm512_setzero_si512();
-@@ -1717,6 +1747,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q5_K, float, BLOCK_M, BLOCK_N, BLO
+@@ -1717,6 +1748,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q5_K, float, BLOCK_M, BLOCK_N, BLO
              // step 1: accumultate the quants
              __m512i acc = _mm512_setzero_si512();
              const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
@@ -240,7 +250,7 @@ index 9f3a744..1bb8dd0 100644
              const char * b_qs  = b_ptr;
              const char * b_qh  = b_ptr + offset_qh;
              for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
-@@ -1823,6 +1854,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q6_K, float, BLOCK_M, BLOCK_N, BLO
+@@ -1823,6 +1855,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_q6_K, float, BLOCK_M, BLOCK_N, BLO
              // accmulate the quants
              __m512i acc = _mm512_setzero_si512();
              const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
@@ -248,7 +258,7 @@ index 9f3a744..1bb8dd0 100644
              const char * b_qs = b_ptr;
              const char * b_qh = b_ptr + offset_qh;
              int mask = 0;
-@@ -1942,6 +1974,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
+@@ -1942,6 +1975,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
              // accmulate the quants
              __m512i acc = _mm512_setzero_si512();
              const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
@@ -256,7 +266,16 @@ index 9f3a744..1bb8dd0 100644
              const char * b_qs = b_ptr;
              int mask = 0;
              for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
-@@ -2206,6 +2239,8 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
+@@ -1987,7 +2021,7 @@ struct tinygemm_kernel_vnni<block_q8_K, block_iq4_xs, float, BLOCK_M, BLOCK_N, B
+     tinygemm_kernel_vnni<vec_dot_type, type, float, 1, NB_SIZE, blck_size>::apply(             \
+         KB, wdata_batch,                                                                       \
+         (const char *)src0->data + src0_offset + PACKED_INDEX(nb * kTilesN, 0, KB, TILE_SIZE), \
+-        (float *) dst->data + dst_offset + nb_start, ldc)
++        (float *)((char *) dst->data + dst_offset) + nb_start, ldc)
+ 
+ template <typename TA, typename TB, typename TC, int BLOCK_K,
+           typename std::enable_if<!is_type_qkk<TB>::value, int>::type = 0>
+@@ -2206,6 +2240,8 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
      const int k_group_size = std::is_same<TB, block_q6_K>::value ? 16 : 32;
      for (int i = 0; i < KB; ++i) {
          // step 1: accumulate the quants across 8 groups, each group with 32
@@ -265,7 +284,7 @@ index 9f3a744..1bb8dd0 100644
          for (int k = 0; k < QK_K / k_group_size; ++k) {
              GGML_DISPATCH_BOOL(k > 0, is_acc, [&] {
                  _tile_zero(TMM4);
-@@ -2261,6 +2296,84 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
+@@ -2261,6 +2297,84 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
      return;
  }
  
@@ -323,7 +342,7 @@ index 9f3a744..1bb8dd0 100644
 +        for (int i = begin; i < end; ++i) {
 +            const int batch_idx = i / NB;
 +            const int nb = i % NB;
-+            const char * B = (const char *) src0->data + ggml_batch_offset(src0, batch_idx, ne2);
++            const char * B = (const char *) src0->data + eg_weight_offset(src0, batch_idx, ne2);
 +            char * C = (char *) dst->data + ggml_batch_offset(dst, batch_idx, ne2) + nb * 2 * TILE_N * sizeof(float);
 +            const uint8_t * A = (const uint8_t *)(wdata + (size_t) batch_idx * Mp * K);
 +            const int a_stride = K * (int) sizeof(ggml_bf16_t);
@@ -350,7 +369,19 @@ index 9f3a744..1bb8dd0 100644
  } // anonymous namespace
  
  // get the packed tensor size for quantized weights
-@@ -2327,6 +2440,9 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
+@@ -2307,6 +2421,11 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
+     return i3 * t->nb[3] + i2 * t->nb[2];
+ }
+ 
++// the weights may have fewer batch slices than the output (usually one): stay inside them
++static inline int64_t eg_weight_offset(const ggml_tensor * t, int64_t batch_idx, int64_t ne2) {
++    return (batch_idx / ne2 % t->ne[3]) * t->nb[3] + (batch_idx % ne2 % t->ne[2]) * t->nb[2];
++}
++
+ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
+     struct ggml_tensor * src0 = dst->src[0];
+ 
+@@ -2327,6 +2446,9 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
          const size_t row_size_A = K / blck_size * sizeof(vec_dot_type);
          desired_wsize = n_batch * M * row_size_A;
      });
@@ -360,7 +391,7 @@ index 9f3a744..1bb8dd0 100644
  
      return desired_wsize;
  }
-@@ -2357,6 +2473,18 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2357,6 +2479,18 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
      const int64_t ne2 = dst->ne[2];
      const int64_t n_batch = ne2 * dst->ne[3];
  
@@ -379,6 +410,42 @@ index 9f3a744..1bb8dd0 100644
      if (is_floating_type) {
          constexpr int BLOCK_M = 4;
          constexpr int BLOCK_N = 6;
+@@ -2371,7 +2505,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+                     int mb = remaining / NB;
+                     int nb = remaining % NB;
+ 
+-                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
++                    int64_t src0_offset = eg_weight_offset(src0, batch_idx, ne2);
+                     int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
+                     int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+ 
+@@ -2447,7 +2581,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+                     int batch_idx = i / NB;
+                     int nb = i % NB;
+ 
+-                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
++                    int64_t src0_offset = eg_weight_offset(src0, batch_idx, ne2);
+                     int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+                     const char * wdata_batch = (const char *)wdata + batch_idx * row_size_A;
+ 
+@@ -2489,7 +2623,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+                 int mb = remaining / NB;
+                 int nb = remaining % NB;
+ 
+-                int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
++                int64_t src0_offset = eg_weight_offset(src0, batch_idx, ne2);
+                 int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+                 const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
+ 
+@@ -2502,7 +2636,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+                     mb_size, nb_size, KB,
+                     wdata_batch + mb_start * row_size_A,
+                     (const char *)src0->data + src0_offset + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),
+-                    (float *) dst->data + dst_offset + mb_start * N + nb_start, ldc);
++                    (float *)((char *) dst->data + dst_offset) + mb_start * N + nb_start, ldc);
+             }
+         });
+     });
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
 index 594da26..a6f037f 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
@@ -433,10 +500,10 @@ index 594da26..a6f037f 100644
          uint16_t sh = x[ibl].scales_h;
 diff --git a/ggml/src/ggml-cpu/eg_attn.h b/ggml/src/ggml-cpu/eg_attn.h
 new file mode 100644
-index 0000000..0ce1f63
+index 0000000..e7034a1
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/eg_attn.h
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,943 @@
 +// Attention for generation (one token, or a few in speculative decoding): the queries that share a
 +// KV head (query heads of the group x positions) read the cache together, four per pass, in blocks
 +// of 64 cells.  Stock code walks the cache once per query (16 heads per 4 KV heads on Qwen3.5-4B,
@@ -451,10 +518,14 @@ index 0000000..0ce1f63
 +// largest q . mean(K).  The mean is taken over each of `parts` pieces of a chunk and the best piece
 +// counts (parts = 1: the plain mean of the chunk; a short fact gets lost in it more easily).  No training, no extra weights; the cache itself is unchanged.
 +// Applies while generating (at most EG_SEL_MAX_Q positions at once); prompt processing stays exact.
++// Sinks, window and topk count the cells the queries SEE (not masked with -inf), in cell order: with a
++// unified KV cache the cells of the sequences interleave and removed cells leave holes.  Both forms of
++// the input are taken: a dense mask over the cache, and per sequence cell lists (kv_rows).
 +
 +#pragma once
 +
-+#if defined(__AVX512F__) && defined(__F16C__)
++// AVX-512 where the build has it, otherwise AVX2 + FMA
++#if defined(__F16C__) && (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)))
 +#include <immintrin.h>
 +#include <algorithm>
 +#include <cmath>
@@ -500,27 +571,89 @@ index 0000000..0ce1f63
 +struct eg_summaries {
 +    std::vector<float>    mean;   // [chunk][part][n_kv_head][DK]
 +    std::vector<uint64_t> tag;    // first and last key of the chunk when it was summed
++    int64_t DK   = 0;             // shape the means were laid out for
++    int64_t n_kv = 0;
 +};
 +
-+static inline uint64_t eg_chunk_tag(const ggml_tensor * k, int64_t chunk) {
-+    const char * first = (const char *) k->data + chunk * EG_BLK * k->nb[1];
-+    const char * last  = first + (EG_BLK - 1) * k->nb[1];
++// Chunk c of a list is cells[c*64 .. c*64 + 63]: the chunks count the cells one sequence sees.
++static inline uint64_t eg_cells_hash(const int32_t * cc) {
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (int i = 0; i < EG_BLK; ++i) {
++        h = (h ^ (uint64_t) cc[i]) * 0x100000001b3ull;
++    }
++    return h;
++}
++
++static inline uint64_t eg_chunk_tag(const ggml_tensor * k, const int32_t * cc) {
 +    uint64_t a, b;
-+    memcpy(&a, first, sizeof(a));
-+    memcpy(&b, last, sizeof(b));
-+    return (a * 0x9E3779B97F4A7C15ull) ^ b;
++    memcpy(&a, (const char *) k->data + cc[0]          * k->nb[1], sizeof(a));
++    memcpy(&b, (const char *) k->data + cc[EG_BLK - 1] * k->nb[1], sizeof(b));
++    return (a * 0x9E3779B97F4A7C15ull) ^ b ^ eg_cells_hash(cc);
 +}
 +
 +// called by one thread before the heads are processed
-+static inline eg_summaries & eg_update_summaries(const ggml_tensor * k, int64_t n_chunks) {
-+    static std::map<const void *, eg_summaries> cache;   // one entry per layer's cache
-+    eg_summaries & s = cache[k->data];
++// Each layer keeps one set of summaries per list, so sequences do not evict each other; `now` numbers the
++// graph node: sets of this node are never dropped, older ones are when the layer holds too many chunks.
++static inline eg_summaries & eg_update_summaries(const ggml_tensor * k, const int32_t * cells, int64_t n_chunks, uint64_t now) {
++    struct list_set { std::vector<uint64_t> id; uint64_t used; int key; };
++    // per calling thread, so that contexts running side by side do not share them
++    static thread_local std::map<const void *, std::vector<list_set>> lists;
++    static thread_local std::map<std::pair<const void *, int>, eg_summaries> cache;
++    static thread_local int next_key = 0;
++
++    std::vector<uint64_t> id(n_chunks);
++    for (int64_t c = 0; c < n_chunks; ++c) {
++        id[c] = eg_cells_hash(cells + c * EG_BLK);
++    }
++    // the longest set that agrees with this list on all the chunks both have
++    std::vector<list_set> & sets = lists[k->data];
++    int best = -1;
++    for (int i = 0; i < (int) sets.size(); ++i) {
++        const size_t m = std::min(sets[i].id.size(), id.size());
++        if (std::equal(id.begin(), id.begin() + m, sets[i].id.begin()) && (best < 0 || sets[i].id.size() > sets[best].id.size())) {
++            best = i;
++        }
++    }
++    if (best < 0) {
++        best = (int) sets.size();
++        sets.push_back({ {}, now, next_key++ });
++    }
++    if (id.size() > sets[best].id.size()) {
++        sets[best].id = id;
++    }
++    sets[best].used = now;
++    const int key = sets[best].key;
++
++    // drop the least recently used sets
++    size_t total = 0;
++    for (const list_set & x : sets) {
++        total += x.id.size();
++    }
++    while (total > (size_t) (2 * (k->ne[1] / EG_BLK) + 64)) {
++        auto old = std::min_element(sets.begin(), sets.end(), [](const list_set & a, const list_set & b) { return a.used < b.used; });
++        if (old->used == now) {
++            break;
++        }
++        total -= old->id.size();
++        cache.erase({ k->data, old->key });
++        sets.erase(old);
++    }
++
++    eg_summaries & s = cache[{ k->data, key }];
 +
 +    const int64_t DK   = k->ne[0];
 +    const int64_t n_kv = k->ne[2];
 +    const size_t  row  = (size_t) n_kv * DK;
 +    const int     P    = eg_attn_cfg().parts;
 +    const int     len  = EG_BLK / P;
++
++    // another model can get a cache at the same address
++    if (s.DK != DK || s.n_kv != n_kv) {
++        s.tag.clear();
++        s.mean.clear();
++        s.DK   = DK;
++        s.n_kv = n_kv;
++    }
 +
 +    if ((int64_t) s.tag.size() < n_chunks) {
 +        s.tag.resize(n_chunks, 0);
@@ -529,7 +662,8 @@ index 0000000..0ce1f63
 +
 +    std::vector<float> tmp(DK);
 +    for (int64_t c = 0; c < n_chunks; ++c) {
-+        const uint64_t tag = eg_chunk_tag(k, c);
++        const int32_t * cc  = cells + c * EG_BLK;
++        const uint64_t  tag = eg_chunk_tag(k, cc);
 +        if (s.tag[c] == tag) {
 +            continue;
 +        }
@@ -538,8 +672,8 @@ index 0000000..0ce1f63
 +            for (int p = 0; p < P; ++p) {
 +                float * out = s.mean.data() + (c * P + p) * row + g * DK;
 +                std::fill(out, out + DK, 0.0f);
-+                for (int64_t i = c * EG_BLK + p * len; i < c * EG_BLK + (p + 1) * len; ++i) {
-+                    const char * key = (const char *) k->data + i * k->nb[1] + g * k->nb[2];
++                for (int i = p * len; i < (p + 1) * len; ++i) {
++                    const char * key = (const char *) k->data + cc[i] * k->nb[1] + g * k->nb[2];
 +                    if (k->type == GGML_TYPE_F16) {
 +                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) key, tmp.data(), DK);
 +                    } else {
@@ -600,6 +734,8 @@ index 0000000..0ce1f63
 +    }
 +}
 +
++#if defined(__AVX512F__)
++
 +static inline __m512 eg_load16(const char * p, bool f16) {
 +    return f16 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) p)) : _mm512_loadu_ps((const float *) p);
 +}
@@ -624,12 +760,98 @@ index 0000000..0ce1f63
 +    return out;
 +}
 +
++#else // AVX2: 16 registers of 8 values
++
++template <bool F16>
++static inline __m256 eg_load8(const char * p) {
++    return F16 ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) p)) : _mm256_loadu_ps((const float *) p);
++}
++
++// sums of 4 registers -> element i = sum of the i-th argument
++static inline __m128 eg_hsum4(__m256 a, __m256 b, __m256 c, __m256 d) {
++    const __m256 t = _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d));
++    return _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
++}
++
++// q . k * scale for NQ query heads over the 64 cells of a block. The accumulators and the keys of
++// one step have to fit in the registers: 4 cells at a time for one or two heads, else 2.
++template <int NQ, bool F16>
++static inline void eg_block_scores(const float * const * q, const char * k, size_t k_stride, int64_t DK, float scale,
++                                   float (*kq)[EG_BLK]) {
++    constexpr int NC  = NQ <= 2 ? 4 : 2;
++    const size_t step = F16 ? 16 : 32;   // bytes per 8 values
++    const __m128 sc   = _mm_set1_ps(scale);
++
++    for (int c = 0; c < EG_BLK; c += NC) {
++        __m256 acc[NQ][NC];
++        for (int h = 0; h < NQ; ++h) {
++            for (int j = 0; j < NC; ++j) {
++                acc[h][j] = _mm256_setzero_ps();
++            }
++        }
++        const char * key = k + c * k_stride;
++        for (int64_t d = 0; d < DK/8; ++d) {
++            __m256 kv[NC];
++            for (int j = 0; j < NC; ++j) {
++                kv[j] = eg_load8<F16>(key + j*k_stride + d*step);
++            }
++            for (int h = 0; h < NQ; ++h) {
++                const __m256 qv = _mm256_loadu_ps(q[h] + 8*d);
++                for (int j = 0; j < NC; ++j) {
++                    acc[h][j] = _mm256_fmadd_ps(qv, kv[j], acc[h][j]);
++                }
++            }
++        }
++        for (int h = 0; h < NQ; ++h) {
++            if (NC == 4) {
++                const __m128 sum = eg_hsum4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
++                _mm_storeu_ps(kq[h] + c, _mm_mul_ps(sum, sc));
++            } else {
++                const __m128 sum = eg_hsum4(acc[h][0], acc[h][1], acc[h][0], acc[h][1]);
++                _mm_storel_pi((__m64 *) (kq[h] + c), _mm_mul_ps(sum, sc));
++            }
++        }
++    }
++}
++
++// out += p . V, 4 cells at a time so that every row of V is read once, front to back
++template <int NQ, bool F16>
++static inline void eg_block_sum(const char * v, size_t v_stride, int64_t DV, const float (*kq)[EG_BLK], float * out) {
++    const size_t step = F16 ? 16 : 32;
++
++    for (int c = 0; c < EG_BLK; c += 4) {
++        __m256 p[NQ][4];
++        for (int h = 0; h < NQ; ++h) {
++            for (int j = 0; j < 4; ++j) {
++                p[h][j] = _mm256_broadcast_ss(kq[h] + c + j);
++            }
++        }
++        const char * val = v + c * v_stride;
++        for (int64_t d = 0; d < DV/8; ++d) {
++            __m256 vv[4];
++            for (int j = 0; j < 4; ++j) {
++                vv[j] = eg_load8<F16>(val + j*v_stride + d*step);
++            }
++            for (int h = 0; h < NQ; ++h) {
++                __m256 acc = _mm256_loadu_ps(out + h*DV + 8*d);
++                for (int j = 0; j < 4; ++j) {
++                    acc = _mm256_fmadd_ps(p[h][j], vv[j], acc);
++                }
++                _mm256_storeu_ps(out + h*DV + 8*d, acc);
++            }
++        }
++    }
++}
++
++#endif
++
 +// one block of 64 cells for NQ query heads: scores, running softmax, weighted sum of V
 +template <int NQ>
 +static inline void eg_attn_block(const float * const * q, const char * k, const char * v, size_t k_stride, size_t v_stride,
 +                                 bool f16, int64_t DK, int64_t DV, const float * const * mask /* NQ x (64 or null) */,
 +                                 float scale, float * M, float * S, float * out /* NQ x DV */) {
 +    alignas(64) float kq[NQ][EG_BLK];
++#if defined(__AVX512F__)
 +    const size_t step = f16 ? 32 : 64;   // bytes per 16 values
 +
 +    // scores: 4 cells at a time, NQ heads
@@ -660,6 +882,14 @@ index 0000000..0ce1f63
 +        }
 +    }
 +
++#else
++    if (f16) {
++        eg_block_scores<NQ, true >(q, k, k_stride, DK, scale, kq);
++    } else {
++        eg_block_scores<NQ, false>(q, k, k_stride, DK, scale, kq);
++    }
++#endif
++
 +    // softmax over the block, keeping the running maximum of each head
 +    for (int h = 0; h < NQ; ++h) {
 +        float mx;
@@ -681,6 +911,7 @@ index 0000000..0ce1f63
 +        S[h] += ggml_vec_soft_max_f32(EG_BLK, kq[h], kq[h], M_new);
 +    }
 +
++#if defined(__AVX512F__)
 +    // out += p . V, 64 values at a time
 +    for (int64_t d = 0; d < DV/16; d += 4) {
 +        __m512 acc[NQ][4];
@@ -709,6 +940,13 @@ index 0000000..0ce1f63
 +            }
 +        }
 +    }
++#else
++    if (f16) {
++        eg_block_sum<NQ, true >(v, v_stride, DV, kq, out);
++    } else {
++        eg_block_sum<NQ, false>(v, v_stride, DV, kq, out);
++    }
++#endif
 +}
 +
 +// one query: a query head at one position
@@ -790,16 +1028,18 @@ index 0000000..0ce1f63
 +        }
 +
 +        if (n < EG_BLK) {
-+            const size_t row = (size_t) k->nb[0] * DK;
-+            tail_k.assign(EG_BLK * row, 0);
-+            tail_v.assign(EG_BLK * row, 0);
++            const size_t krow = (size_t) k->nb[0] * DK;
++            const size_t vrow = (size_t) v->nb[0] * DV;
++            tail_k.assign(EG_BLK * krow, 0);
++            tail_v.assign(EG_BLK * vrow, 0);
 +            for (int64_t c = 0; c < n; ++c) {
-+                memcpy(tail_k.data() + c * row, kp + c * ks, row);
-+                memcpy(tail_v.data() + c * row, vp + c * vs, row);
++                memcpy(tail_k.data() + c * krow, kp + c * ks, krow);
++                memcpy(tail_v.data() + c * vrow, vp + c * vs, vrow);
 +            }
 +            kp = tail_k.data();
 +            vp = tail_v.data();
-+            ks = vs = row;
++            ks = krow;
++            vs = vrow;
 +        }
 +
 +        eg_attn_block<NQ>(qh, kp, vp, ks, vs, f16, DK, DV, m, scale, M, S, out.data());
@@ -825,6 +1065,239 @@ index 0000000..0ce1f63
 +    }
 +}
 +
++// positions of one slice that read the same cells (one sequence), and those cells
++struct eg_view {
++    int64_t              slice;
++    std::vector<int64_t> pos;
++    std::vector<int32_t> cols;    // visible mask columns, ascending
++    std::vector<int32_t> cells;   // the K/V cell of each of them
++    const eg_summaries * sums;
++    bool                 select;
++};
++
++// the selective read; returns false if no sequence is long enough to skip anything (the exact code runs)
++static bool eg_select_decode(const ggml_compute_params * params, ggml_tensor * dst, float scale) {
++    const eg_attn_config & cfg = eg_attn_cfg();
++
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * rows = dst->src[5];
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++
++    const int64_t DK        = k->ne[0];
++    const int64_t DV        = v->ne[0];
++    const int64_t n_q       = q->ne[1];
++    const int64_t n_head    = q->ne[2];
++    const int64_t n_kv_head = k->ne[2];
++    const int64_t G         = n_head / n_kv_head;
++    const int64_t n_cols    = rows ? rows->ne[0] : (mask ? std::min<int64_t>(k->ne[1], mask->ne[0]) : k->ne[1]);
++
++    auto mask_row = [&](int64_t slice, int64_t p) {
++        return mask ? (const ggml_fp16_t *) ((const char *) mask->data + p * mask->nb[1] + slice * mask->nb[3]) : nullptr;
++    };
++
++    // built by one thread and handed to the others through the work buffer: a static object would be
++    // shared by graphs that run at the same time
++    struct eg_plan {
++        std::vector<eg_view> views;
++        bool                 any = false;
++    };
++    eg_plan * plan = nullptr;
++
++    if (ith == 0) {
++        static thread_local uint64_t now = 0;
++        static thread_local eg_plan own;
++        plan = &own;
++        std::vector<eg_view> & views = own.views;
++        bool & any = own.any;
++        views.clear();
++        any = false;
++        for (int64_t sl = 0; sl < q->ne[3]; ++sl) {
++            const int32_t * lr = rows ? (const int32_t *) ((const char *) rows->data + sl * rows->nb[1]) : nullptr;
++            std::vector<std::vector<int32_t>> vis(n_q);
++            std::vector<int64_t> order(n_q);
++            for (int64_t p = 0; p < n_q; ++p) {
++                const ggml_fp16_t * mp = mask_row(sl, p);
++                order[p] = p;
++                vis[p].reserve(n_cols);
++                for (int64_t c = 0; c < n_cols; ++c) {
++                    if ((!lr || lr[c] >= 0) && (!mp || (uint16_t) mp[c] != 0xFC00)) {   // 0xFC00: -inf
++                        vis[p].push_back((int32_t) c);
++                    }
++                }
++            }
++            // positions of one sequence see nested sets of cells (causal), those of different ones do not
++            std::sort(order.begin(), order.end(), [&](int64_t a, int64_t b) { return vis[a].size() > vis[b].size(); });
++            const size_t first_view = views.size();
++            for (int64_t p : order) {
++                size_t i = first_view;
++                while (i < views.size() && !std::includes(views[i].cols.begin(), views[i].cols.end(), vis[p].begin(), vis[p].end())) {
++                    ++i;
++                }
++                if (i == views.size()) {
++                    views.push_back({ sl, {}, vis[p], {}, nullptr, false });
++                }
++                views[i].pos.push_back(p);
++            }
++            for (size_t i = first_view; i < views.size(); ++i) {
++                eg_view & w = views[i];
++                std::sort(w.pos.begin(), w.pos.end());
++                w.cells.reserve(w.cols.size());
++                for (int32_t c : w.cols) {
++                    w.cells.push_back(lr ? lr[c] : c);
++                }
++                const int64_t n_chunks = ((int64_t) w.cells.size() + EG_BLK - 1) / EG_BLK;
++                w.select = n_chunks > cfg.sinks + cfg.window + cfg.topk;
++                any |= w.select;
++            }
++        }
++        if (any) {
++            ++now;
++            for (eg_view & w : views) {
++                if (w.select) {
++                    w.sums = &eg_update_summaries(k, w.cells.data(), (int64_t) w.cells.size() / EG_BLK, now);
++                }
++            }
++        }
++        memcpy(params->wdata, &plan, sizeof(plan));
++    }
++    ggml_barrier(params->threadpool);
++    memcpy(&plan, params->wdata, sizeof(plan));
++
++    const std::vector<eg_view> & views = plan->views;
++    if (!plan->any) {
++        return false;
++    }
++
++    const size_t k_row = (size_t) k->nb[0] * DK;
++    const size_t v_row = (size_t) v->nb[0] * DV;
++
++    std::vector<eg_query>    qs, run;
++    std::vector<int32_t>     blocks, take;
++    std::vector<char>        kbuf, vbuf;
++    std::vector<ggml_fp16_t> mbuf;
++    std::vector<float>       part(EG_GROUP * (2 + DV));
++    std::vector<const float *> qp;
++
++    int64_t t = 0;
++    for (const eg_view & w : views) {
++        const int64_t n     = (int64_t) w.cells.size();
++        const int64_t G_q   = G * (int64_t) w.pos.size();
++        const int64_t n_sub = (G_q + EG_GROUP - 1) / EG_GROUP;
++
++        for (int64_t g = 0; g < n_kv_head; ++g) {
++            bool ready = false;
++            ggml_tensor kt = *k, vt = *v;   // what this thread reads for this view and KV head
++            int64_t n_read = 0;
++
++            for (int64_t sub = 0; sub < n_sub; ++sub) {
++                if (t++ % nth != ith) {
++                    continue;
++                }
++                if (!ready) {
++                    ready = true;
++                    qs.clear();
++                    qp.clear();
++                    for (int64_t p : w.pos) {
++                        for (int64_t h = g*G; h < (g + 1)*G; ++h) {
++                            const float * x = (const float *) ((const char *) q->data + p * q->nb[1] + h * q->nb[2] + w.slice * q->nb[3]);
++                            qs.push_back({ x, mask_row(w.slice, p), h });
++                            qp.push_back(x);
++                        }
++                    }
++
++                    const int64_t n_chunks = (n + EG_BLK - 1) / EG_BLK;
++                    if (w.select) {
++                        eg_select_chunks(*w.sums, qp.data(), (int) qp.size(), DK, n_kv_head, g, n, blocks);
++                    } else {
++                        blocks.clear();
++                        for (int64_t c = 0; c < n_chunks; ++c) {
++                            blocks.push_back((int32_t) c);
++                        }
++                    }
++
++                    // one contiguous run of cells and mask columns (a single sequence): read the cache in place
++                    const bool in_place = n > 0 && w.cells[n - 1] - w.cells[0] == n - 1 && w.cols[n - 1] - w.cols[0] == n - 1;
++                    if (in_place) {
++                        kt.data = (char *) k->data + w.cells[0] * k->nb[1];
++                        vt.data = (char *) v->data + w.cells[0] * v->nb[1];
++                        for (eg_query & x : qs) {
++                            x.mask = x.mask ? x.mask + w.cols[0] : nullptr;
++                        }
++                        n_read = n;
++                    } else {
++                        // otherwise copy the selected cells of this KV head together
++                        take.clear();
++                        for (int32_t b : blocks) {
++                            for (int64_t i = (int64_t) b * EG_BLK; i < std::min<int64_t>(n, (b + 1) * (int64_t) EG_BLK); ++i) {
++                                take.push_back((int32_t) i);
++                            }
++                        }
++                        n_read = (int64_t) take.size();
++                        kbuf.resize(n_read * k_row);
++                        vbuf.resize(n_read * v_row);
++                        for (int64_t i = 0; i < n_read; ++i) {
++                            const int64_t cell = w.cells[take[i]];
++                            memcpy(kbuf.data() + i * k_row, (const char *) k->data + cell * k->nb[1] + g * k->nb[2], k_row);
++                            memcpy(vbuf.data() + i * v_row, (const char *) v->data + cell * v->nb[1] + g * v->nb[2], v_row);
++                        }
++                        kt.data = kbuf.data();
++                        vt.data = vbuf.data();
++                        kt.nb[1] = k_row;
++                        vt.nb[1] = v_row;
++                        kt.nb[2] = vt.nb[2] = 0;
++                        if (mask) {
++                            mbuf.resize(w.pos.size() * n_read);
++                            for (size_t j = 0; j < w.pos.size(); ++j) {
++                                const ggml_fp16_t * mp = mask_row(w.slice, w.pos[j]);
++                                for (int64_t i = 0; i < n_read; ++i) {
++                                    mbuf[j * n_read + i] = mp[w.cols[take[i]]];
++                                }
++                                for (int64_t h = 0; h < G; ++h) {
++                                    qs[j * G + h].mask = mbuf.data() + j * n_read;
++                                }
++                            }
++                        }
++                        blocks.clear();
++                        for (int64_t c = 0; c < (n_read + EG_BLK - 1) / EG_BLK; ++c) {
++                            blocks.push_back((int32_t) c);
++                        }
++                    }
++                }
++
++                const int64_t i  = sub * EG_GROUP;
++                const int     nq = (int) std::min<int64_t>(EG_GROUP, G_q - i);
++                run.assign(qs.begin() + i, qs.begin() + i + nq);
++                for (int h = 0; h < nq; ++h) {
++                    run[h].out = h;
++                }
++                eg_attn_dispatch(nq, run.data(), &kt, &vt, g, blocks.data(), (int64_t) blocks.size(), n_read, scale,
++                                 part.data(), 2 + DV);
++
++                for (int h = 0; h < nq; ++h) {
++                    const int64_t p    = w.pos[(i + h) / G];
++                    const int64_t head = qs[i + h].out;
++                    float * out = (float *) ((char *) dst->data + w.slice * dst->nb[3] + p * dst->nb[2] + head * dst->nb[1]);
++                    const float S = part[h * (2 + DV) + 1];
++                    if (S != 0.0f) {
++                        memcpy(out, part.data() + h * (2 + DV) + 2, DV * sizeof(float));
++                        ggml_vec_scale_f32(DV, out, 1.0f / S);
++                    } else {
++                        memset(out, 0, DV * sizeof(float));
++                    }
++                }
++            }
++        }
++    }
++
++    ggml_barrier(params->threadpool);
++    return true;
++}
++
 +// Whole flash_attn_ext node for a few query positions. Returns false if the shapes are not the plain
 +// decoding case, so the stock code runs instead.
 +static bool eg_flash_attn_decode(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -847,11 +1320,21 @@ index 0000000..0ce1f63
 +    const int64_t n_head = q->ne[2];
 +    const int64_t n_kv_head = k->ne[2];
 +
-+    if (!cfg.on || params->use_ref || sinks || rows || max_bias != 0.0f || softcap != 0.0f ||
++    const bool may_select = cfg.kvsel && q->ne[1] <= EG_SEL_MAX_Q;
++
++    // cell lists (kv_rows) and several slices are only taken by the selective read
++    if (!cfg.on || params->use_ref || sinks || (rows && !may_select) || max_bias != 0.0f || softcap != 0.0f ||
 +        q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) || v->type != k->type ||
-+        q->ne[1] > EG_MAX_Q || q->ne[3] != 1 || k->ne[3] != 1 || v->ne[2] != n_kv_head || DK % 64 != 0 || DV % 64 != 0 ||
++        q->ne[1] > EG_MAX_Q || (q->ne[3] != 1 && !may_select) || k->ne[3] != 1 || v->ne[2] != n_kv_head || DK % 64 != 0 || DV % 64 != 0 ||
 +        n_head % n_kv_head != 0 ||
-+        (mask && (mask->type != GGML_TYPE_F16 || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1))) {
++        (mask && (mask->type != GGML_TYPE_F16 || mask->ne[1] != q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != q->ne[3]))) {
++        return false;
++    }
++
++    if (may_select && eg_select_decode(params, dst, scale)) {
++        return true;
++    }
++    if (rows || q->ne[3] != 1) {
 +        return false;
 +    }
 +
@@ -879,8 +1362,7 @@ index 0000000..0ce1f63
 +    const int64_t G_q      = G * n_q;                             // queries per KV head
 +    const int64_t n_sub    = (G_q + EG_GROUP - 1) / EG_GROUP;     // passes over one KV head
 +    const int64_t n_blocks = (n_valid + EG_BLK - 1) / EG_BLK;
-+    const bool    select   = cfg.kvsel && n_q <= EG_SEL_MAX_Q && n_blocks > cfg.sinks + cfg.window + cfg.topk;
-+    const bool    split_kv = !select && n_blocks >= 2*nth;        // long cache: every thread takes a part of it
++    const bool    split_kv = n_blocks >= 2*nth;                   // long cache: every thread takes a part of it
 +
 +    // wdata as in the stock split path: per thread scratch, then partials [output row][part][2 + DV]
 +    const int64_t per_thread   = DK + 2*DV + CACHE_LINE_SIZE_F32;
@@ -888,14 +1370,6 @@ index 0000000..0ce1f63
 +    const int64_t partial_size = 2 + DV;
 +    const int64_t n_parts      = split_kv ? nth : 1;
 +    const int64_t stride       = n_parts * partial_size;
-+
-+    static eg_summaries * summaries = nullptr;
-+    if (select) {
-+        if (ith == 0) {
-+            summaries = &eg_update_summaries(k, n_valid / EG_BLK);
-+        }
-+        ggml_barrier(params->threadpool);
-+    }
 +
 +    // the queries of one KV head: every query head of its group at every position
 +    auto queries_of = [&](int64_t g, std::vector<eg_query> & qs) {
@@ -926,7 +1400,7 @@ index 0000000..0ce1f63
 +            }
 +        }
 +    } else {
-+        // short or selected cache: one pass (KV head, up to four queries) is one task
++        // short cache: one pass (KV head, up to four queries) is one task
 +        int64_t g_done = -1;
 +        for (int64_t t = ith; t < n_kv_head * n_sub; t += nth) {
 +            const int64_t g = t / n_sub;
@@ -935,20 +1409,8 @@ index 0000000..0ce1f63
 +            if (g != g_done) {
 +                g_done = g;
 +                queries_of(g, qs);
-+                if (select) {
-+                    std::vector<const float *> qp;
-+                    for (const eg_query & x : qs) {
-+                        qp.push_back(x.q);
-+                    }
-+                    eg_select_chunks(*summaries, qp.data(), (int) qp.size(), DK, n_kv_head, g, n_valid, blocks);
-+                }
 +            }
-+            if (select) {
-+                eg_attn_dispatch(n, qs.data() + i, k, v, g, blocks.data(), (int64_t) blocks.size(), n_valid, scale,
-+                                 partials, stride);
-+            } else {
-+                eg_attn_dispatch(n, qs.data() + i, k, v, g, nullptr, n_blocks, n_valid, scale, partials, stride);
-+            }
++            eg_attn_dispatch(n, qs.data() + i, k, v, g, nullptr, n_blocks, n_valid, scale, partials, stride);
 +        }
 +    }
 +
@@ -1002,7 +1464,7 @@ index ba075ff..6bb88d5 100644
                          cur += MAX(prefill, decode);
                      } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index f984f13..e38f267 100644
+index f984f13..274cc74 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -5531,6 +5531,28 @@ static void ggml_compute_forward_get_rows_f32(
@@ -1196,7 +1658,7 @@ index f984f13..e38f267 100644
              // {d_conv - 1 + n_t, d_inner, n_seqs}
              // sliding window
              const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-@@ -11243,6 +11374,67 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
+@@ -11243,6 +11374,130 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
  }
  
  // ggml_compute_forward_gated_delta_net
@@ -1259,17 +1721,80 @@ index f984f13..e38f267 100644
 +        out[j + 3] = _mm512_reduce_add_ps(a3) * scale;
 +    }
 +}
++#elif defined(__AVX2__) && defined(__FMA__)
++static inline float eg_sum8(__m256 x) {
++    __m128 r = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
++    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
++    r = _mm_add_ss(r, _mm_movehdup_ps(r));
++    return _mm_cvtss_f32(r);
++}
++
++// the same step, 8 values at a time
++static inline void eg_delta_step(int64_t n, float * M, const float * src, float decay, const float * k, const float * q,
++                                 const float * v, float beta, float scale, float * delta, float * out) {
++    const __m256 g = _mm256_set1_ps(decay);
++    for (int64_t j = 0; j < n; j += 4) {
++        float * r = M + j * n;
++        const float * s = src + j * n;
++        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
++        for (int64_t i = 0; i < n; i += 8) {
++            const __m256 kv = _mm256_loadu_ps(k + i);
++            const __m256 x0 = _mm256_mul_ps(_mm256_loadu_ps(s + 0 * n + i), g);
++            const __m256 x1 = _mm256_mul_ps(_mm256_loadu_ps(s + 1 * n + i), g);
++            const __m256 x2 = _mm256_mul_ps(_mm256_loadu_ps(s + 2 * n + i), g);
++            const __m256 x3 = _mm256_mul_ps(_mm256_loadu_ps(s + 3 * n + i), g);
++            _mm256_storeu_ps(r + 0 * n + i, x0);
++            _mm256_storeu_ps(r + 1 * n + i, x1);
++            _mm256_storeu_ps(r + 2 * n + i, x2);
++            _mm256_storeu_ps(r + 3 * n + i, x3);
++            a0 = _mm256_fmadd_ps(x0, kv, a0);
++            a1 = _mm256_fmadd_ps(x1, kv, a1);
++            a2 = _mm256_fmadd_ps(x2, kv, a2);
++            a3 = _mm256_fmadd_ps(x3, kv, a3);
++        }
++        delta[j + 0] = (v[j + 0] - eg_sum8(a0)) * beta;
++        delta[j + 1] = (v[j + 1] - eg_sum8(a1)) * beta;
++        delta[j + 2] = (v[j + 2] - eg_sum8(a2)) * beta;
++        delta[j + 3] = (v[j + 3] - eg_sum8(a3)) * beta;
++    }
++    for (int64_t j = 0; j < n; j += 4) {
++        float * r = M + j * n;
++        const __m256 d0 = _mm256_set1_ps(delta[j + 0]), d1 = _mm256_set1_ps(delta[j + 1]);
++        const __m256 d2 = _mm256_set1_ps(delta[j + 2]), d3 = _mm256_set1_ps(delta[j + 3]);
++        __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
++        for (int64_t i = 0; i < n; i += 8) {
++            const __m256 kv = _mm256_loadu_ps(k + i);
++            const __m256 qv = _mm256_loadu_ps(q + i);
++            const __m256 x0 = _mm256_fmadd_ps(kv, d0, _mm256_loadu_ps(r + 0 * n + i));
++            const __m256 x1 = _mm256_fmadd_ps(kv, d1, _mm256_loadu_ps(r + 1 * n + i));
++            const __m256 x2 = _mm256_fmadd_ps(kv, d2, _mm256_loadu_ps(r + 2 * n + i));
++            const __m256 x3 = _mm256_fmadd_ps(kv, d3, _mm256_loadu_ps(r + 3 * n + i));
++            _mm256_storeu_ps(r + 0 * n + i, x0);
++            _mm256_storeu_ps(r + 1 * n + i, x1);
++            _mm256_storeu_ps(r + 2 * n + i, x2);
++            _mm256_storeu_ps(r + 3 * n + i, x3);
++            a0 = _mm256_fmadd_ps(x0, qv, a0);
++            a1 = _mm256_fmadd_ps(x1, qv, a1);
++            a2 = _mm256_fmadd_ps(x2, qv, a2);
++            a3 = _mm256_fmadd_ps(x3, qv, a3);
++        }
++        out[j + 0] = eg_sum8(a0) * scale;
++        out[j + 1] = eg_sum8(a1) * scale;
++        out[j + 2] = eg_sum8(a2) * scale;
++        out[j + 3] = eg_sum8(a3) * scale;
++    }
++}
 +#endif
 +
  static void ggml_compute_forward_gated_delta_net_one_chunk(
      const ggml_compute_params * params,
      ggml_tensor * dst,
-@@ -11334,7 +11526,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11334,7 +11589,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
          // copy input state into the working buffer and operate in-place
          // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
          const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
 -        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
-+#if defined(__AVX512F__)
++#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 +        const bool fused = !kda && S_v % 16 == 0 && n_tokens > 0;
 +#else
 +        const bool fused = false;
@@ -1280,11 +1805,11 @@ index f984f13..e38f267 100644
  
          // attn output pointer for first token of this (head, seq)
          float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
-@@ -11350,6 +11549,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11350,6 +11612,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
              // state is stored transposed: s_out[j*S_v + i] = S[i][j]
              // so row j of s_out = column j of S (contiguous access)
  
-+#if defined(__AVX512F__)
++#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))
 +            if (fused) {
 +                eg_delta_step(S_v, s_out, t == 0 ? s_in : s_out, expf(g_d[0]), k_d, q_d, v_d, beta_val, scale,
 +                              delta, attn_data);
@@ -1294,7 +1819,7 @@ index f984f13..e38f267 100644
              if (kda) {
                  // precompute exp(g) into delta scratch (reused below)
                  for (int64_t i = 0; i < S_v; ++i) {
-@@ -11381,6 +11587,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -11381,6 +11650,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                  ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                  attn_data[j] = sum * scale;
              }
