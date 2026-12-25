@@ -4,6 +4,7 @@
 //   qeval cmp  -m TEST.gguf -r ref.bin    [-j out.json]
 //   qeval mc   -m TEST.gguf -t mc.jsonl   [-j out.json] [--limit N]
 //   qeval gen  -m TEST.gguf -p prompts.jsonl -o gen.jsonl [--parallel 8] [--max-new 400]
+//   qeval hstat -m MODEL.gguf -d docs.jsonl -r imatrix.gguf -o imatrix_head.gguf
 //
 // ref  stores, for every position of every document, the reference top-K next-token
 //      log-probabilities and the true next token.
@@ -12,6 +13,8 @@
 // mc   scores multiple-choice items by the log-likelihood of each continuation.
 // gen  greedy batched generation (parallel sequences).
 
+#include "ggml.h"
+#include "gguf.h"
 #include "llama.h"
 #include <nlohmann/json.hpp>
 
@@ -69,7 +72,7 @@ struct Model {
     llama_batch batch{};
     int chunk = 128;
 
-    Model(const Args & a, int n_seq) {
+    Model(const Args & a, int n_seq, bool embeddings = false) {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
         model = llama_model_load_from_file(a.model.c_str(), mp);
@@ -80,6 +83,8 @@ struct Model {
         cp.n_ubatch = std::max(a.chunk, n_seq);
         cp.n_seq_max = n_seq;
         cp.kv_unified = false;
+        cp.embeddings = embeddings;
+        if (embeddings) cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         cp.n_threads = a.threads;
         cp.n_threads_batch = a.threads;
         cp.type_k = parse_type(a.ctk);
@@ -474,6 +479,59 @@ static int run_gen(const Args & a) {
     return 0;
 }
 
+// E[h_j^2] of the final hidden state (the input of the tied output head), added to an
+// imatrix as the weights of token_embd.weight so that llama-quantize uses them.
+static int run_hstat(const Args & a) {
+    Model m(a, 1, true);
+    const int n_embd = llama_model_n_embd(m.model);
+    std::vector<double> sum2(n_embd, 0.0);
+    long n = 0;
+    for (auto & j : read_jsonl(a.docs)) {
+        auto tok = m.tokenize(j.at("text"));
+        if ((int) tok.size() > a.max_tokens) tok.resize(a.max_tokens);
+        m.clear();
+        for (int s = 0; s < (int) tok.size(); s += m.chunk) {
+            const int len = std::min<int>(m.chunk, tok.size() - s);
+            m.batch.n_tokens = 0;
+            for (int i = 0; i < len; i++) m.add(tok[s + i], s + i, 0, true);
+            m.decode();
+            for (int i = 0; i < len; i++) {
+                const float * h = llama_get_embeddings_ith(m.ctx, i);
+                if (!h) die("no embeddings");
+                for (int k = 0; k < n_embd; k++) sum2[k] += (double) h[k] * h[k];
+                n++;
+            }
+        }
+        fprintf(stderr, "\rhstat %ld tok ", n);
+    }
+    fprintf(stderr, "\n");
+
+    ggml_context * in_ctx = nullptr;
+    gguf_init_params ip = {false, &in_ctx};
+    gguf_context * in = gguf_init_from_file(a.ref.c_str(), ip);
+    if (!in) die("cannot read imatrix " + a.ref);
+    gguf_context * out = gguf_init_empty();
+    gguf_set_kv(out, in);
+    for (ggml_tensor * t = ggml_get_first_tensor(in_ctx); t; t = ggml_get_next_tensor(in_ctx, t)) {
+        gguf_add_tensor(out, t);
+    }
+    ggml_init_params cp = {(size_t) n_embd * 4 + 64 * 1024, nullptr, false};
+    ggml_context * add = ggml_init(cp);
+    ggml_tensor * s = ggml_new_tensor_1d(add, GGML_TYPE_F32, n_embd);
+    ggml_set_name(s, "token_embd.weight.in_sum2");
+    ggml_tensor * c = ggml_new_tensor_1d(add, GGML_TYPE_F32, 1);
+    ggml_set_name(c, "token_embd.weight.counts");
+    for (int k = 0; k < n_embd; k++) ((float *) s->data)[k] = (float) sum2[k];
+    ((float *) c->data)[0] = (float) n;
+    gguf_add_tensor(out, s);
+    gguf_add_tensor(out, c);
+    if (!gguf_write_to_file(out, a.out.c_str(), false)) die("write failed");
+    double mn = 1e30, mx = 0, mean = 0;
+    for (double v : sum2) { mn = std::min(mn, v / n); mx = std::max(mx, v / n); mean += v / n / n_embd; }
+    printf("{\"tokens\": %ld, \"h2_min\": %.4g, \"h2_mean\": %.4g, \"h2_max\": %.4g}\n", n, mn, mean, mx);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) die("usage: qeval ref|cmp|mc|gen ...");
     Args a;
@@ -504,5 +562,6 @@ int main(int argc, char ** argv) {
     if (a.mode == "cmp") return run_cmp(a);
     if (a.mode == "mc") return run_mc(a);
     if (a.mode == "gen") return run_gen(a);
+    if (a.mode == "hstat") return run_hstat(a);
     die("unknown mode " + a.mode);
 }

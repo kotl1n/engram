@@ -8,7 +8,7 @@ Greedy allocation on the lower convex hull of (bytes, predicted KL) per tensor.
 usage: alloc.py --mse mse.tsv --probes probes.jsonl --base-file Q8_0.gguf \
                 --budget-gb 2.74 --types Q3_K,IQ4_XS,Q4_K,Q5_K,Q6_K,Q8_0 --out map.txt
 """
-import argparse, json, os, sys
+import argparse, json, os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from groups import groups, KEEP_BF16
@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--budget-gb", type=float, required=True, help="total size of 2-D weights + rest, in 1e9 bytes")
     ap.add_argument("--fixed-mb", type=float, default=None, help="bytes not allocated (1-D tensors, metadata)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--recipe", help="also write a llama-quantize --tensor-type-file")
     a = ap.parse_args()
 
     cols = a.mse_cols.split(",")
@@ -121,6 +122,13 @@ def main():
             f.write(f"{t} {a.bf16}\n")
         for t in sorted(hulls):
             f.write(f"{t} {os.path.join(a.quants, hulls[t][choice[t]][2] + '.gguf')}\n")
+    if a.recipe:
+        # same choice in the format of `llama-quantize --tensor-type-file`
+        with open(a.recipe, "w") as f:
+            for t in KEEP_BF16:
+                f.write(f"^{re.escape(t)}$=bf16\n")
+            for t in sorted(hulls):
+                f.write(f"^{re.escape(t)}$={hulls[t][choice[t]][2].lower()}\n")
     hist = {}
     for t in hulls:
         hist[hulls[t][choice[t]][2]] = hist.get(hulls[t][choice[t]][2], 0) + 1
