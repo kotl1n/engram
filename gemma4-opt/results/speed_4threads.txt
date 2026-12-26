@@ -1,0 +1,31 @@
+== stock-qat 01:58:31
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |           pp512 |         31.64 ± 0.58 |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |            tg64 |          5.88 ± 0.49 |
+peak_rss_mib=13455 wall_s=73.0 rc=0
+== fork-qat 01:59:44
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |           pp512 |         81.33 ± 5.26 |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |            tg64 |          6.86 ± 0.22 |
+peak_rss_mib=13563 wall_s=39.5 rc=0
+== fork-qat-int8 02:00:23
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |           pp512 |         36.52 ± 0.06 |
+| gemma4 ?B Q4_0                 |   6.48 GiB |    11.91 B | CPU        |       4 |            tg64 |          7.08 ± 0.16 |
+peak_rss_mib=13560 wall_s=62.0 rc=0
+== stock-q4km 02:01:25
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| gemma4 ?B Q4_K - Medium        |   6.62 GiB |    11.91 B | CPU        |       4 |           pp512 |         33.88 ± 0.43 |
+| gemma4 ?B Q4_K - Medium        |   6.62 GiB |    11.91 B | CPU        |       4 |            tg64 |          3.42 ± 0.17 |
+peak_rss_mib=13591 wall_s=90.1 rc=0
+== fork-q4km 02:02:56
+| model                          |       size |     params | backend    | threads |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | ------: | --------------: | -------------------: |
+| gemma4 ?B Q4_K - Medium        |   6.62 GiB |    11.91 B | CPU        |       4 |           pp512 |         55.28 ± 0.62 |
+| gemma4 ?B Q4_K - Medium        |   6.62 GiB |    11.91 B | CPU        |       4 |            tg64 |          4.52 ± 0.16 |
+peak_rss_mib=13573 wall_s=56.0 rc=0
+BENCH-DONE

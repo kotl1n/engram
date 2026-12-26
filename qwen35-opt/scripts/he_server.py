@@ -58,7 +58,7 @@ def main():
         for row in todo:
             r = request(a.port, "/completion", {
                 "prompt": row["prompt"], "n_predict": a.max_new, "temperature": 0, "top_k": 1,
-                "cache_prompt": False, "stop": ["\n```\n", "<|im_end|>"]})
+                "cache_prompt": False, "stop": ["\n```\n", "<|im_end|>", "<turn|>"]})
             tm = r["timings"]
             text = r["content"]
             if r.get("stop_type") == "word":

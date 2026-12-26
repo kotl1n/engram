@@ -1,0 +1,3 @@
+none tokens 585 tok/s 5.22 accepted 0 / 0
+mtp tokens 585 tok/s 7.08 accepted 381 / 606
+mtp_ngram tokens 595 tok/s 11.05 accepted 473 / 726

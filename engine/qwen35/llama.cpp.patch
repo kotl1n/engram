@@ -31,11 +31,11 @@ index 554a206..adb4e73 100644
          return NULL;
 diff --git a/ggml/src/ggml-cpu/amx/eg_gemm.h b/ggml/src/ggml-cpu/amx/eg_gemm.h
 new file mode 100644
-index 0000000..4ea28f4
+index 0000000..b462a90
 --- /dev/null
 +++ b/ggml/src/ggml-cpu/amx/eg_gemm.h
-@@ -0,0 +1,119 @@
-+// Engram CPU engine: batched K-quant x F32 products as a BF16 GEMM on AMX tiles.
+@@ -0,0 +1,137 @@
++// Engram CPU engine: batched K-quant (and optionally Q4_0) x F32 products as a BF16 GEMM on AMX tiles.
 +//
 +// The stock path redoes the unpacking of the weights for every 32 inputs and drains the tiles after
 +// every 16 or 32 values of K to apply the sub-block scales.  Here each panel of 32 output rows is
@@ -56,25 +56,36 @@ index 0000000..4ea28f4
 +struct eg_layout {};
 +
 +template <> struct eg_layout<block_q4_K> {
-+    static constexpr int groups = 8, group_k = 32;
++    static constexpr int block = QK_K, groups = 8, group_k = 32;
 +    static constexpr int scales = QK_K / 2 * TILE_N, mins = scales + 8 * TILE_N, d = mins + 8 * TILE_N;
-+    static constexpr bool has_min = true;
++    static constexpr bool has_min = true, has_sc = true;
 +};
 +template <> struct eg_layout<block_q5_K> {
-+    static constexpr int groups = 8, group_k = 32;
++    static constexpr int block = QK_K, groups = 8, group_k = 32;
 +    static constexpr int scales = QK_K / 2 * TILE_N + QK_K / 8 * TILE_N, mins = scales + 8 * TILE_N, d = mins + 8 * TILE_N;
-+    static constexpr bool has_min = true;
++    static constexpr bool has_min = true, has_sc = true;
 +};
 +template <> struct eg_layout<block_q6_K> {
-+    static constexpr int groups = 16, group_k = 16;
++    static constexpr int block = QK_K, groups = 16, group_k = 16;
 +    static constexpr int scales = QK_K / 2 * TILE_N + QK_K / 4 * TILE_N, mins = 0, d = scales + 16 * TILE_N;
-+    static constexpr bool has_min = false;
++    static constexpr bool has_min = false, has_sc = true;
 +};
 +template <> struct eg_layout<block_iq4_xs> {
-+    static constexpr int groups = 8, group_k = 32;
++    static constexpr int block = QK_K, groups = 8, group_k = 32;
 +    static constexpr int scales = QK_K / 2 * TILE_N, mins = 0, d = scales + 8 * TILE_N;
-+    static constexpr bool has_min = false;
++    static constexpr bool has_min = false, has_sc = true;
 +};
++
++// Q4_0: one F16 scale per 32 weights, nibbles minus 8; no per-group scales and no mins
++template <> struct eg_layout<block_q4_0> {
++    static constexpr int block = QK4_0, groups = 1, group_k = 32;
++    static constexpr int scales = 0, mins = 0, d = TILE_N * QK4_0 / 2;
++    static constexpr bool has_min = false, has_sc = false;
++};
++
++// Q4_0 has a stock int8 kernel, but expanding the weights once per batch is faster than it
++// (2.7x on Gemma 4 12B QAT, same NLL).  EG_BF16_Q4=0 keeps the stock kernel.
++static const bool eg_bf16_q4 = !getenv("EG_BF16_Q4") || atoi(getenv("EG_BF16_Q4")) != 0;
 +
 +// two f32 vectors -> 16 lanes of (bf16 of a, bf16 of b), rounded to nearest
 +static inline __m512i eg_bf16_pair(__m512 a, __m512 b) {
@@ -102,8 +113,11 @@ index 0000000..4ea28f4
 +            dmin = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(blk + L::d + TILE_N * sizeof(ggml_half))));
 +        }
 +        for (int g = 0; g < L::groups; ++g) {
-+            const __m128i sc = _mm_loadu_si128((const __m128i *)(blk + L::scales + g * TILE_N));
-+            const __m512 f = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sc)));
++            __m512 f = d;
++            if constexpr (L::has_sc) {
++                const __m128i sc = _mm_loadu_si128((const __m128i *)(blk + L::scales + g * TILE_N));
++                f = _mm512_mul_ps(d, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(sc)));
++            }
 +            __m512 bias = _mm512_setzero_ps();
 +            if constexpr (L::has_min) {
 +                // mins are stored as {(g>>1), n, g&1}: pick byte (n*2 + (g&1)) of the group pair
@@ -111,7 +125,11 @@ index 0000000..4ea28f4
 +                const __m256i m16 = (g & 1) ? _mm256_srli_epi16(pair, 8) : _mm256_and_si256(pair, _mm256_set1_epi16(0x00FF));
 +                bias = _mm512_mul_ps(dmin, _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(m16)));
 +            }
-+            unpack_B<TB>(q, blk, g);
++            if constexpr (L::has_sc) {
++                unpack_B<TB>(q, blk, g);
++            } else {
++                unpack_B<TB>(q, blk);
++            }
 +            for (int r = 0; r < L::group_k / 4; ++r) {      // one row: 16 columns x 4 consecutive k
 +                const __m512i x = _mm512_load_si512((const void *)(q + r * 64));
 +                const __m512 w0 = _mm512_fmsub_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(x, 24), 24)), f, bias);
@@ -155,7 +173,7 @@ index 0000000..4ea28f4
 +
 +#endif // __AMX_BF16__ && __AVX512BF16__
 diff --git a/ggml/src/ggml-cpu/amx/mmq.cpp b/ggml/src/ggml-cpu/amx/mmq.cpp
-index 9f3a744..c34ad6e 100644
+index 9f3a744..8ac9c38 100644
 --- a/ggml/src/ggml-cpu/amx/mmq.cpp
 +++ b/ggml/src/ggml-cpu/amx/mmq.cpp
 @@ -34,6 +34,9 @@
@@ -301,7 +319,7 @@ index 9f3a744..c34ad6e 100644
 +    const int ldc = dst->nb[1];
 +    const int64_t ne2 = dst->ne[2];
 +    const int64_t n_batch = ne2 * dst->ne[3];
-+    const int KB = K / QK_K;
++    const int KB = K / eg_layout<TB>::block;
 +
 +    ggml_bf16_t * wdata = (ggml_bf16_t *) params->wdata;
 +    GGML_ASSERT(params->wsize >= n_batch * eg_wsize(M, K));
@@ -391,7 +409,7 @@ index 9f3a744..c34ad6e 100644
  
      return desired_wsize;
  }
-@@ -2357,6 +2479,18 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2357,6 +2479,19 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
      const int64_t ne2 = dst->ne[2];
      const int64_t n_batch = ne2 * dst->ne[3];
  
@@ -402,6 +420,7 @@ index 9f3a744..c34ad6e 100644
 +            case GGML_TYPE_Q5_K:   eg_mul_mat<block_q5_K>(params, dst);   return;
 +            case GGML_TYPE_Q6_K:   eg_mul_mat<block_q6_K>(params, dst);   return;
 +            case GGML_TYPE_IQ4_XS: eg_mul_mat<block_iq4_xs>(params, dst); return;
++            case GGML_TYPE_Q4_0:   if (eg_bf16_q4) { eg_mul_mat<block_q4_0>(params, dst); return; } break;
 +            default: break;
 +        }
 +    }
@@ -410,7 +429,7 @@ index 9f3a744..c34ad6e 100644
      if (is_floating_type) {
          constexpr int BLOCK_M = 4;
          constexpr int BLOCK_N = 6;
-@@ -2371,7 +2505,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2371,7 +2506,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                      int mb = remaining / NB;
                      int nb = remaining % NB;
  
@@ -419,7 +438,7 @@ index 9f3a744..c34ad6e 100644
                      int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
                      int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
  
-@@ -2447,7 +2581,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2447,7 +2582,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                      int batch_idx = i / NB;
                      int nb = i % NB;
  
@@ -428,7 +447,7 @@ index 9f3a744..c34ad6e 100644
                      int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
                      const char * wdata_batch = (const char *)wdata + batch_idx * row_size_A;
  
-@@ -2489,7 +2623,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2489,7 +2624,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                  int mb = remaining / NB;
                  int nb = remaining % NB;
  
@@ -437,7 +456,7 @@ index 9f3a744..c34ad6e 100644
                  int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
                  const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
  
-@@ -2502,7 +2636,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
+@@ -2502,7 +2637,7 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                      mb_size, nb_size, KB,
                      wdata_batch + mb_start * row_size_A,
                      (const char *)src0->data + src0_offset + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),

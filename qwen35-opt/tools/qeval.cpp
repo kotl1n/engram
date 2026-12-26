@@ -1,7 +1,7 @@
 // qeval: quality measurement for quantized GGUF models against a reference model.
 //
 //   qeval ref  -m REF.gguf  -d docs.jsonl -o ref.bin  [--max-tokens 384]
-//   qeval cmp  -m TEST.gguf -r ref.bin    [-j out.json]
+//   qeval cmp  -m TEST.gguf -r ref.bin    [-j out.json] [--turn OPEN --turn-end CLOSE]
 //   qeval mc   -m TEST.gguf -t mc.jsonl   [-j out.json] [--limit N]
 //   qeval gen  -m TEST.gguf -p prompts.jsonl -o gen.jsonl [--parallel 8] [--max-new 400]
 //   qeval hstat -m MODEL.gguf -d docs.jsonl -r imatrix.gguf -o imatrix_head.gguf
@@ -9,7 +9,9 @@
 // ref  stores, for every position of every document, the reference top-K next-token
 //      log-probabilities and the true next token.
 // cmp  decodes the same tokens with a test model and reports KL(ref || test),
-//      top-1 agreement and next-token NLL, per category.
+//      top-1 agreement and next-token NLL, per category.  With --turn only the tokens inside
+//      turns that start with that text are scored (up to and including the token CLOSE): some
+//      instruction-tuned models were never trained to predict user turns.
 // mc   scores multiple-choice items by the log-likelihood of each continuation.
 // gen  greedy batched generation (parallel sequences).
 
@@ -51,7 +53,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 struct Args {
     std::string mode, model, docs, out, ref, tasks, prompts, json_out;
     int max_tokens = 384, n_ctx = 4096, chunk = 128, threads = 4, parallel = 8, max_new = 400, limit = 0, repack = 1;
-    std::string ctk = "f16", ctv = "f16";
+    std::string ctk = "f16", ctv = "f16", turn, turn_end;
 };
 
 static ggml_type parse_type(const std::string & s) {
@@ -290,8 +292,24 @@ static int run_cmp(const Args & a) {
     std::vector<json> per_doc;
     double t0 = now();
     long total = 0;
+    std::vector<llama_token> open, close;
+    if (!a.turn.empty()) {
+        open = m.tokenize(a.turn);
+        close = m.tokenize(a.turn_end);
+        if (open.empty() || close.size() != 1) die("--turn needs a text and --turn-end one token");
+    }
     for (auto & d : docs) {
         const int n = d.pos.size();
+        // scored[i]: token i belongs to the model's answer (every token without --turn)
+        std::vector<char> scored(d.tokens.size(), open.empty());
+        for (size_t i = 0, inside = 0; !open.empty() && i < d.tokens.size(); ++i) {
+            if (inside) {
+                scored[i] = 1;
+                inside = d.tokens[i] != close[0];
+            } else if (i + 1 >= open.size() && std::equal(open.begin(), open.end(), d.tokens.begin() + (i + 1 - open.size()))) {
+                inside = 1;   // the next token is the first one of the turn
+            }
+        }
         std::vector<double> kl(n), nll(n);
         std::vector<int> agree(n);
         decode_doc(m, d.tokens, a.threads, [&](int p, const float * l) {
@@ -315,11 +333,12 @@ static int run_cmp(const Args & a) {
         });
         Acc dd;
         for (int p = 0; p < n; p++) {
+            if (!scored[p + 1]) continue;
             all.add(kl[p], agree[p], nll[p], -d.pos[p].lp_next);
             cat[d.cat].add(kl[p], agree[p], nll[p], -d.pos[p].lp_next);
             dd.add(kl[p], agree[p], nll[p], -d.pos[p].lp_next);
         }
-        per_doc.push_back({{"cat", d.cat}, {"kl", dd.kl / dd.n}, {"top1", dd.agree / dd.n}, {"n", dd.n}});
+        if (dd.n) per_doc.push_back({{"cat", d.cat}, {"kl", dd.kl / dd.n}, {"top1", dd.agree / dd.n}, {"n", dd.n}});
         total += n;
     }
     json out = {{"model", a.model}, {"all", all.report()}, {"tok_per_s", total / (now() - t0)}, {"cat", json::object()},
@@ -570,6 +589,8 @@ int main(int argc, char ** argv) {
         else if (k == "--max-new") a.max_new = std::stoi(v);
         else if (k == "--limit") a.limit = std::stoi(v);
         else if (k == "--repack") a.repack = std::stoi(v);
+        else if (k == "--turn") a.turn = v;
+        else if (k == "--turn-end") a.turn_end = v;
         else if (k == "--ctk") a.ctk = v;
         else if (k == "--ctv") a.ctv = v;
         else die("unknown option " + k);

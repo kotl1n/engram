@@ -1,0 +1,5 @@
+== stock_qat kl=0.66733 p99=9.5742 top1=0.7786 nll=3.7632 (ref 3.9018) n=12771 tok/s=25.2
+== stock_q4km kl=0.33446 p99=5.2446 top1=0.8411 nll=3.9240 (ref 3.9018) n=12771 tok/s=28.8
+== fork_q4km kl=0.28509 p99=4.6481 top1=0.8538 nll=3.9191 (ref 3.9018) n=12771 tok/s=61.3
+== fork_qat_bf16 kl=0.66745 p99=9.5578 top1=0.7790 nll=3.7640 (ref 3.9018) n=12771 tok/s=69.1
+CMP-DONE

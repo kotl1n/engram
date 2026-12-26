@@ -5,7 +5,7 @@ D=$B/data/humaneval.jsonl; H=$REPO/qwen35-opt/scripts/he_server.py
 for who in ${WHO:-ours f16}; do
   step he-$who
   if [ $who = ours ]; then
-    EG_KVSEL=16,8 python3 -I $H $FORK/llama-server $OURS $D $O/results/he_ours.jsonl -- -t $N --spec-type draft-mtp,ngram-mod --spec-draft-n-max 3
+    EG_KVSEL=16,8 python3 -I $H $FORK/llama-server $OURS $D $O/results/he_ours.jsonl -- -t $N $OURS_ARGS
   else
     python3 -I $H $STOCK/llama-server $F16 $D $O/results/he_f16.jsonl -- -t $N
   fi

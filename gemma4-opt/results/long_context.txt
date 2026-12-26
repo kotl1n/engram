@@ -1,0 +1,7 @@
+== stock 02:04:05
+context 8000 tokens: reading 19.4 tok/s, generation 3.64 tok/s
+== fork 02:11:23
+context 8000 tokens: reading 49.9 tok/s, generation 4.79 tok/s
+== fork-engram 02:14:21
+context 8000 tokens: reading 52.4 tok/s, generation 5.34 tok/s
+LONG-DONE
