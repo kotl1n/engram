@@ -1,6 +1,9 @@
-"""compare two eg_check dumps: KL(a || b) per position, top-1 agreement, next-token NLL"""
+"""compare two eg_check dumps: KL(a || b) per position, top-1 agreement, next-token NLL
+
+usage: kv_cmp.py ref.f32 test.f32 [vocabulary size, default 248320 (Qwen3.5)]
+"""
 import sys, numpy as np
-NV = 248320
+NV = int(sys.argv[3]) if len(sys.argv) > 3 else 248320
 def load(p):
     r = np.fromfile(p, dtype=[('next', '<i4'), ('logits', '<f4', NV)])
     l = r['logits'].astype(np.float64)

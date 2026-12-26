@@ -12,6 +12,7 @@
 //                                                                 optionally "context": a text before
 //                                                                 the prompt that several prompts share)
 // --state S keeps the memory after the prefill (file S, or S.<n> for prompts) and reuses it.
+// --swa-full 0 keeps only the window in sliding-window layers (Gemma), which saves a lot of memory.
 #include "llama.h"
 #include <nlohmann/json.hpp>
 
@@ -86,7 +87,7 @@ static const float * step(llama_token t) {
 
 int main(int argc, char ** argv) {
     std::string model, text, prompts, out, state;
-    int ref_batch = 0;
+    int ref_batch = 0, swa_full = 1;
     int start = 4096, count = 128, gen = 12, n_ctx = 0, threads = 4;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string k = argv[i], v = argv[i + 1];
@@ -101,6 +102,7 @@ int main(int argc, char ** argv) {
         else if (k == "--threads") threads = std::stoi(v);
         else if (k == "--state")   state = v;
         else if (k == "--ref-batch") ref_batch = std::stoi(v);
+        else if (k == "--swa-full") swa_full = std::stoi(v);
         else { fprintf(stderr, "unknown option %s\n", k.c_str()); return 1; }
     }
     llama_log_set(quiet, nullptr);
@@ -117,6 +119,7 @@ int main(int argc, char ** argv) {
     cp.n_ubatch = 512;
     cp.n_threads = threads;
     cp.n_threads_batch = threads;
+    cp.swa_full = swa_full != 0;
     ctx = llama_init_from_model(m, cp);
     if (!ctx) return 1;
 
