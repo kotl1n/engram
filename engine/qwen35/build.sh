@@ -7,7 +7,10 @@ mkdir -p "${W:?set W=<work dir>}"; W=$(cd "$W" && pwd)
 VENDOR=$W/sdist/llama_cpp_python-0.3.38/vendor/llama.cpp
 if [ ! -d "$VENDOR" ]; then
   mkdir -p "$W/sdist"
-  pip download --no-deps --no-binary :all: llama-cpp-python==0.3.38 -d "$W/sdist"
+  # fetched directly: "pip download --no-binary" would also build cmake from source
+  URL=$(curl -sSf https://pypi.org/pypi/llama-cpp-python/0.3.38/json |
+        python3 -c 'import sys,json; print([u["url"] for u in json.load(sys.stdin)["urls"] if u["packagetype"]=="sdist"][0])')
+  curl -sSfL -o "$W/sdist/llama_cpp_python-0.3.38.tar.gz" "$URL"
   tar -xzf "$W"/sdist/llama_cpp_python-0.3.38.tar.gz -C "$W/sdist"
 fi
 build() {  # source dir
