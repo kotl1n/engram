@@ -2,7 +2,7 @@
 //
 //   qeval ref  -m REF.gguf  -d docs.jsonl -o ref.bin  [--max-tokens 384]
 //   qeval cmp  -m TEST.gguf -r ref.bin    [-j out.json] [--turn OPEN --turn-end CLOSE]
-//   qeval mc   -m TEST.gguf -t mc.jsonl   [-j out.json] [--limit N]
+//   qeval mc   -m TEST.gguf -t mc.jsonl   [-j out.json] [--limit N] [--group N --chunk 4096]
 //   qeval gen  -m TEST.gguf -p prompts.jsonl -o gen.jsonl [--parallel 8] [--max-new 400]
 //   qeval hstat -m MODEL.gguf -d docs.jsonl -r imatrix.gguf -o imatrix_head.gguf
 //
@@ -12,7 +12,9 @@
 //      top-1 agreement and next-token NLL, per category.  With --turn only the tokens inside
 //      turns that start with that text are scored (up to and including the token CLOSE): some
 //      instruction-tuned models were never trained to predict user turns.
-// mc   scores multiple-choice items by the log-likelihood of each continuation.
+// mc   scores multiple-choice items by the log-likelihood of each continuation.  --group N
+//      decodes up to N items (--chunk tokens) together, one-token choices only: a model that
+//      does not fit in RAM is then read from disk once per group and not once per item.
 // gen  greedy batched generation (parallel sequences).
 
 #include "ggml.h"
@@ -52,7 +54,7 @@ static void quiet_log(ggml_log_level level, const char * text, void *) {
 
 struct Args {
     std::string mode, model, docs, out, ref, tasks, prompts, json_out;
-    int max_tokens = 384, n_ctx = 4096, chunk = 128, threads = 4, parallel = 8, max_new = 400, limit = 0, repack = 1;
+    int max_tokens = 384, n_ctx = 4096, chunk = 128, threads = 4, parallel = 8, max_new = 400, limit = 0, repack = 1, group = 1;
     std::string ctk = "f16", ctv = "f16", turn, turn_end;
 };
 
@@ -74,18 +76,20 @@ struct Model {
     llama_batch batch{};
     int chunk = 128;
 
-    Model(const Args & a, int n_seq, bool embeddings = false) {
+    // shared: all sequences use one KV buffer of --ctx cells (for short sequences decoded together)
+    Model(const Args & a, int n_seq, bool embeddings = false, bool shared = false) {
         llama_model_params mp = llama_model_default_params();
         mp.n_gpu_layers = 0;
         mp.use_extra_bufts = a.repack;  // 0: no weight repacking and no AMX kernels
         model = llama_model_load_from_file(a.model.c_str(), mp);
         if (!model) die("cannot load " + a.model);
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx = a.n_ctx * n_seq;
+        cp.n_ctx = shared ? a.n_ctx : a.n_ctx * n_seq;
         cp.n_batch = std::max(a.chunk, n_seq);
         cp.n_ubatch = std::max(a.chunk, n_seq);
         cp.n_seq_max = n_seq;
-        cp.kv_unified = false;
+        cp.kv_unified = shared;
+        cp.swa_full = shared || cp.swa_full;
         cp.embeddings = embeddings;
         if (embeddings) cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
         cp.n_threads = a.threads;
@@ -352,7 +356,7 @@ static int run_cmp(const Args & a) {
 }
 
 static int run_mc(const Args & a) {
-    Model m(a, 1);
+    Model m(a, std::max(a.group, 1), false, a.group > 1);
     auto items = read_jsonl(a.tasks);
     std::map<std::string, std::pair<int, int>> acc;
     std::vector<json> detail;
@@ -371,6 +375,45 @@ static int run_mc(const Args & a) {
         }
         log.open(a.json_out + "l", std::ios::app);
     }
+    auto record = [&](const json & j, const std::vector<std::string> & chs, const std::vector<double> & score, size_t n_ctx_tokens) {
+        const std::string task = j.at("task");
+        const bool norm = j.value("norm", "") == "len";
+        int best = 0;
+        std::vector<double> final_score;
+        for (size_t c = 0; c < chs.size(); c++) {
+            final_score.push_back(norm ? score[c] / std::max<size_t>(1, chs[c].size()) : score[c]);
+            if (final_score[c] > final_score[best]) best = c;
+        }
+        const int gold = j.at("gold");
+        acc[task].first += best == gold;
+        acc[task].second++;
+        detail.push_back({{"task", task}, {"pred", best}, {"gold", gold}, {"score", final_score}, {"n_tokens", n_ctx_tokens}});
+        if (log.is_open()) log << detail.back().dump() << std::endl;
+    };
+    struct Grouped { const json * j; std::vector<llama_token> ctx, first; std::vector<std::string> chs; };
+    std::vector<Grouped> group;
+    int group_tokens = 0;
+    auto flush = [&]() {
+        if (group.empty()) return;
+        std::vector<int> last;
+        m.clear();
+        m.batch.n_tokens = 0;
+        for (size_t s = 0; s < group.size(); s++) {
+            const auto & ctx = group[s].ctx;
+            for (size_t i = 0; i < ctx.size(); i++) m.add(ctx[i], i, s, i + 1 == ctx.size());
+            last.push_back(m.batch.n_tokens - 1);
+        }
+        m.decode();
+        for (size_t s = 0; s < group.size(); s++) {
+            const float * l = llama_get_logits_ith(m.ctx, last[s]);
+            const double z = log_z(l, m.n_vocab);
+            std::vector<double> score;
+            for (llama_token t : group[s].first) score.push_back(l[t] - z);
+            record(*group[s].j, group[s].chs, score, group[s].ctx.size());
+        }
+        group.clear();
+        group_tokens = 0;
+    };
     double t0 = now();
     for (auto & j : items) {
         const std::string task = j.at("task");
@@ -387,6 +430,16 @@ static int run_mc(const Args & a) {
             single &= ch.back().size() == 1;
         }
         if ((int) ctx.size() > a.n_ctx - 256) ctx.erase(ctx.begin(), ctx.end() - (a.n_ctx - 256));
+        if (a.group > 1) {
+            if (!single) die("--group needs one-token choices");
+            if ((int) ctx.size() > m.chunk) die("--chunk is smaller than one item");
+            if ((int) group.size() == a.group || group_tokens + (int) ctx.size() > std::min(m.chunk, a.n_ctx)) flush();
+            std::vector<llama_token> first;
+            for (auto & c : ch) first.push_back(c[0]);
+            group_tokens += ctx.size();
+            group.push_back({&j, std::move(ctx), std::move(first), std::move(chs)});
+            continue;
+        }
         m.clear();
         for (int s = 0; s < (int) ctx.size(); s += m.chunk) {
             m.batch.n_tokens = 0;
@@ -415,19 +468,9 @@ static int run_mc(const Args & a) {
                 }
             }
         }
-        const bool norm = j.value("norm", "") == "len";
-        int best = 0;
-        std::vector<double> final_score;
-        for (size_t c = 0; c < ch.size(); c++) {
-            final_score.push_back(norm ? score[c] / std::max<size_t>(1, chs[c].size()) : score[c]);
-            if (final_score[c] > final_score[best]) best = c;
-        }
-        const int gold = j.at("gold");
-        acc[task].first += best == gold;
-        acc[task].second++;
-        detail.push_back({{"task", task}, {"pred", best}, {"gold", gold}, {"score", final_score}, {"n_tokens", ctx.size()}});
-        if (log.is_open()) log << detail.back().dump() << std::endl;
+        record(j, chs, score, ctx.size());
     }
+    flush();
     json out = {{"model", a.model}, {"seconds", now() - t0}, {"tasks", json::object()}, {"items", detail}};
     for (auto & kv : acc) {
         out["tasks"][kv.first] = {{"acc", (double) kv.second.first / kv.second.second}, {"n", kv.second.second}};
@@ -588,6 +631,7 @@ int main(int argc, char ** argv) {
         else if (k == "--parallel") a.parallel = std::stoi(v);
         else if (k == "--max-new") a.max_new = std::stoi(v);
         else if (k == "--limit") a.limit = std::stoi(v);
+        else if (k == "--group") a.group = std::stoi(v);
         else if (k == "--repack") a.repack = std::stoi(v);
         else if (k == "--turn") a.turn = v;
         else if (k == "--turn-end") a.turn_end = v;

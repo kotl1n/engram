@@ -13,7 +13,8 @@ export F16=$B/models/gemma-4-12B-it-F16.gguf BF16=$B/models/gemma-4-12B-it-bf16.
 export OURS=${OURS:-$B/models/gemma-4-12b-it-qat-q4_0.gguf}
 MTP=$B/models/mtp-gemma-4-12B-it-Q8_0.gguf
 export OURS_ARGS=${OURS_ARGS:--md $MTP --spec-type draft-mtp,ngram-mod --spec-draft-n-max 3}
-export K=${K:-2}   # parallel MMLU processes: each FP16 copy takes a lot of memory
+# parallel MMLU processes: two FP16 copies (plus their repacked weights) only fit a really big machine
+export K=${K:-$(awk '/MemTotal/ {print ($2 > 1e8) ? 2 : 1}' /proc/meminfo)}
 # llama-server keeps up to 8 GB of old prompts in RAM by default; with a 12B model that can run out of memory
 export SERVER_ARGS=${SERVER_ARGS:---cache-ram 0 --ctx-checkpoints 0}
 . "$HERE/common.sh"
