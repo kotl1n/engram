@@ -1,0 +1,72 @@
+Engram kvsel на Gemma 4 12B (QAT Q4_0, наш движок, 4 потока).
+tools/eg_check (--swa-full 0) + scripts/kv_cmp.py из engine/qwen35.
+Текст до участка читается пачками, 512 позиций участка декодируются по одному токену.
+ref - те же позиции пачкой (точное внимание), exact - по одному токену без Engram.
+
+== 16384 токенов, против ref
+exact      KL mean 0.00098  median 0.00002  p99 0.0173  top1 99.02%  nll ref 1.0521 this 1.0601   196.8 ms/token
+sel 16,8   KL mean 0.11657  median 0.00113  p99 1.9553  top1 91.80%  nll ref 1.0521 this 1.0856   177.3 ms/token
+sel 32,16  KL mean 0.06604  median 0.00056  p99 0.9621  top1 93.55%  nll ref 1.0521 this 1.0653   182.1 ms/token
+
+== 8192 токенов (другой участок), против ref
+exact      KL mean 0.02959  median 0.00120  p99 0.2626  top1 96.29%  nll ref 3.3136 this 3.3211   186.6 ms/token
+sel 16,8   KL mean 0.19200  median 0.07085  p99 2.6471  top1 81.45%  nll ref 3.3136 this 3.7029   184.7 ms/token
+
+== 8192 токенов, окно побольше, против exact (а не ref)
+sel 96,16  KL mean 0.00326  median 0.00145  p99 0.0185  top1 97.85%  nll ref 3.3211 this 3.3364   187.6 ms/token
+sel 64,32  KL mean 0.02576  median 0.00269  p99 0.5499  top1 96.48%  nll ref 3.3211 this 3.3506   188.9 ms/token
+sel 16,64  KL mean 0.03020  median 0.00328  p99 0.3401  top1 96.09%  nll ref 3.3211 this 3.3622   192.2 ms/token
+
+== поиск кода в 13–15 тысячах токенов (24 вопроса, по 6 кодов в тексте)
+exact:
+  prompt 1: 14009 tokens, prefill 296 s, 132 ms/token, OK: " **46129**."
+  prompt 2: 14009 tokens, prefill 5 s, 144 ms/token, OK: " **36270**."
+  prompt 3: 14009 tokens, prefill 5 s, 135 ms/token, OK: " **57480**."
+  prompt 4: 14007 tokens, prefill 5 s, 144 ms/token, OK: " **84089**."
+  prompt 5: 14009 tokens, prefill 5 s, 142 ms/token, OK: " **29212**."
+  prompt 6: 14009 tokens, prefill 5 s, 144 ms/token, OK: " **91529**."
+  prompt 7: 13886 tokens, prefill 289 s, 128 ms/token, OK: " **83624**."
+  prompt 8: 13886 tokens, prefill 5 s, 127 ms/token, OK: " **58854**."
+  prompt 9: 13886 tokens, prefill 5 s, 126 ms/token, OK: " **93483**."
+  prompt 10: 13886 tokens, prefill 5 s, 129 ms/token, OK: " **14117**."
+  prompt 11: 13886 tokens, prefill 5 s, 127 ms/token, OK: " **14673**."
+  prompt 12: 13884 tokens, prefill 5 s, 139 ms/token, OK: " **68550**."
+  prompt 13: 15529 tokens, prefill 336 s, 130 ms/token, OK: " **97322**."
+  prompt 14: 15529 tokens, prefill 5 s, 131 ms/token, OK: " **76089**."
+  prompt 15: 15527 tokens, prefill 5 s, 135 ms/token, OK: " **33336**."
+  prompt 16: 15529 tokens, prefill 6 s, 128 ms/token, OK: " **73862**."
+  prompt 17: 15529 tokens, prefill 5 s, 136 ms/token, OK: " **57880**."
+  prompt 18: 15529 tokens, prefill 6 s, 135 ms/token, MISS: " **97322**."
+  prompt 19: 12924 tokens, prefill 264 s, 130 ms/token, OK: " 71472."
+  prompt 20: 12924 tokens, prefill 5 s, 128 ms/token, OK: " 90928."
+  prompt 21: 12924 tokens, prefill 5 s, 128 ms/token, OK: " 79688."
+  prompt 22: 12924 tokens, prefill 5 s, 124 ms/token, OK: " 52682."
+  prompt 23: 12924 tokens, prefill 5 s, 132 ms/token, OK: " 54856."
+  prompt 24: 12924 tokens, prefill 5 s, 129 ms/token, OK: " **26417**."
+  retrieved 23/24
+sel 16,8:
+  prompt 1: 14009 tokens, prefill 6 s, 130 ms/token, OK: " **46129**."
+  prompt 2: 14009 tokens, prefill 5 s, 120 ms/token, OK: " **36270**."
+  prompt 3: 14009 tokens, prefill 5 s, 121 ms/token, OK: " **57480**."
+  prompt 4: 14007 tokens, prefill 5 s, 120 ms/token, OK: " **84089**."
+  prompt 5: 14009 tokens, prefill 5 s, 119 ms/token, OK: " **29212**."
+  prompt 6: 14009 tokens, prefill 5 s, 121 ms/token, OK: " **91529**."
+  prompt 7: 13886 tokens, prefill 5 s, 127 ms/token, OK: " **83624**."
+  prompt 8: 13886 tokens, prefill 5 s, 117 ms/token, OK: " **58854**."
+  prompt 9: 13886 tokens, prefill 5 s, 122 ms/token, OK: " **93483**."
+  prompt 10: 13886 tokens, prefill 5 s, 118 ms/token, OK: " **14117**."
+  prompt 11: 13886 tokens, prefill 5 s, 123 ms/token, OK: " **14673**."
+  prompt 12: 13884 tokens, prefill 5 s, 120 ms/token, OK: " **68550**."
+  prompt 13: 15529 tokens, prefill 6 s, 124 ms/token, OK: " **97322**."
+  prompt 14: 15529 tokens, prefill 6 s, 124 ms/token, OK: " **76089**."
+  prompt 15: 15527 tokens, prefill 5 s, 129 ms/token, OK: " **33336**."
+  prompt 16: 15529 tokens, prefill 6 s, 116 ms/token, OK: " **73862**."
+  prompt 17: 15529 tokens, prefill 6 s, 120 ms/token, OK: " **57880**."
+  prompt 18: 15529 tokens, prefill 6 s, 123 ms/token, MISS: " **97322**."
+  prompt 19: 12924 tokens, prefill 5 s, 125 ms/token, OK: " 71472."
+  prompt 20: 12924 tokens, prefill 5 s, 120 ms/token, OK: " 90928."
+  prompt 21: 12924 tokens, prefill 5 s, 120 ms/token, OK: " 79688."
+  prompt 22: 12924 tokens, prefill 5 s, 122 ms/token, OK: " 52682."
+  prompt 23: 12924 tokens, prefill 5 s, 120 ms/token, OK: " 54856."
+  prompt 24: 12924 tokens, prefill 5 s, 120 ms/token, OK: " **26417**."
+  retrieved 23/24

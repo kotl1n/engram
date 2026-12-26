@@ -17,6 +17,7 @@ export OURS_ARGS=${OURS_ARGS:--md $MTP --spec-type draft-mtp,ngram-mod --spec-dr
 export K=${K:-$(awk '/MemTotal/ {print ($2 > 1e8) ? 2 : 1}' /proc/meminfo)}
 # llama-server keeps up to 8 GB of old prompts in RAM by default; with a 12B model that can run out of memory
 export SERVER_ARGS=${SERVER_ARGS:---cache-ram 0 --ctx-checkpoints 0}
+export EG_KVSEL=${EG_KVSEL-}   # Engram off for Gemma: it changes the outputs, see README
 . "$HERE/common.sh"
 mkdir -p $B/models $B/data/qwen $O/results $O/logs
 
